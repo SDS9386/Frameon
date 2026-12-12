@@ -1,0 +1,477 @@
+// Run with Node and Playwright. The unpacked extension uses a fresh Chrome profile.
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const {chromium} = require(process.env.PLAYWRIGHT_PATH || "playwright");
+
+const article = (id, videoId, width = 320) =>
+  `<article id="${id}" class="html5-video-player" data-video-id="${videoId}">
+    <video width="${width}" height="160"></video>
+    <button class="ytp-fullscreen-button" onclick="this.parentElement.requestFullscreen()">Full</button>
+  </article>`;
+const markup = article("large", "video-a", 480) + '<section id="slot">' + article("small", "video-b", 200) + "</section>";
+
+async function run() {
+  const context = await chromium.launchPersistentContext("", {
+    channel: "chrome", headless: true,
+    ignoreDefaultArgs: ["--disable-extensions"],
+    // Headless hardware encoders can emit a WebM header without any VP8 frames.
+    args: ["--enable-unsafe-extension-debugging", "--disable-accelerated-video-encode"]
+  });
+  try {
+    const browser = await context.browser().newBrowserCDPSession();
+    const {id} = await browser.send("Extensions.loadUnpacked", {path: path.resolve(__dirname, "..")});
+    const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+    const page = await context.newPage();
+    const devtools = await context.newCDPSession(page);
+    const worlds = new Map();
+    devtools.on("Runtime.executionContextCreated", ({context}) => worlds.set(context.id, context));
+    devtools.on("Runtime.executionContextDestroyed", ({executionContextId}) => worlds.delete(executionContextId));
+    devtools.on("Runtime.executionContextsCleared", () => worlds.clear());
+    await devtools.send("Runtime.enable");
+    await context.route("https://www.youtube.com/**", route => {
+      const url = new URL(route.request().url());
+      let body = markup + '<aside id="chat">' + "<span></span>".repeat(4000) + "</aside>";
+      if (url.searchParams.has("frames")) body = '<iframe src="/embed/outer"></iframe>';
+      if (url.pathname === "/embed/outer") body = '<iframe src="/embed/inner"></iframe>';
+      if (url.pathname === "/embed/inner") body = article("inside", "video-frame");
+      return route.fulfill({contentType: "text/html", body});
+    });
+
+    await page.goto("https://www.youtube.com/watch?frames");
+    const framePlayer = page.frameLocator("iframe").frameLocator("iframe").locator("article");
+    await framePlayer.waitFor();
+    const tab = await worker.evaluate(async () => (await chrome.tabs.query({active: true, lastFocusedWindow: true}))[0]);
+    await worker.evaluate(id => perform("toggle", id), tab.id);
+    await framePlayer.waitFor();
+    const inner = page.frames().find(frame => frame.url().endsWith("/embed/inner"));
+    await Promise.all([inner.waitForNavigation(), inner.evaluate(() => location.reload())]);
+    await framePlayer.evaluate(el => { el.dataset.afterReload = "true"; });
+    await page.frameLocator("iframe").frameLocator("iframe").locator("article:popover-open").waitFor({timeout: 3000});
+    await framePlayer.locator("button").focus();
+    await page.keyboard.press("Escape");
+    await page.locator("body > div[popover]").waitFor({state: "detached", timeout: 5000});
+    const restored = await worker.evaluate(id => chrome.tabs.get(id), tab.id);
+    assert.equal(restored.windowId, tab.windowId);
+    assert.equal(restored.index, tab.index);
+    console.log("PASS nested same-origin iframe reload and Escape restore original tab");
+
+    await page.goto("https://www.youtube.com/watch?v=multi");
+    await page.locator("#small button").click();
+    await page.waitForFunction(() => document.fullscreenElement?.id === "small");
+    assert.equal(await page.locator(":popover-open").count(), 0);
+    await page.evaluate(() => document.exitFullscreen());
+    const toggle = () => worker.evaluate(id => perform("toggle", id), tab.id);
+    const exitPopup = async () => {
+      await page.keyboard.press("Escape");
+      await page.locator("body > div[popover]").waitFor({state: "detached"});
+    };
+    // Make the fixture target the preferred visible player for the popup shortcut.
+    await page.locator("#large video").evaluate(el => { el.width = 100; });
+    await toggle();
+    await page.locator("#small button").click();
+    await page.locator("body > div[popover]").waitFor({state: "detached"});
+    await page.locator("#small button").click();
+    await page.waitForFunction(() => document.fullscreenElement?.id === "small");
+    await page.evaluate(() => document.exitFullscreen());
+    console.log("PASS native fullscreen in normal and restored tabs");
+    await toggle();
+    await page.locator("#small:popover-open").waitFor();
+    const world = [...worlds.values()].find(w => w.origin === "chrome-extension://" + id || w.name === id);
+    assert.ok(world, "extension isolated world");
+    const evaluate = async expression => {
+      const result = await devtools.send("Runtime.evaluate", {contextId: world.id, expression, returnByValue: true});
+      assert.ok(!result.exceptionDetails);
+      return result.result.value;
+    };
+    await evaluate(`globalThis.fullScans = 0;
+      for (const prototype of [Document.prototype, Element.prototype, DocumentFragment.prototype]) {
+        const original = prototype.querySelectorAll;
+        prototype.querySelectorAll = function(selector) {
+          if (selector === "*") globalThis.fullScans++;
+          return original.call(this, selector);
+        };
+      }`);
+    await page.evaluate(async () => {
+      const chat = document.querySelector("#chat");
+      for (let i = 0; i < 20; i++) {
+        const message = chat.appendChild(document.createElement("div"));
+        message.append(document.createElement("span"));
+        if (i === 5) message.attachShadow({mode: "open"}).innerHTML = "<span>badge</span>";
+        if (i === 12) message.append(document.createElement("iframe"));
+        message.className = "new-message";
+        const overlay = document.createElement("div");
+        const badge = document.createElement("div");
+        overlay.append(badge);
+        badge.attachShadow({mode: "open"}).innerHTML = "<span>badge</span>";
+        const player = document.querySelector("#small");
+        player.append(i % 2 ? overlay : badge);
+        if (i > 1) player.querySelector("[data-badge]")?.remove();
+        (i % 2 ? overlay : badge).dataset.badge = "";
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+    });
+    await page.waitForTimeout(200);
+    assert.equal(await evaluate("fullScans"), 0, "chat must not rescan the page");
+    console.log("PASS 20 chat and nested shadow overlay updates trigger zero full scans");
+
+    await evaluate(`globalThis.widthReads = 0;
+      const originalRead = CSSStyleDeclaration.prototype.getPropertyValue;
+      CSSStyleDeclaration.prototype.getPropertyValue = function(name) {
+        if (name === "width") globalThis.widthReads++;
+        return originalRead.call(this, name);
+      };`);
+    await page.locator("#small").evaluate(async el => {
+      for (let n = 0; n < 5; n++) {
+        el.classList.toggle("controls-visible");
+        await new Promise(resolve => setTimeout(resolve, 170));
+      }
+    });
+    assert.equal(await evaluate("widthReads"), 0, "player UI classes must not trigger layout reapplication");
+    await page.locator("#small").evaluate(async el => {
+      for (let n = 0; n < 40; n++) {
+        el.style.setProperty("--playback-tick", String(n));
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    });
+    await page.waitForTimeout(200);
+    const reads = await evaluate("widthReads");
+    console.log("Width reads for 40 playback style updates:", reads);
+    assert.ok(reads > 0 && reads < 20, "style checks should be batched across playback updates");
+    await page.locator("#small").evaluate(el => el.style.setProperty("width", "17px"));
+    await page.waitForFunction(() => {
+      const style = document.querySelector("#small").style;
+      return style.width !== "17px" && style.getPropertyPriority("width") === "important";
+    });
+    await page.locator("#small").evaluate(el => el.removeAttribute("popover"));
+    await page.locator("#small:popover-open").waitFor({timeout: 2000});
+    await page.locator("#small").evaluate(el => el.hidePopover());
+    await page.locator("#small:popover-open").waitFor({timeout: 2000});
+    console.log("PASS no CSS layout reapplication on UI classes; selected player recovers its popover");
+
+    await page.locator("#slot").evaluate((el, html) => { el.innerHTML = html; }, article("replacement", "video-b"));
+    await page.locator("#replacement:popover-open").waitFor({timeout: 3000});
+    assert.equal(await page.locator("#large:popover-open").count(), 0);
+    await page.locator("#slot").evaluate((el, html) => { el.innerHTML = html; }, article("other", "video-c"));
+    await page.locator("article:popover-open, .pzp:popover-open").waitFor({state: "detached", timeout: 4000});
+    await exitPopup();
+    assert.equal(await page.locator("article:popover-open").count(), 0);
+    assert.equal(await page.evaluate(() => !!document.fullscreenElement), false);
+    console.log("PASS same video resumes, different video never expands");
+
+    // Frameworks may clone the live DOM, including this extension's temporary styles.
+    await page.locator("#slot").evaluate((el, html) => { el.innerHTML = html; }, article("clone", "video-d"));
+    await page.locator("#clone").evaluate(el => {
+      el.style.marginLeft = "13px";
+      el.style.paddingTop = "7px";
+      el.style.borderBottom = "3px solid green";
+    });
+    const dimensions = () => page.locator("#clone").evaluate(el => {
+      const {width, height, x, y} = el.getBoundingClientRect();
+      return [width, height, x, y, el.style.marginLeft, el.style.paddingTop, el.style.borderBottom];
+    });
+    const before = await dimensions();
+    await toggle();
+    await page.locator("#clone").evaluate(el => el.replaceWith(el.cloneNode(true)));
+    await page.locator("#clone:popover-open").waitFor({timeout: 3000});
+    await exitPopup();
+    assert.deepEqual(await dimensions(), before);
+    assert.equal(await page.locator("article[popover]").count(), 0);
+    console.log("PASS cloned player fully restores site layout");
+
+    await toggle();
+    await page.locator("#slot").evaluate((el, html) => { el.innerHTML = html; },
+      article("maybe-a", "video-d") + article("maybe-b", "video-d"));
+    await page.locator("article:popover-open, .pzp:popover-open").waitFor({state: "detached", timeout: 4000});
+    await exitPopup();
+    assert.equal(await page.locator("article:popover-open").count(), 0);
+    console.log("PASS ambiguous replacements stay unexpanded");
+
+    await page.locator("#slot").evaluate((el, html) => { el.innerHTML = html; }, article("delayed", "video-e"));
+    await toggle();
+    await page.locator("#delayed").evaluate(el => {
+      const clone = el.cloneNode(true), parent = el.parentNode;
+      el.remove();
+      setTimeout(() => parent.append(clone), 450);
+    });
+    await page.locator("#delayed:popover-open").waitFor({timeout: 3000});
+    await exitPopup();
+    assert.equal(await page.locator("article[popover]").count(), 0);
+    console.log("PASS delayed clone resumes and cleans up");
+
+    await toggle();
+    await page.locator("#slot").evaluate((el, html) => {
+      el.outerHTML = '<section id="slot">' + html + "</section>";
+    }, article("new-wrapper", "video-e"));
+    await page.locator("#new-wrapper:popover-open").waitFor({timeout: 3000});
+    await exitPopup();
+    console.log("PASS replacement wrapper with matching identity and DOM position");
+
+    // A generic player may not expose a video ID. Use an actual playable local
+    // clip to verify source matching without network or camera permissions.
+    await page.locator("#slot").evaluate(async (slot, html) => {
+      const canvas = slot.appendChild(document.createElement("canvas"));
+      canvas.width = 160; canvas.height = 90;
+      const paint = canvas.getContext("2d");
+      paint.fillRect(0, 0, 160, 90);
+      const stream = canvas.captureStream(12);
+      const recorder = new MediaRecorder(stream, {mimeType: "video/webm;codecs=vp8"});
+      const chunks = [];
+      recorder.ondataavailable = event => chunks.push(event.data);
+      const finished = new Promise(resolve => recorder.onstop = resolve);
+      recorder.start();
+      for (const color of ["green", "blue", "red", "green", "blue", "red"]) {
+        paint.fillStyle = color; paint.fillRect(0, 0, 160, 90);
+        await new Promise(resolve => setTimeout(resolve, 180));
+      }
+      recorder.stop();
+      await finished;
+      stream.getTracks().forEach(track => track.stop());
+      const blob = new Blob(chunks, {type: recorder.mimeType});
+      globalThis.clipURL = URL.createObjectURL(blob);
+      globalThis.otherURL = URL.createObjectURL(blob);
+      const competitor = document.querySelector("#large video");
+      competitor.muted = true;
+      competitor.loop = true;
+      competitor.src = clipURL;
+      await competitor.play();
+      slot.innerHTML = html;
+      const video = slot.querySelector("video");
+      video.muted = true;
+      video.loop = true;
+      video.src = clipURL;
+      await video.play();
+    }, article("source-test", "").replace('data-video-id=""', ""));
+    await toggle();
+    await page.locator("#slot").evaluate((slot, html) => {
+      slot.innerHTML = html;
+      slot.querySelector("video").src = clipURL;
+    }, article("same-source", ""));
+    await page.locator("#same-source:popover-open").waitFor({timeout: 3000});
+    assert.equal(await page.locator("#large:popover-open").count(), 0);
+    await page.locator("#slot").evaluate((slot, html) => {
+      slot.innerHTML = html;
+      slot.querySelector("video").src = otherURL;
+    }, article("different-source", ""));
+    await page.locator("article:popover-open, .pzp:popover-open").waitFor({state: "detached", timeout: 4000});
+    await exitPopup();
+    assert.equal(await page.locator("article:popover-open").count(), 0);
+    await page.evaluate(() => { document.querySelector("#large video").pause(); URL.revokeObjectURL(clipURL); URL.revokeObjectURL(otherURL); });
+    console.log("PASS playable media without IDs follows only the same source");
+
+    // Adding an iframe and changing a tracked style in the same mutation batch
+    // should still install the key listener for the new document.
+    await toggle();
+    await page.locator("#different-source").evaluate(el => {
+      const shell = document.createElement("div");
+      shell.id = "control-shell";
+      shell.attachShadow({mode: "open"});
+      el.append(shell);
+    });
+    await page.waitForTimeout(160);
+    await page.locator("#different-source").evaluate(el => {
+      el.style.width = "300px";
+      const frame = document.createElement("iframe");
+      frame.srcdoc = "<button>Volume</button>";
+      el.querySelector("#control-shell").shadowRoot.append(frame);
+    });
+    const addedFrame = page.frameLocator("#different-source iframe");
+    await addedFrame.locator("button").focus();
+    await page.waitForTimeout(240);
+    await exitPopup();
+    await page.locator("article:popover-open").waitFor({state: "detached", timeout: 3000});
+    console.log("PASS Esc from a dynamically inserted control iframe");
+
+    await page.locator("#slot").evaluate(el => {
+      el.innerHTML = '<div id="shell"><video slot="media" data-video-id="slotted"></video></div>';
+      const root = el.firstChild.attachShadow({mode: "open"});
+      root.innerHTML = '<article class="html5-video-player"><slot name="media"></slot>' +
+        '<button class="ytp-fullscreen-button">Full</button></article>';
+    });
+    const slotted = page.locator("#shell article");
+    await toggle();
+    await page.locator("#shell article:popover-open").waitFor({timeout: 3000});
+    await slotted.evaluate(el => el.replaceWith(el.cloneNode(true)));
+    await page.locator("#shell article:popover-open").waitFor({timeout: 3000});
+    await exitPopup();
+    await page.locator("#shell article[popover]").waitFor({state: "detached", timeout: 3000});
+    assert.equal(await page.locator("#large:popover-open").count(), 0);
+    console.log("PASS slotted video in an open shadow root survives player replacement");
+
+    await context.route("https://www.youtube-nocookie.com/**", r =>
+      r.fulfill({contentType: "text/html", body: "<p>Embedded player</p>"}));
+    await page.evaluate(() => {
+      document.body.innerHTML = '<iframe src="https://www.youtube-nocookie.com/embed/first"></iframe>';
+    });
+    await page.frameLocator("iframe").getByText("Embedded player").waitFor();
+    await worker.evaluate(id => perform("toggle", id), tab.id);
+    await page.locator("iframe:popover-open").waitFor();
+    await page.locator("iframe").evaluate(frame => {
+      frame.src = "https://www.youtube-nocookie.com/embed/second";
+    });
+    await page.locator("iframe:popover-open").waitFor({state: "detached", timeout: 4000});
+    await exitPopup();
+    await page.locator("body > div[popover]").waitFor({state: "detached", timeout: 4000});
+    assert.equal((await worker.evaluate(id => chrome.tabs.get(id), tab.id)).windowId, tab.windowId);
+    console.log("PASS reused cross-origin embed never expands a different broadcast");
+
+    // Keep the same document and isolated world for the remaining YouTube checks.
+    const setBody = html => page.evaluate(markup => { document.body.innerHTML = markup; }, html);
+    const opened = selector => page.locator(selector + ":popover-open").waitFor({timeout: 3000});
+    const settle = () => page.waitForTimeout(350);
+    await setBody(article("first", "one") + article("preview", "side", 120));
+    await toggle();
+    await page.evaluate(() => history.pushState({}, "", "/watch?v=two"));
+    await settle();
+    await page.locator("#first").evaluate((el, html) => { el.outerHTML = html; }, article("second", "two"));
+    await opened("#second");
+    await page.evaluate(() => {
+      document.querySelector("#second").remove();
+      history.replaceState({}, "", "/watch?v=two&t=3");
+    });
+    await settle();
+    assert.equal(await page.locator("article:popover-open").count(), 0);
+    await exitPopup();
+    await setBody('<ytd-watch-flexy video-id="two"><div id="movie_player"><video></video></div></ytd-watch-flexy>');
+    await toggle();
+    await page.evaluate(() => history.pushState({}, "", "/watch?v=three"));
+    await settle();
+    await page.evaluate(() => document.querySelector("ytd-watch-flexy").setAttribute("video-id", "three"));
+    await settle();
+    await opened("#movie_player");
+    await exitPopup();
+    console.log("PASS delayed SPA replacements and watch IDs, no preview on time-only updates");
+
+    const frameBody = article("nested", "nested", 800);
+    await setBody('<div style="visibility:hidden"><iframe srcdoc=\'' + frameBody + '\'></iframe>' +
+      article("hidden", "h", 700) + '</div><div style="opacity:0">' + article("fading", "f", 600) +
+      '</div><div style="position:absolute;left:-3000px">' + article("scrolled", "s", 500) +
+      "</div>" + article("preview", "p", 100));
+    await page.frameLocator("iframe").locator("video").waitFor({state: "attached"});
+    await toggle();
+    await opened("#scrolled");
+    await exitPopup();
+    await setBody('<div style="opacity:0">' + article("fading", "f") + "</div>");
+    await toggle();
+    await opened("#fading");
+    await exitPopup();
+    console.log("PASS hidden frame and media excluded, opacity ranked, scrolled player retained");
+
+    await setBody('<article class="html5-video-player"><video data-video-id="same"></video></article>');
+    await toggle();
+    await page.evaluate(() => {
+      const old = document.querySelector("video");
+      const next = document.createElement("video");
+      next.id = "next";
+      next.dataset.videoId = "same";
+      old.after(next);
+      old.hidden = true;
+    });
+    await page.waitForFunction(() => document.querySelector("#next").style.objectFit === "contain");
+    await exitPopup();
+    console.log("PASS collapsed selected video hands off to matching visible replacement");
+
+    await setBody('<main><video data-video-id="matched" controls></video></main>');
+    await toggle();
+    await page.evaluate(() => { document.querySelector("main").innerHTML = '<video data-video-id="matched">'; });
+    await settle();
+    await page.evaluate(() => { document.querySelector("video").controls = true; });
+    await opened("video");
+    await exitPopup();
+    await setBody("<main>" + article("target", "matched") + "</main>");
+    await toggle();
+    await page.evaluate(() => { document.querySelector("article").outerHTML = '<article data-video-id="matched"><video></video></article>'; });
+    await settle();
+    await page.evaluate(() => { document.querySelector("article").className = "html5-video-player"; });
+    await opened("article");
+    await exitPopup();
+    console.log("PASS delayed controls and player container class are discovered");
+
+    await page.evaluate(() => document.querySelector("article").addEventListener("beforetoggle", e => e.preventDefault(), {once: true}));
+    await assert.rejects(toggle, /팝오버 열기를 차단/);
+    assert.equal(await page.locator("[popover]").count(), 0);
+    assert.equal((await worker.evaluate(id => chrome.tabs.get(id), tab.id)).windowId, tab.windowId);
+    console.log("PASS canceled beforetoggle rolls the window and attributes back");
+
+    await toggle();
+    await page.evaluate(() => {
+      const target = document.querySelector("article");
+      const copy = target.cloneNode(true);
+      target.remove();
+      setTimeout(() => document.querySelector("main").attachShadow({mode: "open"}).append(copy), 350);
+    });
+    await page.waitForFunction(() => {
+      const copy = document.querySelector("main").shadowRoot?.querySelector("article");
+      return copy && !copy.hasAttribute("popover") && !copy.style.position &&
+        !copy.getAttributeNames().some(name => name.startsWith("data-broadcast-layout-"));
+    }, null, {timeout: 3000});
+    await exitPopup();
+    console.log("PASS delayed open shadow root cleans a cloned player during discovery");
+
+    await setBody(article("collect", "gc"));
+    await toggle();
+    await evaluate('globalThis.refs = [...document.querySelectorAll("article,video")].map(e => new WeakRef(e)); 0');
+    await page.evaluate(() => {
+      for (const el of document.querySelectorAll("article,video")) {
+        for (const name of el.getAttributeNames()) if (name.startsWith("data-broadcast-layout-")) el.removeAttribute(name);
+      }
+    });
+    await exitPopup();
+    await setBody("");
+    for (let i = 0; i < 3; i++) await devtools.send("HeapProfiler.collectGarbage");
+    assert.equal(await evaluate("refs.filter(ref => ref.deref()).length"), 0);
+    console.log("PASS removing layout stamps does not retain detached media after stop");
+
+    await setBody('<iframe src="https://www.youtube-nocookie.com/static?next=https://youtube.com/embed/123"></iframe>');
+    await assert.rejects(toggle, /플레이어를 찾지 못했습니다/);
+    await setBody('<iframe src="//www.youtube-nocookie.com/embed/123"></iframe>');
+    await toggle();
+    await opened("iframe");
+    await exitPopup();
+    console.log("PASS embed matching checks parsed hosts and paths, not query strings");
+
+    await setBody('<iframe srcdoc=\'' + frameBody + '\'></iframe>');
+    const inside = page.frameLocator("iframe").locator("button");
+    await inside.waitFor();
+    await toggle();
+    await inside.click();
+    await page.locator("body > div[popover]").waitFor({state: "detached", timeout: 3000});
+    assert.equal((await worker.evaluate(id => chrome.tabs.get(id), tab.id)).windowId, tab.windowId);
+    console.log("PASS same-origin iframe fullscreen control restores the original window");
+
+    await setBody(article("hint", "hint"));
+    await toggle();
+    for (const test of ["close", "attribute"]) {
+      await page.mouse.move(120, 200);
+      await page.locator("body > div[popover]").evaluate((el, method) => {
+        if (method === "close") el.hidePopover();
+        else el.removeAttribute("popover");
+      }, test);
+      await page.mouse.move(120, 15);
+      await opened("body > div");
+    }
+    await exitPopup();
+    console.log("PASS pointer at top repairs a hidden or stripped hint popover");
+
+    const vod = '<div class="pzp pzp-pc--vod"><video class="webplayer-internal-video"></video>' +
+      '<button class="pzp-pc-fullscreen-button">Full</button></div>';
+    await context.route("https://chzzk.naver.com/**", r => r.fulfill({contentType: "text/html", body: "<main>" + vod + "</main>"}));
+    await page.goto("https://chzzk.naver.com/video/12345");
+    await page.locator("video").evaluate(el => { el.srcObject = new MediaStream(); });
+    await toggle();
+    await page.locator(".pzp:popover-open").waitFor();
+    await page.locator("main").evaluate((main, html) => {
+      main.innerHTML = html;
+      main.querySelector("video").srcObject = new MediaStream();
+    }, vod);
+    await page.locator(".pzp:popover-open").waitFor({timeout: 3000});
+    await page.locator("main").evaluate((main, html) => { main.innerHTML = html + html; }, vod);
+    await page.locator("article:popover-open, .pzp:popover-open").waitFor({state: "detached", timeout: 4000});
+    await exitPopup();
+    assert.equal(await page.locator(".pzp:popover-open").count(), 0);
+    console.log("PASS CHZZK VOD quality source replacement and ambiguous primary players");
+  } finally {
+    await context.close();
+  }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1; });

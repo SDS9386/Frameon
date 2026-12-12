@@ -1,0 +1,27 @@
+(() => {
+  const platforms = globalThis.broadcastPlatforms ??= {};
+  platforms.chzzk = {
+    hosts: ["chzzk.naver.com"],
+    route: /^\/(live|video|clips|embed)\//,
+    fullscreenButton: ".pzp-pc-fullscreen-button, [class*=\"fullscreen-button\"], [class*=\"fullscreen_button\"]",
+    players: [".pzp", ".pzp-pc", ".chzzk_player", "#live_player_layout", '[class*="player_container"]', '[class*="player_wrap"]'],
+    navigationKey(url) { return url.pathname; },
+    navigationId(url) {
+      const vod = url.pathname.match(/^\/video\/(\d+)\/?$/);
+      return vod ? "chzzk-vod-" + vod[1] : null;
+    },
+    matchFrame(url) {
+      return ["chzzk.naver.com", "tv.naver.com"].includes(url.hostname) && url.pathname.startsWith("/embed/");
+    },
+    surfaces: [".pzp-pc__video", ".webplayer-internal-video"],
+    contentId(player, media) {
+      // CHZZK can rebuild its source at another resolution. Only use the VOD
+      // route for the single primary content video, never an ad or a preview.
+      const doc = media.ownerDocument;
+      const vod = doc.location.pathname.match(/^\/video\/(\d+)\/?$/);
+      if (!vod || !player.matches(".pzp-pc--vod") || !media.matches("video.webplayer-internal-video")) return;
+      const primary = doc.querySelectorAll(".pzp-pc--vod video.webplayer-internal-video");
+      if (primary.length === 1 && primary[0] === media) return "chzzk-vod-" + vod[1];
+    }
+  };
+})();

@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "114",
+  "name": "프레임온 · Frameon",
+  "short_name": "프레임온",
+  "version": "1.6.8",
+  "icons": {
+    "16": "icons/frameon-16.png",
+    "32": "icons/frameon-32.png",
+    "48": "icons/frameon-48.png",
+    "128": "icons/frameon-128.png"
+  },
+  "description": "단축키로 독립 영상 창을 열고 여러 영상 창을 자유롭게 배치합니다.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "프레임온 · Frameon",
+    "default_popup": "popup.html"
+  },
+  "commands": {
+    "toggle": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      },
+      "description": "영상 창 열기 또는 일반 탭으로 복구"
+    },
+    "tile": {
+      "suggested_key": {
+        "default": "Alt+Shift+G"
+      },
+      "description": "방송 창을 현재 모니터에 4분할 배치"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://youtube.com/*",
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://www.youtube-nocookie.com/*",
+        "https://chzzk.naver.com/*",
+        "https://twitch.tv/*",
+        "https://www.twitch.tv/*",
+        "https://player.twitch.tv/*",
+        "https://clips.twitch.tv/*",
+        "https://play.sooplive.com/*",
+        "https://vod.sooplive.com/player/*"
+      ],
+      "js": [
+        "platforms/youtube.js",
+        "platforms/chzzk.js",
+        "platforms/twitch.js",
+        "platforms/soop.js",
+        "player.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ]
+}
