@@ -17,7 +17,13 @@
         .includes(url.hostname) && url.pathname.startsWith("/embed/");
     },
     surfaces: [".html5-video-container"],
+    isActiveReel(player) {
+      return location.pathname.startsWith("/shorts/") &&
+        !!player.closest('ytd-reel-video-renderer[is-active]:not([is-active="false"])');
+    },
     contentId(player) {
+      const reel = player.closest("ytd-reel-video-renderer");
+      if (reel) return reel.getAttribute("video-id") || reel.getAttribute("data-video-id");
       if (player.id === "movie_player") return player.closest("ytd-watch-flexy[video-id]")?.getAttribute("video-id");
     }
   };

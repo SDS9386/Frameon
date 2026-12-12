@@ -14,6 +14,7 @@
       return ["chzzk.naver.com", "tv.naver.com"].includes(url.hostname) && url.pathname.startsWith("/embed/");
     },
     surfaces: [".pzp-pc__video", ".webplayer-internal-video"],
+    contentIdFromURL: true,
     contentId(player, media) {
       // CHZZK can rebuild its source at another resolution. Only use the VOD
       // route for the single primary content video, never an ad or a preview.

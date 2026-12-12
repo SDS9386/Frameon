@@ -7,16 +7,18 @@
     players: ["#player"],
     navigationKey(url) { return url.pathname; },
     navigationId(url) {
-      const id = url.pathname.match(/^\/(?:player|[\w-]+)\/(\d+)\/?$/);
+      const id = url.pathname.match(/^\/(?:player|[\w-]+)\/(\d+)(?:\/|$)/);
       return id ? url.hostname + "/" + id[1] : null;
     },
     matchFrame(url) {
-      return url.hostname === "play.sooplive.com" || (url.hostname === "vod.sooplive.com" && url.pathname.startsWith("/player/"));
+      return (url.hostname === "play.sooplive.com" && /^\/[\w-]+\/\d+(?:\/|$)/.test(url.pathname)) ||
+        (url.hostname === "vod.sooplive.com" && /^\/player\/\d+(?:\/|$)/.test(url.pathname));
     },
     surfaces: ["#videoLayer"],
+    contentIdFromURL: true,
     contentId(player, media) {
       if (player.id !== "player" || !["livePlayer", "video"].includes(media.id)) return;
-      const match = media.ownerDocument.location.pathname.match(/^\/(?:player|[\w-]+)\/(\d+)\/?$/);
+      const match = media.ownerDocument.location.pathname.match(/^\/(?:player|[\w-]+)\/(\d+)(?:\/|$)/);
       if (match) return media.ownerDocument.location.hostname + "/" + match[1];
     }
   };

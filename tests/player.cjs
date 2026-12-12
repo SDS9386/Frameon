@@ -452,6 +452,197 @@ async function run() {
     await exitPopup();
     console.log("PASS pointer at top repairs a hidden or stripped hint popover");
 
+    await setBody('<div style="content-visibility:hidden">' + article("skipped", "x", 900) +
+      '</div><main style="content-visibility:auto;position:absolute;top:4000px">' +
+      article("offscreen", "v", 550) + "</main>" + article("other", "o", 120));
+    await toggle();
+    await opened("#offscreen");
+    await exitPopup();
+    console.log("PASS content-visibility hidden is excluded while auto and offscreen remain eligible");
+
+    await setBody('<style>.gone {visibility:hidden}</style><main><article class="html5-video-player">' +
+      '<video id="first" data-video-id="v"></video><video id="second" data-video-id="v"></video></article></main>');
+    await toggle();
+    await page.locator("#first").evaluate(v => v.classList.add("gone"));
+    await page.waitForFunction(() => document.querySelector("#second").style.objectFit === "contain", null, {timeout: 3000});
+    await page.locator("main").evaluate(el => { el.style.visibility = "hidden"; });
+    await page.locator("article:popover-open").waitFor({state:"detached",timeout:3000});
+    await exitPopup();
+    console.log("PASS active visibility changes hand off hidden video and release a hidden ancestor");
+
+    for (const mode of ["replace", "late", "nested"]) {
+      await setBody("<main>" + article("copy", "shadow") + "</main>");
+      await toggle();
+      await page.evaluate(mode => {
+        const target = document.querySelector("article"), copy = target.cloneNode(true);
+        const host = document.createElement("div");
+        const attach = h => h.attachShadow({mode:"open"}).append(copy);
+        if (mode === "late") {
+          target.remove();
+          setTimeout(() => {
+            document.querySelector("main").append(host);
+            setTimeout(() => attach(host), 300);
+          }, 700);
+        } else {
+          target.replaceWith(host);
+          setTimeout(() => {
+            if (mode === "replace") return attach(host);
+            const inner = host.attachShadow({mode:"open"}).appendChild(document.createElement("div"));
+            setTimeout(() => attach(inner), 400);
+          }, 350);
+        }
+        window.pendingCopy = copy;
+      }, mode);
+      await page.waitForFunction(() => pendingCopy.isConnected && !pendingCopy.hasAttribute("popover") &&
+        !pendingCopy.style.position && !pendingCopy.getAttributeNames().some(n => n.startsWith("data-broadcast-layout-")),
+        null, {timeout:3500});
+      await page.evaluate(() => { delete window.pendingCopy; });
+      await exitPopup();
+    }
+    console.log("PASS replacement, late and nested shadow hosts each get a bounded discovery interval");
+
+    await setBody(article("styled","style"));
+    const styled = page.locator("#styled");
+    await styled.evaluate(el => {
+      el.style.cssText = "--gap:12px;--bg:rgb(10,20,30);--edge:2px solid red;--crop:hidden;" +
+        "margin:var(--gap)!important;padding:var(--gap);border:var(--edge);" +
+        "inset:var(--gap);background:var(--bg);overflow:var(--crop)";
+    });
+    const declarations = () => styled.evaluate(el => ["margin","padding","border","inset","background","overflow"]
+      .map(name => [el.style.getPropertyValue(name),el.style.getPropertyPriority(name)]));
+    const originals = await declarations();
+    await toggle();
+    assert.equal(await styled.evaluate(el => el.style.getPropertyPriority("width")), "important");
+    await exitPopup();
+    assert.deepEqual(await declarations(), originals);
+    console.log("PASS variable shorthands and their priorities survive important inline layout");
+
+    await page.evaluate(() => history.replaceState({}, "", "/shorts/A"));
+    await setBody('<main><ytd-reel-video-renderer is-active>' + article("oldReel","") +
+      '</ytd-reel-video-renderer><ytd-reel-video-renderer>' + article("adjacent","") + "</ytd-reel-video-renderer></main>");
+    await toggle();
+    await opened("#oldReel");
+    await page.evaluate(() => {
+      const [a,b] = document.querySelectorAll("ytd-reel-video-renderer");
+      a.removeAttribute("is-active");
+      b.setAttribute("is-active", "");
+      history.pushState({}, "", "/shorts/B");
+    });
+    await opened("#adjacent");
+    await page.evaluate(() => history.pushState({}, "", "/shorts/C"));
+    await settle();
+    await page.evaluate(html => {
+      document.querySelector("[is-active]").removeAttribute("is-active");
+      const reel = document.querySelector("main").appendChild(document.createElement("ytd-reel-video-renderer"));
+      reel.setAttribute("is-active","");
+      reel.innerHTML = html;
+    }, article("inserted",""));
+    await opened("#inserted");
+    await exitPopup();
+    console.log("PASS active Shorts reel switches across preloaded and delayed players");
+
+    await page.evaluate(() => history.replaceState({}, "", "/watch?v=A"));
+    await setBody('<ytd-watch-flexy video-id="A"><div id="movie_player"><video></video></div></ytd-watch-flexy><aside></aside>');
+    await toggle();
+    await page.evaluate(async html => {
+      history.pushState({}, "", "/watch?v=B");
+      document.querySelector("aside").innerHTML = html;
+      const preview = document.querySelector("aside video");
+      const canvas = document.createElement("canvas");
+      preview.muted = true;
+      preview.srcObject = canvas.captureStream(10);
+      canvas.getContext("2d").fillRect(0,0,20,20);
+      await preview.play();
+    }, article("preview",""));
+    await settle();
+    assert.equal(await page.locator("#preview:popover-open").count(), 0);
+    await page.locator("ytd-watch-flexy").evaluate(el => el.setAttribute("video-id","B"));
+    await settle();
+    await opened("#movie_player");
+    await page.evaluate(() => document.querySelector("aside video").srcObject.getTracks().forEach(t => t.stop()));
+    await exitPopup();
+    console.log("PASS delayed expected watch ID wins over a playing preview");
+
+    for (const destination of ["/results?search_query=next", "/watch?v=C"]) {
+      await setBody(article("returned","B"));
+      await toggle();
+      await page.evaluate(url => history.pushState({}, "", url), destination);
+      await settle();
+      await page.evaluate(() => history.back());
+      await page.waitForURL("**/watch?v=B");
+      await settle();
+      await opened("#returned");
+      await page.locator("#returned").evaluate((el,html) => { el.outerHTML = html; }, article("unrelated","D"));
+      await settle();
+      assert.equal(await page.locator("article:popover-open").count(), 0);
+      await exitPopup();
+    }
+    console.log("PASS cancelled navigation restores selection before unrelated media replaces the player");
+
+    const watchPlayer = videoId => `<ytd-watch-flexy video-id="${videoId}"><div id="movie_player"><video></video></div></ytd-watch-flexy>`;
+    const startWatch = async () => {
+      await page.evaluate(() => history.replaceState({}, "", "/watch?v=A"));
+      await setBody(watchPlayer("A"));
+      await toggle();
+      await opened("#movie_player");
+    };
+    const afterTimeout = async check => {
+      // Advance only the content script's clock, without forcing a refresh.
+      await evaluate("performance.now = () => Performance.prototype.now.call(performance) + 9000; 0");
+      try { await check(); }
+      finally { await evaluate("delete performance.now"); }
+    };
+
+    await startWatch();
+    await page.evaluate(() => {
+      history.pushState({}, "", "/shorts/shortS1");
+      document.querySelector("ytd-watch-flexy").outerHTML = '<ytd-reel-video-renderer is-active>' +
+        '<article id="shortsPlayer" class="html5-video-player"><video></video></article></ytd-reel-video-renderer>';
+    });
+    await opened("#shortsPlayer");
+    await afterTimeout(async () => {
+      await page.evaluate(() => history.replaceState({}, "", "/shorts/shortS1?t=9"));
+      await settle();
+      await opened("#shortsPlayer");
+    });
+    await exitPopup();
+    console.log("PASS watch to ID-less active Shorts reel stays selected past the navigation timeout");
+
+    for (const id of ["D", "A"]) {
+      await startWatch();
+      await page.evaluate(() => {
+        history.pushState({}, "", "/results?search_query=slow");
+        document.querySelector("ytd-watch-flexy").outerHTML = "<main>Results</main>";
+      });
+      await settle();
+      await afterTimeout(async () => {
+        await page.evaluate(({id, html}) => {
+          history.pushState({}, "", "/watch?v=" + id);
+          document.querySelector("main").outerHTML = html;
+        }, {id, html: watchPlayer(id)});
+        await opened("#movie_player");
+        await page.locator("ytd-watch-flexy").evaluate((el, html) => { el.outerHTML = html; }, watchPlayer("C"));
+        await settle();
+        assert.equal(await page.locator("#movie_player:popover-open").count(), 0);
+      });
+      await exitPopup();
+    }
+    console.log("PASS expired results navigation selects either a new or returning video and rejects unrelated replacements");
+
+    await startWatch();
+    await page.evaluate(() => history.pushState({}, "", "/watch?v=B"));
+    await settle();
+    await afterTimeout(async () => {
+      const player = page.locator("ytd-watch-flexy");
+      await player.evaluate(el => el.setAttribute("video-id", "C"));
+      await settle();
+      assert.equal(await page.locator("#movie_player:popover-open").count(), 0);
+      await player.evaluate(el => el.setAttribute("video-id", "A"));
+      await opened("#movie_player");
+    });
+    await exitPopup();
+    console.log("PASS timeout on an unchanged watch route restores the previous video selection");
+
     const vod = '<div class="pzp pzp-pc--vod"><video class="webplayer-internal-video"></video>' +
       '<button class="pzp-pc-fullscreen-button">Full</button></div>';
     await context.route("https://chzzk.naver.com/**", r => r.fulfill({contentType: "text/html", body: "<main>" + vod + "</main>"}));
@@ -469,6 +660,44 @@ async function run() {
     await exitPopup();
     assert.equal(await page.locator(".pzp:popover-open").count(), 0);
     console.log("PASS CHZZK VOD quality source replacement and ambiguous primary players");
+
+    const soop = '<article id="player"><video id="video"></video></article>';
+    await context.route("https://*.sooplive.com/**", r => r.fulfill({contentType:"text/html",body:"<main>" + soop + "</main>"}));
+    for (const [path,html] of [["https://chzzk.naver.com/video/",vod],["https://vod.sooplive.com/player/",soop]]) {
+      await page.goto(path + "111");
+      await toggle();
+      await page.evaluate(url => history.pushState({}, "", url), path + "222");
+      await settle();
+      await page.evaluate(html => {
+        document.querySelector("main").replaceChildren();
+        document.body.appendChild(document.createElement("section")).innerHTML = html;
+      },html);
+      await opened("section > :first-child");
+      await exitPopup();
+    }
+    console.log("PASS CHZZK and SOOP route IDs wait for delayed VOD container replacement");
+
+    await page.goto("https://vod.sooplive.com/player/12345/catch");
+    await page.locator("video").evaluate(el => { el.srcObject = new MediaStream(); });
+    await toggle();
+    await page.locator("main").evaluate((el,html) => {
+      el.innerHTML = html;
+      el.querySelector("video").srcObject = new MediaStream();
+    },soop);
+    await opened("#player");
+    await exitPopup();
+    await page.goto("https://play.sooplive.com/channel/12345");
+    for (const path of ["/login/callback","/","/channel/12345"]) {
+      await setBody('<iframe src="https://play.sooplive.com' + path + '"></iframe>');
+      await page.frameLocator("iframe").locator("video").waitFor();
+      await page.frameLocator("iframe").locator("main").evaluate(el => el.remove());
+      if (path === "/channel/12345") {
+        await toggle();
+        await opened("iframe");
+        await exitPopup();
+      } else await assert.rejects(toggle, /플레이어를 찾지 못했습니다/);
+    }
+    console.log("PASS SOOP VOD subpath keeps its quality identity and only broadcast frames expand");
   } finally {
     await context.close();
   }

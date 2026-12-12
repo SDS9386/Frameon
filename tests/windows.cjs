@@ -13,14 +13,22 @@ async function exercisePermissions() {
     const tab = {id: 1, url: "https://custom.test/watch"};
     let granted = scenario === "existing";
     let registered = false;
+    let badge = "!", title = "";
     const event = {addListener() {}};
     const commands = {onCommand: event, async getAll() { return [{name: "toggle", shortcut: "Ctrl+Shift+M"}]; }};
     const chrome = {
       commands, storage: {local: {}},
+      action: {
+        async getBadgeText() { return badge; }, async getTitle() { return title; },
+        async setBadgeText(data) { badge = data.text; }, async setTitle(data) { title = data.title; }
+      },
       runtime: {onInstalled: event, onStartup: event, onMessage: event, getManifest: () => JSON.parse(read("manifest.json"))},
       tabs: {onRemoved: event, onAttached: event, onUpdated: event,
         async get() { return tab; }, async query() { return [tab]; },
-        async sendMessage() { throw new Error("no receiver"); }},
+        async sendMessage() {
+          if (scenario === "success") return {ok: true, customOrigin: origin};
+          throw new Error("no receiver");
+        }},
       permissions: {onRemoved: event, async contains() { return granted; },
         async request() {
           granted = true;
@@ -53,7 +61,11 @@ async function exercisePermissions() {
       assert.equal(calls, 2);
       console.log("PASS mixed-DPI resize re-applies both dimensions once");
     }
-    await assert.rejects(worker.inject(1), /이 사이트 추가/);
+    await assert.rejects(worker.inject(1), error => {
+      title = error.message;
+      return /이 사이트 추가/.test(title);
+    });
+    if (scenario === "inject") title = "배치 실패";
     const nodes = new Map();
     const document = {querySelector(selector) {
       if (!nodes.has(selector)) nodes.set(selector, {disabled: true, addEventListener(name, fn) { this[name] = fn; }});
@@ -72,15 +84,19 @@ async function exercisePermissions() {
     assert.equal(granted, ["existing", "concurrent", "inject", "success"].includes(scenario), scenario);
     assert.equal(registered, ["concurrent", "inject", "success"].includes(scenario), scenario);
     if (scenario === "success") {
+      assert.equal(badge, "");
+      assert.equal(title, chrome.runtime.getManifest().name);
       assert.match(nodes.get("#status").textContent, /영상 창 열기.*Ctrl\+Shift\+M/);
       assert.doesNotMatch(nodes.get("#status").textContent, /전체화면/);
     }
+    if (scenario === "inject") assert.deepEqual([badge, title], ["!", "배치 실패"]);
     if (scenario === "existing") {
       await worker.rollbackGrant("https://www.youtube.com/*", true);
       assert.equal(granted, true);
     }
   }
   console.log("PASS permission rollback preserves existing and registered sites, Korean guidance uses assigned shortcut");
+  console.log("PASS cached ready response cannot bypass registration, successful add clears only the matching site error");
 }
 
 async function exerciseWindows(worker, context, ids, pages) {
@@ -107,6 +123,14 @@ async function exerciseWindows(worker, context, ids, pages) {
     await op(id, "restore");
     assert.deepEqual(await state(), ids.map((id, i) => [id, i < 3 ? group : -1]));
   }
+  // Move the group right by putting its former right neighbor before it.
+  await op(b);
+  await worker.evaluate(async ([a,d]) => chrome.tabs.move(d, {index: (await chrome.tabs.get(a)).index}), [a,d]);
+  await op(b, "restore");
+  assert.deepEqual((await state()).slice(0, 4), [[d, -1], [a, group], [b, group], [c, group]]);
+  await worker.evaluate(async ([c,d]) => chrome.tabs.move(d, {index: (await chrome.tabs.get(c)).index}), [c,d]);
+  assert.deepEqual((await state()).map(([id]) => id), ids);
+  console.log("PASS moved group keeps internal neighbor order");
   await worker.evaluate(ids => chrome.tabs.ungroup(ids), [a, b, c]);
   await op(b);
   const collision = await groupTabs([a, c]);
@@ -167,14 +191,163 @@ async function exerciseWindows(worker, context, ids, pages) {
   assert.deepEqual(result.after, result.before);
   assert.equal(result.badge, "!");
   assert.match(result.status.message, /배치할 수 없습니다/);
+  for (const state of ["maximized", "fullscreen", "minimized"]) {
+    const rollback = await worker.evaluate(async ([id, state]) => {
+      const win = (await record(id)).popup;
+      const bounds = async () => {
+        const {left, top, width, height} = await chrome.windows.get(win);
+        return [left, top, width, height];
+      };
+      await chrome.windows.update(win, {left: 75, top: 85, width: 500, height: 312});
+      const before = await bounds();
+      await chrome.windows.update(win, {state});
+      const failed = await enqueue(() => perform("tile", id, {left: 0, top: 0, width: 20, height: 20}))
+        .then(() => false, () => true);
+      const previous = (await chrome.windows.get(win)).state;
+      await chrome.windows.update(win, {state: "normal"});
+      return {failed, previous, before, after: await bounds()};
+    }, [b, state]);
+    assert.ok(rollback.failed);
+    assert.equal(rollback.previous, state);
+    assert.deepEqual(rollback.after, rollback.before);
+  }
+  console.log("PASS failed tile preserves normal bounds under maximized, fullscreen and minimized states");
   await op(b, "restore");
   console.log("PASS tile failure restores previous bounds and reports an error");
+}
+
+async function exerciseRaces(worker, context, id, page) {
+  const op = action => worker.evaluate(([action,id]) => enqueue(() => perform(action,id)), [action,id]);
+  for (const stayInPopup of [false, true]) {
+    await page.goto("https://www.youtube.com/watch?v=cached" + stayInPopup);
+    await page.evaluate(() => {
+      window.addEventListener("pageshow", e => { window.restored = e.persisted; });
+      const button = document.querySelector("#movie_player").appendChild(document.createElement("button"));
+      button.className = "ytp-fullscreen-button";
+      button.textContent = "Full";
+      button.onclick = () => { window.clicked = true; };
+    });
+    await op("toggle");
+    await page.goto("https://www.youtube.com/watch?v=next");
+    await page.locator("#movie_player:popover-open").waitFor({timeout: 3000});
+    if (!stayInPopup) await op("restore");
+    await page.evaluate(() => history.back());
+    await page.waitForFunction(() => window.restored, null, {timeout: 4000});
+    if (stayInPopup) {
+      await page.locator("#movie_player:popover-open").waitFor({timeout: 3000});
+      await op("restore");
+    }
+    assert.equal(await page.locator(":popover-open").count(), 0);
+    await page.locator("button").click();
+    assert.equal(await page.evaluate(() => window.clicked), true);
+  }
+  console.log("PASS BFCache resumes in a popup only and releases normal-tab fullscreen controls");
+
+  let requests = 0;
+  await page.route("https://slow.test/**", route => {
+    if (route.request().isNavigationRequest()) {
+      requests++;
+      return route.fulfill({contentType: "text/html", body: '<img src="/slow.png">'});
+    }
+    return page.waitForTimeout(600).then(() => route.abort()).catch(() => {});
+  });
+  for (const action of ["restore", "toggle"]) {
+    await op("toggle");
+    await page.goto("https://slow.test/" + action, {waitUntil: "domcontentloaded"});
+    assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).status, id), "loading");
+    await op(action);
+    await page.waitForLoadState("load");
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "navigate");
+    await page.goto("https://www.youtube.com/watch?v=loaded");
+  }
+  assert.equal(requests, 2);
+  console.log("PASS direct restore and toggle do not reload an unsupported document in flight");
+
+  await op("toggle");
+  const time = await page.evaluate(() => performance.timeOrigin);
+  await worker.evaluate(async id => {
+    const send = chrome.tabs.sendMessage;
+    chrome.tabs.sendMessage = async (tabId, msg, options) => {
+      if (tabId === id && msg.method === "stop") throw new Error("content script unloaded");
+      return send(tabId, msg, options);
+    };
+    try { await enqueue(() => perform("restore", id)); }
+    finally { chrome.tabs.sendMessage = send; }
+  }, id);
+  await page.waitForFunction(t => performance.timeOrigin !== t, time, {timeout:4000});
+  await page.waitForLoadState("load");
+  assert.equal(await page.locator(":popover-open").count(), 0);
+  console.log("PASS loss of the active script in a loaded document still triggers cleanup by reload");
+
+  const manual = await worker.evaluate(async id => {
+    const {windowId,index} = await chrome.tabs.get(id);
+    await chrome.tabs.update(id, {pinned: true});
+    await enqueue(() => perform("toggle",id));
+    const moved = chrome.tabs.move(id, {windowId,index: -1});
+    const restoring = enqueue(() => perform("restore",id));
+    const before = await moved;
+    await restoring;
+    const after = await chrome.tabs.get(id);
+    await chrome.tabs.update(id, {pinned:false});
+    await chrome.tabs.move(id, {index});
+    return [[before.index,before.pinned],[after.index,after.pinned]];
+  }, id);
+  assert.equal(manual[0][1], false);
+  assert.deepEqual(manual[1], manual[0]);
+  console.log("PASS manual attach racing a restore preserves the chosen position and pin");
+
+  const transfer = await worker.evaluate(async id => {
+    const {windowId,index} = await chrome.tabs.get(id);
+    const other = await chrome.windows.create({type:"normal",url:"about:blank"});
+    const create = chrome.windows.create;
+    chrome.windows.create = async options => {
+      await chrome.tabs.move(id, {windowId:other.id,index:-1});
+      return create(options);
+    };
+    try {
+      const error = await enqueue(() => perform("toggle",id)).then(() => "", e => e.message);
+      return {error, inOther:(await chrome.tabs.get(id)).windowId === other.id, active:!!await record(id)};
+    } finally {
+      chrome.windows.create = create;
+      await chrome.tabs.move(id, {windowId,index});
+      await chrome.windows.remove(other.id);
+    }
+  }, id);
+  assert.match(transfer.error, /다른 창/);
+  assert.ok(transfer.inOther && !transfer.active);
+  console.log("PASS an external attach during popup creation wins over the stale source");
+
+  const anchor = await context.newPage();
+  await anchor.goto("https://www.youtube.com/watch?v=origin");
+  const anchorId = await worker.evaluate(async () => (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0].id);
+  const tmp = await context.newPage();
+  await tmp.goto("https://www.youtube.com/watch?v=close");
+  const outcome = await worker.evaluate(async anchorId => {
+    const [tab] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
+    const origin = await chrome.windows.create({type:"normal",tabId:anchorId});
+    await chrome.tabs.move(tab.id, {windowId:origin.id,index:-1});
+    await enqueue(() => perform("toggle",tab.id));
+    const move = chrome.tabs.move;
+    chrome.tabs.move = async (id, options) => {
+      chrome.tabs.move = move;
+      await chrome.windows.remove(origin.id);
+      return move(id, options);
+    };
+    try {
+      const result = await enqueue(() => perform("restore", tab.id));
+      const current = await chrome.tabs.get(tab.id);
+      return [result.active, current.windowId !== origin.id, (await chrome.windows.get(current.windowId)).type];
+    } finally { chrome.tabs.move = move; }
+  }, anchorId);
+  assert.deepEqual(outcome, [false,true,"normal"]);
+  await tmp.close();
+  console.log("PASS losing the origin during tabs.move falls back to a new normal window");
 }
 
 async function run() {
   await exercisePermissions();
   const context = await chromium.launchPersistentContext("", {
-    channel: "chrome", headless: true, ignoreDefaultArgs: ["--disable-extensions"],
+    channel: "chrome", headless: true, ignoreDefaultArgs: ["--disable-extensions", "--disable-back-forward-cache"],
     args: ["--enable-unsafe-extension-debugging"]
   });
   try {
@@ -224,6 +397,7 @@ async function run() {
     console.log("PASS all 36 three-window detach/restore order combinations");
 
     await exerciseWindows(worker, context, ids, pages);
+    await exerciseRaces(worker, context, ids[3], pages[3]);
 
     const pinned = await worker.evaluate(async ids => {
       for (const i of [0, 1, 2]) await chrome.tabs.update(ids[i], {pinned: true});

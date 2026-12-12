@@ -6,20 +6,21 @@
   let active = false;
   let selection = null;
   let pendingNavigation = null;
-  const pendingShadowHosts = new Set();
+  const pendingShadowHosts = new Map();
   let shadowTimer;
   let discovery = null;
   let needsDiscovery = true;
   const promoted = new Set();
   let timer;
   let refreshPending = false;
+  let visibilityDirty = false;
   const dirtyStyles = new Set();
   let url;
   let panel;
   let label;
   const observers = new Map();
   const frameListeners = new Set();
-  const attributeFilter = ["controls", "src", "hidden", "id", "class", "style", "popover", "data-video-id", "data-content-id", "video-id"];
+  const attributeFilter = ["controls", "src", "hidden", "id", "class", "style", "popover", "data-video-id", "data-content-id", "video-id", "is-active"];
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
   const playerAttributes = new MutationObserver(onChanges);
@@ -71,7 +72,8 @@
     return !rect.width || !rect.height;
   }
   function isVisible(el) {
-    return el.ownerDocument.defaultView?.getComputedStyle(el).visibility === "visible";
+    return el.ownerDocument.defaultView?.getComputedStyle(el).visibility === "visible" &&
+      el.checkVisibility?.() !== false;
   }
   function isOpaque(media) {
     for (let el = media; el; el = composedParent(el)) {
@@ -119,7 +121,8 @@
       const hiddenFrames = enclosing.filter(isCollapsed);
       const visible = isVisible(media) && isVisible(player) && enclosing.every(isVisible);
       if (rect.width && rect.height && !hiddenFrames.length && visible) {
-        candidates.push({media, player, enclosing, priority, opaque: isOpaque(media), area: rect.width * rect.height});
+        const activeReel = !!platform.isActiveReel?.(player);
+        candidates.push({media, player, enclosing, activeReel, priority, opaque: isOpaque(media), area: rect.width * rect.height});
       } else if (!selection || matchesSelection({media, player, enclosing})) {
         if (!visible) {
           for (let node = media; node; node = composedParent(node)) hiddenVisibility.add(node);
@@ -133,19 +136,21 @@
     }
     if (platform && platform.route.test(location.pathname)) visit(document, []);
     roots.add(document);
-    candidates.sort((a, b) => b.opaque - a.opaque || b.priority - a.priority || b.area - a.area);
+    candidates.sort((a, b) => b.opaque - a.opaque || b.activeReel - a.activeReel ||
+      b.priority - a.priority || b.area - a.area);
     const best = candidates[0];
     return {roots, frames, candidates, best, hiddenPopovers, hiddenSizes, hiddenVisibility};
   }
 
   function identity({player, media}) {
     const mediaId = media.getAttribute("data-video-id") || media.getAttribute("data-content-id");
-    const contentId = mediaId || player.getAttribute("data-video-id") || player.getAttribute("data-content-id") ||
-      platform.contentId?.(player, media) || null;
+    const domId = mediaId || player.getAttribute("data-video-id") || player.getAttribute("data-content-id");
+    const contentId = domId || platform.contentId?.(player, media) || null;
+    const fromRoute = !domId && !!contentId && platform.contentIdFromURL;
     // A media URL is used only for equality in this document. Never fetch or persist it.
     const stream = media.srcObject;
     const source = stream ? null : media.currentSrc || media.src;
-    return {contentId, mediaId, stream, source};
+    return {contentId, mediaId, stream, source, fromRoute};
   }
 
   function remember(best, candidates) {
@@ -221,7 +226,7 @@
 
   function onMetadata(event) {
     if (!active) return;
-    if (pendingNavigation && (discovery?.best?.media === event.target || !discovery?.best)) return discoverSoon();
+    if (pendingNavigation && event.target.localName === "video") return discoverSoon();
     if (!selection) return;
     if (selection.best.media === event.target) {
       const next = identity(selection.best);
@@ -247,16 +252,39 @@
   // A history update may precede the new DOM or metadata by several frames.
   // Keep displaying the old target without committing it as the new selection.
   function navigationTarget(result) {
-    const {previous, expectedId} = pendingNavigation;
-    const candidate = result.candidates.find(c => !previous.otherPlayers.has(c.player) ||
-      (expectedId && identity(c).contentId === expectedId));
+    const {previous, expectedId, fromURL} = pendingNavigation;
+    const old = previous.key;
+    const sameNodes = c => c.media === previous.best.media && c.player === previous.best.player;
+    const unchanged = (c, next) => sameNodes(c) && next.source === old.source && next.stream === old.stream;
+    const exact = expectedId && result.candidates.find(c => {
+      const next = identity(c);
+      // A route-derived ID can change while the old VOD is still on screen.
+      return next.contentId === expectedId && (url === fromURL || !next.fromRoute || !unchanged(c, next));
+    });
+    if (exact) {
+      pendingNavigation = null;
+      return exact;
+    }
+    if (fromURL === url) {
+      selection = previous;
+      pendingNavigation = null;
+      return chooseTarget(result);
+    }
+    if (expectedId && old.contentId) {
+      // A new active Shorts reel may have no ID. Never accept an unrelated
+      // playing preview or a reel whose explicit ID conflicts with the URL.
+      const reel = result.candidates.find(c => c.activeReel && !sameNodes(c) && !identity(c).contentId);
+      if (!reel) return result.candidates.find(sameNodes) || null;
+      pendingNavigation = null;
+      return reel;
+    }
+    const candidate = result.candidates.find(c => c.activeReel || !previous.otherPlayers.has(c.player) ||
+      (location.pathname.startsWith("/shorts/") && c.media.paused === false));
     if (!candidate) return null;
     const next = identity(candidate);
-    const old = previous.key;
-    const stale = next.contentId && old.contentId ? next.contentId === old.contentId
-      : candidate.media === previous.best.media && candidate.player === previous.best.player &&
-        next.source === old.source && next.stream === old.stream;
-    if (!stale) pendingNavigation = null;
+    if (next.contentId && old.contentId ? next.contentId !== old.contentId : !unchanged(candidate, next)) {
+      pendingNavigation = null;
+    }
     return candidate;
   }
 
@@ -340,15 +368,36 @@
       el.style.setProperty(name, old.value, old.priority);
     }
   }
+  // CSSOM reports empty longhand values for a shorthand awaiting var() substitution.
+  function variableShorthands(style, values) {
+    const saved = [];
+    for (const name of ["margin", "padding", "border", "inset", "background", "overflow"]) {
+      const value = style.getPropertyValue(name);
+      if (!/var\(/i.test(value)) continue;
+      const parts = Object.keys(longhands({[name]: "initial"}));
+      if (parts.some(part => part in values)) {
+        saved.push({name, value, priority: style.getPropertyPriority(name), parts});
+      }
+    }
+    return saved;
+  }
+  function restoreShorthands(style, saved) {
+    for (const {name, value, priority, parts} of saved) {
+      // Retain any explicit per-side changes made while the player was open.
+      const overrides = parts.map(p => [p, style.getPropertyValue(p), style.getPropertyPriority(p)]);
+      style.setProperty(name, value, priority);
+      for (const [p, v, important] of overrides) if (v) style.setProperty(p, v, important);
+    }
+  }
   function cleanCopy(el) {
     const token = el.getAttribute(stamp);
     const original = originals.get(token);
     if (el === original) return;
-    const snapshot = released.get(token);
-    const props = applied.get(original) || snapshot?.props;
-    if (!props) return;
-    for (const [name, old] of props) restoreProperty(el, name, old);
-    if ((promoted.has(original) || snapshot?.wasPromoted) && el.getAttribute("popover") === "manual") el.removeAttribute("popover");
+    const snapshot = applied.get(original) || released.get(token);
+    if (!snapshot) return;
+    for (const [name, old] of snapshot.props) restoreProperty(el, name, old);
+    restoreShorthands(el.style, snapshot.shorthands);
+    if ((promoted.has(original) || snapshot.wasPromoted) && el.getAttribute("popover") === "manual") el.removeAttribute("popover");
     el.removeAttribute(stamp);
   }
   function cleanShadowCopies(root) {
@@ -414,9 +463,9 @@
     // Preserve property priorities and any later inline changes made by the site.
     const now = performance.now();
     for (const [token, snapshot] of released) if (now >= snapshot.expires) released.delete(token);
-    for (const [el, props] of applied) {
+    for (const [el, {props, shorthands}] of applied) {
       if (active && !desired.has(el)) {
-        released.set(tokens.get(el), {props: new Map(props), wasPromoted: previousTargets.has(el), expires: now + 2000});
+        released.set(tokens.get(el), {props: new Map(props), shorthands, wasPromoted: previousTargets.has(el), expires: now + 2000});
       }
       for (const [name, old] of props) {
         if (desired.get(el)?.[name] !== undefined) continue;
@@ -424,6 +473,7 @@
         props.delete(name);
       }
       if (!props.size) {
+        restoreShorthands(el.style, shorthands);
         originals.delete(tokens.get(el));
         tokens.delete(el);
         el.removeAttribute(stamp);
@@ -432,10 +482,10 @@
     }
     for (const [el, values] of desired) {
       if (!el.style) continue;
-      let props = applied.get(el);
+      let props = applied.get(el)?.props;
       if (!props) {
         props = new Map();
-        applied.set(el, props);
+        applied.set(el, {props, shorthands: variableShorthands(el.style, values)});
         const value = String(++nextStamp);
         tokens.set(el, value);
         originals.set(value, el);
@@ -495,7 +545,7 @@
   }
 
   function styleNeedsRepair(el) {
-    const properties = applied.get(el);
+    const properties = applied.get(el)?.props;
     if (!properties) return false;
     for (const [name, state] of properties) {
       if (el.style.getPropertyValue(name) !== state.written ||
@@ -507,6 +557,12 @@
     if (active && !timer) timer = setTimeout(() => {
       timer = 0;
       let update = refreshPending;
+      const best = discovery?.best;
+      if (visibilityDirty && best && ![best.media, best.player, ...best.enclosing].every(isVisible)) {
+        needsDiscovery = true;
+        update = true;
+      }
+      visibilityDirty = false;
       if (!update) {
         for (const el of dirtyStyles) {
           if (styleNeedsRepair(el)) { update = true; break; }
@@ -528,18 +584,23 @@
   function refresh(requirePlayer = false) {
     const currentURL = new URL(location.href);
     const pageURL = navigationKey(currentURL);
-    if (url !== pageURL) {
-      const previous = selection || pendingNavigation?.previous;
-      pendingNavigation = previous ? {previous, expectedId: platform.navigationId?.(currentURL),
-        expiresAt: performance.now() + 8000} : null;
-      selection = null;
-      needsDiscovery = true;
-      url = pageURL;
-    }
-    if (pendingNavigation && performance.now() >= pendingNavigation.expiresAt) {
-      selection = pendingNavigation.previous;
+    const now = performance.now();
+    const expired = pendingNavigation && now >= pendingNavigation.expiresAt;
+    if (expired) {
+      // Only a timeout on the same route should restore the previous selection.
+      selection = url === pageURL ? pendingNavigation.previous : null;
       pendingNavigation = null;
       needsDiscovery = true;
+    }
+    if (url !== pageURL) {
+      const previous = !expired && (selection || pendingNavigation?.previous);
+      if (previous) {
+        pendingNavigation = {previous, fromURL: pendingNavigation?.fromURL ?? url,
+          expectedId: platform.navigationId?.(currentURL), expiresAt: now + 8000};
+        selection = null;
+      }
+      needsDiscovery = true;
+      url = pageURL;
     }
     if (needsDiscovery || !discovery || (discovery.best && !targetConnected(discovery.best))) {
       const result = scan();
@@ -634,24 +695,25 @@
   // attachShadow itself produces no mutation record. Only check recently
   // encountered hosts, for a bounded time while there is no selected player.
   function waitForShadow(host) {
-    if (!active || discovery?.best || !host?.isConnected || host.shadowRoot ||
+    if (!active || !host?.isConnected || host.shadowRoot || pendingShadowHosts.has(host) ||
         host.nodeType !== Node.ELEMENT_NODE || pendingShadowHosts.size >= 200) return;
-    pendingShadowHosts.add(host);
-    if (shadowTimer) return;
+    pendingShadowHosts.set(host, performance.now() + 850);
+    if (!discovery?.best) startShadowChecks();
+  }
+  function startShadowChecks() {
+    if (shadowTimer || !pendingShadowHosts.size) return;
     const delays = [150, 250, 450];
     let attempt = 0;
     function check() {
       if (!active || discovery?.best) return cancelShadowChecks();
-      for (const el of pendingShadowHosts) {
-        if (!el.isConnected) pendingShadowHosts.delete(el);
-        else if (el.shadowRoot) {
-          cancelShadowChecks();
-          discoverSoon();
-          return;
-        }
+      const now = performance.now();
+      let next = delays[Math.min(++attempt, delays.length - 1)];
+      for (const [el, expires] of pendingShadowHosts) {
+        if (el.isConnected && el.shadowRoot) discoverSoon();
+        if (!el.isConnected || el.shadowRoot || now >= expires) pendingShadowHosts.delete(el);
+        else next = Math.min(next, expires - now);
       }
-      if (++attempt === delays.length || !pendingShadowHosts.size) return cancelShadowChecks();
-      shadowTimer = setTimeout(check, delays[attempt]);
+      shadowTimer = pendingShadowHosts.size ? setTimeout(check, Math.ceil(next)) : 0;
     }
     shadowTimer = setTimeout(check, delays[0]);
   }
@@ -671,7 +733,7 @@
           if (observeFrameContents(el)) return true;
         } else if (frameListeners.has(el)) pruneFrameScope();
       }
-      if (!discovery.best && (el.localName === "video" || el.localName === "source")) return true;
+      if ((!discovery.best || pendingNavigation) && (el.localName === "video" || el.localName === "source")) return true;
       const root = el.shadowRoot;
       if (!root) {
         if (added && !discovery.best) waitForShadow(el);
@@ -699,16 +761,23 @@
 
   function onChanges(changes) {
     const best = discovery?.best;
+    const detached = best && !targetConnected(best);
     for (const change of changes) {
       if (change.type !== "childList") continue;
       for (const node of change.addedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        if (detached) waitForShadow(node);
         if (node.hasAttribute(stamp)) cleanCopy(node);
         if (node.childElementCount) for (const child of node.querySelectorAll("[" + stamp + "]")) cleanCopy(child);
       }
     }
-    if (best && !targetConnected(best)) return discoverSoon();
+    if (detached) return discoverSoon();
     for (const change of changes) {
+      if (best && attributeTargets.has(change.target) &&
+          (change.attributeName === "class" || change.attributeName === "style")) {
+        visibilityDirty = true;
+        armTimer();
+      }
       if (change.type === "childList") {
         if (panel && !panel.isConnected) schedule();
         // A move can preserve both selected nodes and their relationship while
@@ -716,9 +785,11 @@
         if (best) {
           for (const node of change.removedNodes) if (attributeTargets.has(node)) return discoverSoon();
         }
-        if (best && !withinPlayer(change.target, best.player)) continue;
+        if (best && !pendingNavigation && !withinPlayer(change.target, best.player)) continue;
         for (const node of change.removedNodes) if (inspectBranch(node, false)) return discoverSoon();
         for (const node of change.addedNodes) if (node.isConnected && inspectBranch(node, true)) return discoverSoon();
+      } else if (pendingNavigation && ["is-active", "video-id", "data-video-id", "data-content-id"].includes(change.attributeName)) {
+        return discoverSoon();
       } else if (!best && discovery?.hiddenVisibility?.has(change.target) &&
                  ["style", "class", "hidden"].includes(change.attributeName)) {
         return discoverSoon();
@@ -775,6 +846,13 @@
       for (const frame of result.best.enclosing) waitingSizes.observe(frame);
     } else {
       waitForShadow(selection?.container);
+      // A newly discovered shadow can itself contain a not-yet-upgraded host.
+      for (const root of result.roots) {
+        if (!root.host || observers.has(root)) continue;
+        const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        while (pendingShadowHosts.size < 200 && walker.nextNode()) waitForShadow(walker.currentNode);
+      }
+      startShadowChecks();
       for (const target of result.hiddenSizes || []) waitingSizes.observe(target);
       const targets = new Set(result.hiddenPopovers);
       if (selection) {
@@ -787,8 +865,9 @@
     }
     // Keep structural observation for replacement players and cloned styles.
     // Once selected, only the media and its ancestors can affect our applied layout or identity.
-    if (searching !== !result.best) {
-      searching = !result.best;
+    const watchAttributes = !result.best || !!pendingNavigation;
+    if (searching !== watchAttributes) {
+      searching = watchAttributes;
       for (const [root, observer] of observers) observer.observe(root, searching ? discoveryOptions : treeOptions);
     }
     const targets = new Set();
@@ -813,6 +892,7 @@
   }
   function stop() {
     active = false;
+    window.removeEventListener("pagehide", stop);
     window.removeEventListener("click", handlePopupClick, true);
     selection = null;
     pendingNavigation = null;
@@ -822,6 +902,7 @@
     url = undefined;
     clearTimeout(timer); timer = 0;
     refreshPending = false;
+    visibilityDirty = false;
     dirtyStyles.clear();
     for (const [root, observer] of observers) detachRoot(root, observer);
     observers.clear();
@@ -851,6 +932,13 @@
     }
   }
   window.addEventListener("keydown", handleEscape, {capture: true, signal: lifetime.signal});
+  // A frozen document can return after the tab has left its popup or the site
+  // has been unregistered. Ask the worker to restart this document only.
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && !active && chrome.runtime.id) {
+      chrome.runtime.sendMessage({action: "resume"}).catch(() => {});
+    }
+  }, {signal: lifetime.signal});
   function handlePopupClick(event) {
     if (!active || !event.isTrusted || event.button !== 0 || document.fullscreenElement ||
         event.target?.ownerDocument?.fullscreenElement) return;
@@ -868,10 +956,14 @@
     if (msg.action !== "player" || sender.id !== chrome.runtime.id) return;
     try {
       if (msg.method === "probe") globalThis.broadcastPlayer.probe();
-      else if (msg.method === "open" || msg.method === "start") globalThis.broadcastPlayer.start(msg.method === "open");
+      else if (msg.method === "open" || msg.method === "start") {
+        if (!active) globalThis.broadcastPlayer.start(msg.method === "open");
+      }
       else if (msg.method === "stop") stop();
       else if (msg.method !== "ready") throw new Error("알 수 없는 플레이어 작업입니다.");
-      respond({ok: true});
+      const customOrigin = platform === globalThis.broadcastPlatforms.custom
+        ? location.protocol + "//" + location.hostname + "/*" : null;
+      respond({ok: true, active, customOrigin});
     } catch (error) { respond({ok: false, message: error.message}); }
   }
   chrome.runtime.onMessage.addListener(onPlayerMessage);
@@ -894,6 +986,9 @@
       if (!scan().best) throw new Error("조작 가능한 플레이어를 찾지 못했습니다. 영상 페이지에서 플레이어가 표시된 뒤 다시 시도하세요.");
     },
     start(requirePlayer) {
+      // An idle pagehide listener delays Chrome's normal window teardown. Do
+      // not let a restore move a tab into an already closing source window.
+      window.addEventListener("pagehide", stop);
       window.addEventListener("click", handlePopupClick, {capture: true, signal: lifetime.signal});
       active = true;
       window.addEventListener("popstate", schedule);

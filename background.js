@@ -1,6 +1,7 @@
 const files = ["platforms/youtube.js", "platforms/chzzk.js", "platforms/twitch.js", "platforms/soop.js", "player.js"];
 const windowRecords = chrome.storage.local;
 const key = id => "window-tab-" + id;
+const opening = new Map();
 let pending = Promise.resolve();
 
 function enqueue(task) {
@@ -14,17 +15,24 @@ async function record(id) {
 async function floatingFrom(windowId) {
   return Object.values(await windowRecords.get(null)).filter(saved => saved?.origin === windowId);
 }
-async function player(tabId, method) {
-  const result = await chrome.tabs.sendMessage(tabId, {action: "player", method}, {frameId: 0});
+async function player(tabId, method, documentId) {
+  const target = documentId ? {documentId} : {frameId: 0};
+  const result = await chrome.tabs.sendMessage(tabId, {action: "player", method}, target);
   if (!result?.ok) throw new Error(result?.message || "플레이어에 접근할 수 없습니다.");
+  return result;
+}
+function unregisteredMessage(origin) {
+  return "등록되지 않은 사이트입니다. 확장 메뉴에서 '이 사이트 추가'를 먼저 누르세요. (" + new URL(origin).origin + ")";
 }
 async function inject(tabId) {
-  if (await player(tabId, "ready").then(() => true, () => false)) return;
+  const ready = await player(tabId, "ready").catch(() => null);
   const tab = await chrome.tabs.get(tabId);
-  const origin = siteOrigin(tab.url);
+  // A cached document can outlive both its registration and our access to tab.url.
+  const origin = siteOrigin(tab.url) || ready?.customOrigin;
   if (origin && !await siteRegistered(origin)) {
-    throw new Error("등록되지 않은 사이트입니다. 확장 메뉴에서 '이 사이트 추가'를 먼저 누르세요.");
+    throw new Error(unregisteredMessage(origin));
   }
+  if (ready) return ready.active;
   const custom = !!origin;
   try { await chrome.scripting.executeScript({target: {tabId}, files: custom ? customFiles : files}); }
   catch { throw new Error("이 페이지에는 접근할 수 없습니다. 지원하는 영상 탭에서 실행하세요."); }
@@ -33,8 +41,11 @@ function originalIndex(tabs, saved) {
   // Older records may still have only the two adjacent IDs after an upgrade.
   const before = new Set(saved.beforeIds ?? [saved.before]);
   const after = new Set(saved.afterIds ?? [saved.after]);
+  const inGroup = saved.groupId != null && saved.groupId !== -1 &&
+    tabs.some(t => t.groupId === saved.groupId && (before.has(t.id) || after.has(t.id)));
   let low = null, high = null;
   for (const tab of tabs) {
+    if (inGroup && tab.groupId !== saved.groupId) continue;
     if (before.has(tab.id)) low = Math.max(low ?? 0, tab.index + 1);
     if (after.has(tab.id)) high = Math.min(high ?? tabs.length, tab.index);
   }
@@ -53,6 +64,7 @@ function outsideGroup(tabs, index) {
 
 async function returnToWindow(id, windowId, saved) {
   const tabs = await chrome.tabs.query({windowId});
+  if ((await chrome.tabs.get(id)).windowId !== saved.popup) throw new Error("탭이 다른 창으로 이동했습니다.");
   let index = originalIndex(tabs, saved);
   const groupId = saved.groupId ?? -1;
   if (groupId !== -1 && tabs.some(t => t.groupId === groupId)) {
@@ -75,25 +87,40 @@ async function returnToWindow(id, windowId, saved) {
     return index;
   } catch {
     // Group boundaries may have changed between the query and the move.
+    if ((await chrome.tabs.get(id)).windowId !== saved.popup) throw new Error("탭이 다른 창으로 이동했습니다.");
     await chrome.tabs.move(id, {windowId, index: -1});
   }
 }
 
+async function finishPlayer(id, alreadyStopped = false) {
+  const cleaned = alreadyStopped || await player(id, "stop").then(() => true, () => false);
+  await windowRecords.remove(key(id));
+  return cleaned;
+}
 async function restore(tab, saved, alreadyStopped = false) {
+  if (tab.windowId !== saved.popup) return finishPlayer(tab.id, alreadyStopped);
   const origin = saved.origin == null ? null : await chrome.windows.get(saved.origin).catch(() => null);
-  let destination = tab.windowId;
+  let destination;
   let restoreIndex;
-  if (tab.windowId === saved.popup) {
-    if (origin?.type === "normal") {
+  if (origin?.type === "normal") {
+    try {
       restoreIndex = await returnToWindow(tab.id, origin.id, saved);
       destination = origin.id;
-    } else {
-      const win = await chrome.windows.create({tabId: tab.id, type: "normal", focused: true, incognito: tab.incognito});
-      destination = win.id;
+    } catch (error) {
+      const current = await chrome.tabs.get(tab.id).catch(() => null);
+      if (!current) return windowRecords.remove(key(tab.id));
+      if (current.windowId !== saved.popup) return finishPlayer(tab.id, alreadyStopped);
+      if (await chrome.windows.get(origin.id).catch(() => null)) throw error;
     }
   }
-  const cleaned = alreadyStopped || await player(tab.id, "stop").then(() => true, () => false);
-  await windowRecords.remove(key(tab.id));
+  if (destination === undefined) {
+    const current = await chrome.tabs.get(tab.id);
+    if (current.windowId !== saved.popup) return finishPlayer(tab.id, alreadyStopped);
+    const win = await chrome.windows.create({tabId: tab.id, type: "normal", focused: true, incognito: tab.incognito});
+    destination = win.id;
+  }
+  const cleaned = await finishPlayer(tab.id, alreadyStopped);
+  if ((await chrome.tabs.get(tab.id)).windowId !== destination) return;
   const restored = await chrome.tabs.update(tab.id, {active: true, pinned: saved.pinned});
   // Pinning after a cross-window move may place the tab at the end of the
   // pinned group. Reorder within that group once Chrome has applied the pin.
@@ -101,24 +128,45 @@ async function restore(tab, saved, alreadyStopped = false) {
     await chrome.tabs.move(tab.id, {index: restoreIndex});
   }
   await chrome.windows.update(destination, {focused: true});
-  if (!cleaned) await chrome.tabs.reload(tab.id);
+  // A newly committed document may still be loading without a content script.
+  if (!cleaned && tab.status !== "loading" && restored.status !== "loading") await chrome.tabs.reload(tab.id);
 }
 async function openPlayer(tab) {
   const win = await chrome.windows.get(tab.windowId);
   if (win.type !== "normal") throw new Error("일반 Chrome 창의 영상 탭에서 실행하세요.");
   await inject(tab.id);
   await player(tab.id, "probe");
+  const floating = await floatingFrom(win.id);
   const siblings = await chrome.tabs.query({windowId: win.id});
   const source = siblings.find(t => t.id === tab.id);
   if (!source) throw new Error("탭이 다른 창으로 이동했습니다. 다시 시도하세요.");
   const beforeIds = siblings.slice(0, source.index).map(t => t.id);
   const afterIds = siblings.slice(source.index + 1).map(t => t.id);
-  for (const other of await floatingFrom(win.id)) {
+  for (const other of floating) {
     if (other.afterIds?.includes(tab.id) || other.after === tab.id) beforeIds.push(other.tabId);
     if (other.beforeIds?.includes(tab.id) || other.before === tab.id) afterIds.push(other.tabId);
   }
-  const popup = await chrome.windows.create({tabId: tab.id, type: "popup", focused: true, incognito: tab.incognito,
-    width: Math.min(960, win.width), height: Math.min(600, win.height), left: win.left, top: win.top});
+  // Capture attachments synchronously: their queued cleanup runs after this operation.
+  const moves = [];
+  opening.set(tab.id, moves);
+  let popup;
+  try {
+    popup = await chrome.windows.create({tabId: tab.id, type: "popup", focused: true, incognito: tab.incognito,
+      width: Math.min(960, win.width), height: Math.min(600, win.height), left: win.left, top: win.top});
+    const current = await chrome.tabs.get(tab.id);
+    if (current.windowId !== popup.id) throw new Error("탭이 다른 창으로 이동했습니다. 다시 시도하세요.");
+    const manual = moves.findLast(info => info.newWindowId !== popup.id && info.newWindowId !== win.id);
+    if (manual) {
+      // The browser accepted the user's move before it processed windows.create.
+      const target = await chrome.windows.get(manual.newWindowId).catch(() => null);
+      if (target?.type === "normal" && (await chrome.tabs.get(tab.id)).windowId === popup.id) {
+        await chrome.tabs.move(tab.id, {windowId: target.id, index: manual.newPosition});
+        throw new Error("탭이 다른 창으로 이동했습니다. 다시 시도하세요.");
+      }
+    }
+  } finally {
+    opening.delete(tab.id);
+  }
   const saved = {tabId: tab.id, popup: popup.id, origin: win.id, index: source.index,
     beforeIds, afterIds, groupId: source.groupId ?? -1,
     pinned: source.pinned, created: Date.now()};
@@ -157,24 +205,34 @@ async function tile(tab, area, layout) {
   if (!available.length) throw new Error("먼저 방송을 영상 창으로 여세요.");
   const cells = gridCells(area, layout, available.length);
   const selected = available.slice(0, cells.length);
-  let count = 0;
+  const placed = new Map();
   for (const [i, saved] of selected.entries()) {
     try {
-      const {id, left, top, width, height, state} = await chrome.windows.get(saved.popup);
+      const original = await chrome.windows.get(saved.popup);
+      const {id, state} = original;
+      let normal = original;
       try {
-        if (state !== "normal") await chrome.windows.update(id, {state: "normal"});
+        if (state !== "normal") normal = await chrome.windows.update(id, {state: "normal"});
         if (await applyBounds(id, cells[i])) {
-          count++;
+          placed.set(id, saved.tabId);
           continue;
         }
       } catch { /* Placement may fail after normalization. */ }
+      const {left, top, width, height} = normal;
       await applyBounds(id, {left, top, width, height}).catch(() => {});
       if (state !== "normal") await chrome.windows.update(id, {state});
     } catch { /* Closing a window must not prevent placement of the others. */ }
   }
+  // Chrome can accept a bounds update while a popup is already closing.
+  const remaining = await chrome.windows.getAll({windowTypes: ["popup"], populate: true});
+  const count = remaining.filter(w => placed.has(w.id) && w.tabs.some(t => t.id === placed.get(w.id))).length;
   if (!count) throw new Error("현재 모니터 크기에 방송 창을 배치할 수 없습니다.");
   if (count < selected.length) throw new Error(selected.length + "개 중 " + count + "개 창만 배치했습니다.");
   return selected.length + "개 중 " + count + "개 창을 배치했습니다.";
+}
+async function clearError(tabId) {
+  await chrome.action.setBadgeText({tabId, text: ""});
+  await chrome.action.setTitle({tabId, title: chrome.runtime.getManifest().name});
 }
 async function perform(action, tabId, area, layout) {
   const tab = await chrome.tabs.get(tabId);
@@ -187,13 +245,20 @@ async function perform(action, tabId, area, layout) {
   else if (action === "status") {
     message = (await chrome.action.getBadgeText({tabId})) === "!" ? await chrome.action.getTitle({tabId}) : "";
   } else throw new Error("알 수 없는 작업입니다.");
-  if (action !== "status") {
-    await chrome.action.setBadgeText({tabId, text: ""});
-    await chrome.action.setTitle({tabId, title: chrome.runtime.getManifest().name});
-  }
+  if (action !== "status") await clearError(tabId);
   return {ok: true, active: Boolean(await record(tabId)), message};
 }
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
+  if (msg.action === "resume" && sender.tab && sender.frameId === 0) {
+    const id = sender.tab.id;
+    enqueue(async () => {
+      const saved = await record(id);
+      const origin = siteOrigin(sender.url);
+      if (!saved || (origin && !await siteRegistered(origin))) return;
+      if ((await chrome.tabs.get(id)).windowId === saved.popup) await player(id, "start", sender.documentId);
+    }).then(() => respond({ok: true}), () => respond({ok: false}));
+    return true;
+  }
   if (sender.tab && msg.action !== "restore") return;
   if (["siteStatus", "addSite", "removeSite"].includes(msg.action)) {
     enqueue(() => manageSite(msg)).then(respond, error => respond({ok: false, message: error.message}));
@@ -215,18 +280,21 @@ async function report(tabId, error) {
   }
 }
 chrome.commands.onCommand.addListener((command, tab) => {
-  if (tab?.id !== undefined) enqueue(() => perform(command, tab.id)).catch(error => report(tab.id, error));
+  if (tab?.id !== undefined) enqueue(() => perform(command, tab.id).catch(error => report(tab.id, error)));
 });
 chrome.tabs.onRemoved.addListener(id => enqueue(() => windowRecords.remove(key(id))));
-chrome.tabs.onAttached.addListener((id, info) => enqueue(async () => {
+chrome.tabs.onAttached.addListener((id, info) => {
+  opening.get(id)?.push(info);
+  return enqueue(() => handleAttachment(id, info));
+});
+async function handleAttachment(id, info) {
   const saved = await record(id);
   if (!saved || saved.popup === info.newWindowId) return;
   const current = await chrome.tabs.get(id).catch(() => null);
   if (!current) return windowRecords.remove(key(id));
   if (current.windowId === saved.popup) return;
-  await player(id, "stop").catch(() => {});
-  await windowRecords.remove(key(id));
-}));
+  await finishPlayer(id);
+}
 chrome.tabs.onUpdated.addListener((id, change) => {
   if (change.status !== "complete") return;
   enqueue(async () => {
@@ -234,12 +302,16 @@ chrome.tabs.onUpdated.addListener((id, change) => {
     if (!saved) return;
     let injected = false;
     try {
-      await inject(id);
+      if (await inject(id)) return;
       injected = true;
-      await player(id, "start");
+      if ((await chrome.tabs.get(id)).windowId === saved.popup) await player(id, "start");
     } catch (error) {
-      await restore(await chrome.tabs.get(id), saved, !injected);
-      await report(id, error);
+      try {
+        await restore(await chrome.tabs.get(id), saved, !injected);
+      } catch (restoreError) {
+        return report(id, restoreError);
+      }
+      return report(id, error);
     }
   });
 });
@@ -315,6 +387,11 @@ async function manageSite({action, tabId, origin: expected, newlyGranted}) {
     if (action === "addSite") await rollbackGrant(expected, newlyGranted).catch(() => {});
     throw error;
   }
+  // Registration succeeded even if this document has already navigated away.
+  try {
+    if (await chrome.action.getBadgeText({tabId}) === "!" &&
+        await chrome.action.getTitle({tabId}) === unregisteredMessage(origin)) await clearError(tabId);
+  } catch { /* Closing the tab must not undo a registered site. */ }
   try {
     await chrome.scripting.executeScript({target: {tabId}, files: customFiles});
   } catch {
