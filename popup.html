@@ -8,13 +8,24 @@
 </head>
 <body>
   <header><img src="icons/frameon-48.png" width="38" height="38" alt=""><h1>Frameon</h1></header>
-  <button id="toggle" disabled>영상 창 열기</button>
-  <section aria-label="사이트 관리">
-    <p id="host">현재 사이트</p>
-    <button id="site" disabled>사이트 확인 중…</button>
+  <main id="menu">
+    <button id="toggle" disabled>영상 창 열기</button>
+    <section aria-label="사이트 관리">
+      <p id="host">현재 사이트</p>
+      <button id="site" disabled>사이트 확인 중…</button>
+    </section>
+    <details id="manage">
+      <summary>등록된 사이트 관리 (<span id="site-count">0</span>)</summary>
+      <ul id="site-list"></ul>
+    </details>
+    <footer hidden><span>창 전환 단축키</span><kbd id="shortcut"></kbd></footer>
+  </main>
+  <section id="registration" aria-label="사이트 등록 확인" hidden>
+    <p id="question"><strong id="prompt-host"></strong>은(는) 등록되지 않은 사이트입니다. 이 사이트를 등록하고 영상 창을 열까요?</p>
+    <button id="confirm">등록하고 영상 창 열기</button>
+    <button id="cancel">취소</button>
   </section>
-  <footer hidden><span>창 전환 단축키</span><kbd id="shortcut"></kbd></footer>
   <p id="status" role="status"></p>
+  <button id="close" hidden>닫기</button>
 </body>
 </html>
-

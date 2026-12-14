@@ -3,6 +3,11 @@ const windowRecords = chrome.storage.local;
 const key = id => "window-tab-" + id;
 const opening = new Map();
 let pending = Promise.resolve();
+// Only hints for the synchronous shortcut path. The queue checks Chrome's state again.
+let registeredCache = null;
+let activeTabsCache = null;
+let pendingPrompt = null;
+let promptWindowId = null;
 
 function enqueue(task) {
   const result = pending.then(task);
@@ -11,6 +16,10 @@ function enqueue(task) {
 }
 async function record(id) {
   return (await windowRecords.get(key(id)))[key(id)];
+}
+async function forgetRecord(id) {
+  await windowRecords.remove(key(id));
+  activeTabsCache?.delete(id);
 }
 async function floatingFrom(windowId) {
   return Object.values(await windowRecords.get(null)).filter(saved => saved?.origin === windowId);
@@ -94,7 +103,7 @@ async function returnToWindow(id, windowId, saved) {
 
 async function finishPlayer(id, alreadyStopped = false) {
   const cleaned = alreadyStopped || await player(id, "stop").then(() => true, () => false);
-  await windowRecords.remove(key(id));
+  await forgetRecord(id);
   return cleaned;
 }
 async function restore(tab, saved, alreadyStopped = false) {
@@ -108,7 +117,7 @@ async function restore(tab, saved, alreadyStopped = false) {
       destination = origin.id;
     } catch (error) {
       const current = await chrome.tabs.get(tab.id).catch(() => null);
-      if (!current) return windowRecords.remove(key(tab.id));
+      if (!current) return forgetRecord(tab.id);
       if (current.windowId !== saved.popup) return finishPlayer(tab.id, alreadyStopped);
       if (await chrome.windows.get(origin.id).catch(() => null)) throw error;
     }
@@ -172,6 +181,7 @@ async function openPlayer(tab) {
     pinned: source.pinned, created: Date.now()};
   try {
     await windowRecords.set({[key(tab.id)]: saved});
+    activeTabsCache?.add(tab.id);
     await player(tab.id, "open");
   } catch (error) {
     await restore(await chrome.tabs.get(tab.id), saved);
@@ -259,12 +269,22 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     }).then(() => respond({ok: true}), () => respond({ok: false}));
     return true;
   }
-  if (sender.tab && msg.action !== "restore") return;
-  if (["siteStatus", "addSite", "removeSite"].includes(msg.action)) {
+  // A standalone confirmation is an extension page in a tab, unlike the toolbar popup.
+  const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split("?")[0] === chrome.runtime.getURL("popup.html");
+  const contentTab = fromPopup ? null : sender.tab;
+  if (contentTab && msg.action !== "restore") return;
+  if (["siteStatus", "addSite", "removeSite", "editSite"].includes(msg.action)) {
     enqueue(() => manageSite(msg)).then(respond, error => respond({ok: false, message: error.message}));
     return true;
   }
-  enqueue(() => perform(msg.action, sender.tab?.id ?? msg.tabId, sender.tab ? undefined : msg.area, msg.layout))
+  enqueue(async () => {
+    const id = contentTab?.id ?? msg.tabId;
+    if (msg.action === "toggle" && msg.origin) {
+      if (siteOrigin((await chrome.tabs.get(id)).url) !== msg.origin) throw new Error("탭 주소가 바뀌었습니다.");
+      if (await record(id)) return {ok: true, active: true};
+    }
+    return perform(msg.action, id, contentTab ? undefined : msg.area, msg.layout);
+  })
     .then(respond, error => respond({ok: false, message: error.message}));
   return true;
 });
@@ -279,10 +299,67 @@ async function report(tabId, error) {
     }
   }
 }
-chrome.commands.onCommand.addListener((command, tab) => {
-  if (tab?.id !== undefined) enqueue(() => perform(command, tab.id).catch(error => report(tab.id, error)));
+async function openConfirmation(tab, origin) {
+  const base = chrome.runtime.getURL("popup.html?prompt=register&tabId=");
+  const url = base + tab.id + "&origin=" + encodeURIComponent(origin);
+  // A service worker can go to sleep while a confirmation is still open.
+  const windows = await chrome.windows.getAll?.({windowTypes: ["popup"], populate: true}).catch(() => []) ?? [];
+  const previous = windows.find(w => {
+    const first = w.tabs?.[0];
+    return (w.id === promptWindowId || promptWindowId === null) && (first?.pendingUrl || first?.url)?.startsWith(base);
+  });
+  if (previous) {
+    try {
+      await chrome.tabs.update(previous.tabs[0].id, {url});
+      await chrome.windows.update(previous.id, {focused: true}).catch(() => {});
+      promptWindowId = previous.id;
+      return;
+    } catch { /* The user may have closed it during the lookup. */ }
+  }
+  const win = await chrome.windows.create({type: "popup", url, width: 340, height: 320, focused: true});
+  promptWindowId = win.id;
+}
+function onCommand(command, tab) {
+  if (tab?.id === undefined) return;
+  const origin = command === "toggle" && siteOrigin(tab.url);
+  let prompt, opened;
+  if (origin && registeredCache && activeTabsCache && !registeredCache.has(origin) && !activeTabsCache.has(tab.id)) {
+    prompt = pendingPrompt = {tabId: tab.id, origin, host: new URL(tab.url).hostname,
+      windowId: tab.windowId, expiresAt: Date.now() + 15000};
+    // Do not yield before calling openPopup: it may need the shortcut's user gesture.
+    try {
+      if (chrome.action.openPopup) {
+        opened = Promise.resolve(chrome.action.openPopup({windowId: tab.windowId})).then(() => true, () => false);
+      }
+    } catch { /* Older Chrome versions use the standalone confirmation. */ }
+  }
+  return enqueue(async () => {
+    try {
+      if (origin && !await record(tab.id) && !await siteRegistered(origin)) {
+        if (await opened) return;
+        if (pendingPrompt === prompt) pendingPrompt = null;
+        if (siteOrigin((await chrome.tabs.get(tab.id)).url) !== origin) return;
+        try { await openConfirmation(tab, origin); }
+        catch { await report(tab.id, new Error(unregisteredMessage(origin))); }
+        return;
+      }
+      if (pendingPrompt === prompt) pendingPrompt = null;
+      await perform(command, tab.id);
+    } catch (error) {
+      if (pendingPrompt === prompt) pendingPrompt = null;
+      await report(tab.id, error);
+    }
+  });
+}
+chrome.commands.onCommand.addListener(onCommand);
+chrome.windows?.onRemoved?.addListener(id => {
+  if (promptWindowId === id) promptWindowId = null;
+  if (pendingPrompt?.windowId === id) pendingPrompt = null;
 });
-chrome.tabs.onRemoved.addListener(id => enqueue(() => windowRecords.remove(key(id))));
+chrome.tabs.onRemoved.addListener(id => {
+  if (pendingPrompt?.tabId === id) pendingPrompt = null;
+  return enqueue(() => forgetRecord(id));
+});
 chrome.tabs.onAttached.addListener((id, info) => {
   opening.get(id)?.push(info);
   return enqueue(() => handleAttachment(id, info));
@@ -291,7 +368,7 @@ async function handleAttachment(id, info) {
   const saved = await record(id);
   if (!saved || saved.popup === info.newWindowId) return;
   const current = await chrome.tabs.get(id).catch(() => null);
-  if (!current) return windowRecords.remove(key(id));
+  if (!current) return forgetRecord(id);
   if (current.windowId === saved.popup) return;
   await finishPlayer(id);
 }
@@ -319,23 +396,54 @@ chrome.tabs.onUpdated.addListener((id, change) => {
 const customFiles = ["platforms/custom.js", "player.js"];
 const builtInHosts = new Set(chrome.runtime.getManifest().content_scripts[0].matches.map(match => new URL(match).hostname));
 
+function normalizeAddress(input, builtIn) {
+  if (typeof input !== "string") throw new Error("올바른 사이트 주소를 입력하세요.");
+  let value = input.trim();
+  // A bare host may include a port. Do not reinterpret other schemes as HTTPS.
+  if (!/^[a-z][\w+.-]*:(?!\d+(?:[/?#]|$))/i.test(value)) value = "https://" + value;
+  let url;
+  try { url = new URL(value); } catch { throw new Error("올바른 사이트 주소를 입력하세요."); }
+  if (!["http:", "https:"].includes(url.protocol) || url.hostname === "chromewebstore.google.com" ||
+      (url.hostname === "chrome.google.com" && url.pathname.startsWith("/webstore"))) {
+    throw new Error("등록할 수 없는 주소입니다.");
+  }
+  if (url.username || url.password || !url.hostname || /[%*\s]/.test(url.hostname)) {
+    throw new Error("올바른 사이트 주소를 입력하세요.");
+  }
+  if (builtIn.has(url.hostname)) throw new Error("기본 지원 사이트는 별도로 등록할 필요가 없습니다.");
+  return url.protocol + "//" + url.hostname + "/*";
+}
 function siteOrigin(url) {
   if (!url) return null;
-  const parsed = new URL(url);
-  if (!["https:", "http:"].includes(parsed.protocol) || builtInHosts.has(parsed.hostname) ||
-      parsed.hostname === "chromewebstore.google.com") return null;
-  return parsed.protocol + "//" + parsed.hostname + "/*";
+  try { return normalizeAddress(url, builtInHosts); } catch { return null; }
+}
+async function listRegisteredSites() {
+  try {
+    const scripts = await chrome.scripting.getRegisteredContentScripts();
+    const sites = scripts.filter(script => script.id?.startsWith("site-")).map(script => script.matches?.[0])
+      .filter(origin => origin && siteOrigin(origin) === origin)
+      .map(origin => ({origin, host: new URL(origin).hostname, display: origin.slice(0, -2)}))
+      .sort((a, b) => a.display.localeCompare(b.display));
+    registeredCache = new Set(sites.map(site => site.origin));
+    return sites;
+  } catch {
+    registeredCache = null;
+    return [];
+  }
 }
 function siteId(origin) {
   return "site-" + btoa(origin).replaceAll("=", "").replaceAll("+", "-").replaceAll("/", "_");
 }
 async function siteRegistered(origin) {
   const scripts = await chrome.scripting.getRegisteredContentScripts({ids: [siteId(origin)]});
+  if (scripts.length) registeredCache?.add(origin);
+  else registeredCache?.delete(origin);
   return scripts.length > 0;
 }
 async function unregisterSite(origin) {
   // Prevent new documents from starting while existing tabs are being cleaned up.
   await chrome.scripting.unregisterContentScripts({ids: [siteId(origin)]});
+  registeredCache?.delete(origin);
   const granted = await chrome.permissions.contains({origins: [origin]});
   // Chrome hides tab URLs after an external revocation. Ask already-injected
   // scripts to check their own origin; this needs no browsing-history permission.
@@ -360,63 +468,126 @@ async function rollbackGrant(expected, newlyGranted) {
   if (newlyGranted !== true || !expected || siteOrigin(expected) !== expected) return;
   if (!await siteRegistered(expected)) await chrome.permissions.remove({origins: [expected]});
 }
-async function manageSite({action, tabId, origin: expected, newlyGranted}) {
-  let origin;
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    origin = siteOrigin(tab.url);
-    if (action === "siteStatus") {
-      const host = tab.url ? new URL(tab.url).hostname : "";
-      return {ok: true, origin, host, builtIn: builtInHosts.has(host),
-        granted: Boolean(origin && await chrome.permissions.contains({origins: [origin]})),
-        registered: Boolean(origin && await siteRegistered(origin))};
-    }
-    if (!origin || origin !== expected) throw new Error("탭 주소가 바뀌었습니다. 확장 메뉴를 다시 여세요.");
-    const registered = await siteRegistered(origin);
-    if (action === "removeSite") {
-      if (registered) await unregisterSite(origin);
-      await chrome.permissions.remove({origins: [origin]});
-      return {ok: true, origin, registered: false, granted: false, message: "사이트 등록을 해제했습니다."};
-    }
-    if (!await chrome.permissions.contains({origins: [origin]})) throw new Error("이 사이트의 접근 권한이 필요합니다.");
-    if (!registered) {
-      await chrome.scripting.registerContentScripts([{id: siteId(origin), js: customFiles,
-        matches: [origin], runAt: "document_start", persistAcrossSessions: true}]);
-    }
-  } catch (error) {
-    if (action === "addSite") await rollbackGrant(expected, newlyGranted).catch(() => {});
-    throw error;
+async function siteStatus(tab, message = "") {
+  const origin = siteOrigin(tab.url);
+  const host = tab.url ? new URL(tab.url).hostname : "";
+  const [sites, grants, registered, granted] = await Promise.all([
+    listRegisteredSites(),
+    Promise.resolve().then(() => chrome.permissions.getAll?.()).catch(() => null),
+    origin && siteRegistered(origin), origin && chrome.permissions.contains({origins: [origin]})
+  ]);
+  let prompt;
+  if (pendingPrompt && Date.now() >= pendingPrompt.expiresAt) pendingPrompt = null;
+  if (pendingPrompt?.tabId === tab.id) {
+    if (!registered && pendingPrompt.origin === origin && pendingPrompt.windowId === tab.windowId) prompt = pendingPrompt;
+    pendingPrompt = null;
   }
-  // Registration succeeded even if this document has already navigated away.
+  return {ok: true, origin, host, builtIn: builtInHosts.has(host), registered: !!registered, granted: !!granted,
+    active: activeTabsCache?.has(tab.id),
+    sites, grantedOrigins: grants?.origins ?? [], grantsKnown: !!grants?.origins, builtInHosts: [...builtInHosts], prompt, message};
+}
+
+async function registerSite(origin) {
+  await chrome.scripting.registerContentScripts([{id: siteId(origin), js: customFiles,
+    matches: [origin], runAt: "document_start", persistAcrossSessions: true}]);
+  registeredCache?.add(origin);
+}
+async function dropSite(origin) {
+  await unregisterSite(origin);
+  if (!await siteRegistered(origin)) await chrome.permissions.remove({origins: [origin]});
+}
+async function applySite(tabId, origin) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (siteOrigin(tab?.url) !== origin) return false;
   try {
     if (await chrome.action.getBadgeText({tabId}) === "!" &&
         await chrome.action.getTitle({tabId}) === unregisteredMessage(origin)) await clearError(tabId);
-  } catch { /* Closing the tab must not undo a registered site. */ }
+  } catch { /* A badge failure must not undo a registered site. */ }
   try {
     await chrome.scripting.executeScript({target: {tabId}, files: customFiles});
-  } catch {
-    return {ok: true, origin, registered: true, granted: true, message: "등록했습니다. 페이지를 새로고침하면 적용됩니다."};
+    return true;
+  } catch { return false; }
+}
+
+async function editSite({oldOrigin, newOrigin, newlyGranted}) {
+  const origin = normalizeAddress(newOrigin, builtInHosts);
+  if (origin === oldOrigin) throw new Error("변경된 내용이 없습니다.");
+  try {
+    if (!oldOrigin || siteOrigin(oldOrigin) !== oldOrigin || !await siteRegistered(oldOrigin)) {
+      throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
+    }
+    if (await siteRegistered(origin)) throw new Error("이미 등록된 사이트입니다.");
+    if (!await chrome.permissions.contains({origins: [origin]})) throw new Error("이 사이트의 접근 권한이 필요합니다.");
+    await registerSite(origin);
+  } catch (error) {
+    await rollbackGrant(origin, newlyGranted).catch(() => {});
+    throw error;
   }
-  const commands = await chrome.commands.getAll().catch(() => []);
-  const shortcut = commands.find(command => command.name === "toggle")?.shortcut;
-  const message = shortcut ? "등록했습니다. '영상 창 열기' 버튼이나 단축키(" + shortcut + ")로 영상 창을 여세요."
-    : "등록했습니다. 확장 메뉴의 '영상 창 열기'를 사용하세요.";
-  return {ok: true, origin, registered: true, granted: true, message};
+  // Commit the new registration first. Never revoke it for a later injection failure.
+  await dropSite(oldOrigin);
+  const tabs = await chrome.tabs.query({url: origin}).catch(() => []);
+  const applied = await Promise.all(tabs.map(tab => applySite(tab.id, origin)));
+  return applied.includes(false) ? "사이트를 수정했습니다. 페이지를 새로고침하면 적용됩니다." : "사이트를 수정했습니다.";
+}
+async function manageSite(msg) {
+  const {action, tabId, origin: expected, newlyGranted, fromList} = msg;
+  let message;
+  if (action === "editSite") {
+    message = await editSite(msg);
+  } else if (action === "removeSite") {
+    if (!expected || siteOrigin(expected) !== expected) throw new Error("등록할 수 없는 주소입니다.");
+    if (fromList !== true && siteOrigin((await chrome.tabs.get(tabId)).url) !== expected) {
+      throw new Error("탭 주소가 바뀌었습니다. 확장 메뉴를 다시 여세요.");
+    }
+    if (!await siteRegistered(expected)) throw new Error("이미 해제된 사이트입니다.");
+    await dropSite(expected);
+    message = "사이트 등록을 해제했습니다.";
+  } else if (action === "addSite") {
+    try {
+      const origin = siteOrigin((await chrome.tabs.get(tabId)).url);
+      if (!origin || origin !== expected) throw new Error("탭 주소가 바뀌었습니다. 확장 메뉴를 다시 여세요.");
+      if (!await chrome.permissions.contains({origins: [origin]})) throw new Error("이 사이트의 접근 권한이 필요합니다.");
+      if (!await siteRegistered(origin)) await registerSite(origin);
+    } catch (error) {
+      await rollbackGrant(expected, newlyGranted).catch(() => {});
+      throw error;
+    }
+    if (!await applySite(tabId, expected)) {
+      message = "등록했습니다. 페이지를 새로고침하면 적용됩니다.";
+    } else {
+      const commands = await chrome.commands.getAll().catch(() => []);
+      const shortcut = commands.find(command => command.name === "toggle")?.shortcut;
+      message = shortcut ? "등록했습니다. '영상 창 열기' 버튼이나 단축키(" + shortcut + ")로 영상 창을 여세요."
+        : "등록했습니다. 확장 메뉴의 '영상 창 열기'를 사용하세요.";
+    }
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab && action === "siteStatus") throw new Error("대상 탭이 닫혔습니다.");
+  return siteStatus(tab || {id: tabId}, message);
 }
 chrome.permissions.onRemoved.addListener(() => enqueue(async () => {
-  const scripts = await chrome.scripting.getRegisteredContentScripts();
-  for (const script of scripts.filter(item => item.id.startsWith("site-"))) {
-    const [origin] = script.matches;
+  for (const {origin} of await listRegisteredSites()) {
     if (!await chrome.permissions.contains({origins: [origin]})) await unregisterSite(origin);
   }
 }));
+
+enqueue(async () => {
+  await listRegisteredSites();
+  if (!windowRecords.get) return;
+  const records = await windowRecords.get(null);
+  activeTabsCache = new Set(Object.keys(records).filter(name => name.startsWith("window-tab-"))
+    .map(name => Number(name.slice("window-tab-".length))));
+});
 
 chrome.runtime.onInstalled.addListener(() => enqueue(async () => {
   const entries = Object.entries(await windowRecords.get(null)).filter(([name]) => name.startsWith("window-tab-"));
   const popups = await chrome.windows.getAll({windowTypes: ["popup"], populate: true});
   for (const [name, saved] of entries) {
     const exists = popups.some(win => win.id === saved.popup && win.tabs.some(tab => tab.id === saved.tabId));
-    if (!exists) await windowRecords.remove(name);
+    if (!exists) {
+      await windowRecords.remove(name);
+      activeTabsCache?.delete(saved.tabId);
+    }
     else await chrome.tabs.reload(saved.tabId).catch(() => {});
   }
 }));
@@ -424,4 +595,5 @@ chrome.runtime.onStartup.addListener(() => enqueue(async () => {
   // Chrome IDs only identify windows and tabs within one browser session.
   const keys = Object.keys(await windowRecords.get(null)).filter(name => name.startsWith("window-tab-"));
   if (keys.length) await windowRecords.remove(keys);
+  activeTabsCache = new Set();
 }));

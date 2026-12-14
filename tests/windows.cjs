@@ -67,8 +67,9 @@ async function exercisePermissions() {
     });
     if (scenario === "inject") title = "배치 실패";
     const nodes = new Map();
-    const document = {querySelector(selector) {
-      if (!nodes.has(selector)) nodes.set(selector, {disabled: true, addEventListener(name, fn) { this[name] = fn; }});
+    const document = {addEventListener() {}, createElement() { return {}; }, querySelector(selector) {
+      if (!nodes.has(selector)) nodes.set(selector, {disabled: true, addEventListener(name, fn) { this[name] = fn; },
+        querySelectorAll() { return []; }, replaceChildren() {}, appendChild(el) { return el; }});
       return nodes.get(selector);
     }};
     chrome.runtime.sendMessage = async msg => {
@@ -76,7 +77,7 @@ async function exercisePermissions() {
       if (msg.action === "addSite" && scenario === "disconnect") throw new Error("port disconnected");
       return worker.manageSite(msg).catch(error => ({ok: false, message: error.message}));
     };
-    vm.runInNewContext(read("popup.js"), {chrome, document, URL});
+    vm.runInNewContext(read("popup.js"), {chrome, document, URL, URLSearchParams, location: {search: ""}});
     await new Promise(resolve => setImmediate(resolve));
     const button = nodes.get("#site");
     assert.equal(button.disabled, false);
@@ -344,8 +345,344 @@ async function exerciseRaces(worker, context, id, page) {
   console.log("PASS losing the origin during tabs.move falls back to a new normal window");
 }
 
+// Run real extension pages, script registration and tab moves in a disposable profile.
+// Only the native permission decisions and toolbar-opening result are simulated.
+async function exerciseSites() {
+  const fs = require("node:fs");
+  const source = path.resolve(__dirname, "..");
+  const fixture = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "frameon-sites-"));
+  const custom = "https://custom.test/*", other = "https://other.test/*";
+  const idn = "https://" + new URL("https://한글.test").hostname + "/*";
+  const long = "https://" + ("a".repeat(60) + ".").repeat(3) + "test/*";
+  let context;
+  try {
+    fs.cpSync(source, fixture, {recursive: true, filter: file => !["tests", ".git"].includes(path.basename(file))});
+    const manifest = require(path.join(source, "manifest.json"));
+    fs.writeFileSync(path.join(fixture, "manifest.json"), JSON.stringify({...manifest,
+      host_permissions: [custom, other, idn, long, "http://custom.test/*", "https://www.youtube.com/*"]}));
+    context = await chromium.launchPersistentContext("", {channel: "chrome", headless: true,
+      ignoreDefaultArgs: ["--disable-extensions"], args: ["--enable-unsafe-extension-debugging"]});
+    context.setDefaultTimeout(5000);
+    const browser = await context.browser().newBrowserCDPSession();
+    const {id} = await browser.send("Extensions.loadUnpacked", {path: fixture});
+    const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+    const popupURL = "chrome-extension://" + id + "/popup.html";
+    await context.route(/^https?:/, r => r.fulfill({contentType: "text/html",
+      body: r.request().url().includes("empty") ? "<main>Empty</main>" : "<video controls></video>"}));
+    const makeTab = async url => {
+      const page = await context.newPage();
+      await page.goto(url);
+      const tab = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url), url);
+      return {page, id: tab.id};
+    };
+    const a = await makeTab("https://custom.test/watch");
+    const b = await makeTab("https://other.test/empty");
+    const builtIn = await makeTab("https://www.youtube.com/watch?v=builtin");
+    await worker.evaluate(async () => {
+      await pending;
+      const storage = chrome.storage.session;
+      await storage.set({grants: []});
+      chrome.permissions.getAll = async () => ({origins: (await storage.get("grants")).grants});
+      chrome.permissions.contains = async ({origins: [o]}) => (await chrome.permissions.getAll()).origins.includes(o);
+      chrome.permissions.remove = async ({origins: [o]}) => {
+        const {grants} = await storage.get("grants");
+        await storage.set({grants: grants.filter(g => g !== o)});
+        return grants.includes(o);
+      };
+      const register = chrome.scripting.registerContentScripts.bind(chrome.scripting);
+      chrome.scripting.registerContentScripts = async scripts => {
+        if (globalThis.rejectRegistration) throw new Error("registration failed");
+        return register(scripts);
+      };
+    });
+    const setGrants = grants => worker.evaluate(grants => chrome.storage.session.set({grants}), grants);
+    const state = () => worker.evaluate(async () => {
+      await pending;
+      return {grants: (await chrome.permissions.getAll()).origins.sort(),
+        sites: (await listRegisteredSites()).map(s => s.origin).sort(),
+        active: [...activeTabsCache], prompt: pendingPrompt, window: promptWindowId};
+    });
+    const shortcut = (target, mode = "success", command = "toggle") => worker.evaluate(async ({target, mode, command}) => {
+      const tab = await chrome.tabs.get(target);
+      const calls = [];
+      chrome.action.openPopup = mode === "unsupported" ? undefined : async options => {
+        calls.push(options.windowId);
+        if (mode === "reject") throw new Error("denied");
+      };
+      if (mode === "cold") registeredCache = null;
+      const done = onCommand(command, tab);
+      const sync = calls.length;
+      await done;
+      return {sync, calls, windowId: tab.windowId, promptWindowId};
+    }, {target, mode, command});
+    const popup = async (target, mode = "") => {
+      const p = await context.newPage();
+      await p.setViewportSize({width: 288, height: 600});
+      await p.addInitScript(({target, mode}) => {
+        chrome.tabs.query = async () => [{id: target}];
+        window.requests = [];
+        chrome.permissions.remove = async ({origins: [o]}) => {
+          const {grants} = await chrome.storage.session.get("grants");
+          await chrome.storage.session.set({grants: grants.filter(g => g !== o)});
+          return grants.includes(o);
+        };
+        chrome.permissions.request = async ({origins: [o]}) => {
+          requests.push({origin: o, sync: !!window.inClick});
+          if (mode === "deny") return false;
+          const {grants} = await chrome.storage.session.get("grants");
+          await chrome.storage.session.set({grants: [...new Set([...grants, o])]});
+          return true;
+        };
+        const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+        chrome.runtime.sendMessage = async msg => {
+          if (msg.action === "editSite" && mode === "disconnect") throw new Error("port disconnected");
+          const result = await send(msg);
+          if (msg.action === "editSite" && mode === "lost-reply") throw new Error("lost reply");
+          return result;
+        };
+      }, {target, mode});
+      await p.goto(popupURL);
+      await p.waitForFunction(() => !document.querySelector("#toggle").disabled);
+      assert.equal(await p.evaluate(() => Array.isArray(window.requests)), true);
+      return p;
+    };
+    const click = async (p, selector) => p.locator(selector).evaluate(el => {
+      window.inClick = true;
+      el.click();
+      el.click();
+      window.inClick = false;
+    });
+    const idle = p => p.waitForFunction(() => !document.querySelector("#toggle").disabled);
+    const text = p => p.locator("#status").textContent();
+    const fits = async p => assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= 288));
+    const manage = async (target, mode) => {
+      const p = await popup(target, mode);
+      assert.equal(await p.locator("#manage").evaluate(el => el.open), false);
+      await p.locator("summary").click();
+      return p;
+    };
+    const edit = async (p, value) => {
+      await p.locator(".edit").first().click();
+      await p.locator("#site-list input").fill(value);
+      await click(p, ".save");
+      await idle(p);
+    };
+
+    const call = await shortcut(a.id);
+    assert.equal(call.sync, 1);
+    assert.deepEqual(call.calls, [call.windowId]);
+    let p = await popup(a.id);
+    assert.equal(await p.evaluate(() => document.activeElement.id), "confirm");
+    assert.equal(await p.locator("#prompt-host").textContent(), "custom.test");
+    await fits(p);
+    assert.equal((await state()).prompt, null);
+    await Promise.all([p.waitForEvent("close"), p.locator("#cancel").click()]);
+    assert.deepEqual((await state()).grants, []);
+    assert.equal(await worker.evaluate(id => chrome.action.getBadgeText({tabId: id}), a.id), "");
+    console.log("PASS synchronous toolbar shortcut, one-shot confirmation, focus and cancellation without a grant or badge");
+
+    const first = await shortcut(a.id, "reject");
+    assert.ok(first.promptWindowId);
+    const second = await shortcut(b.id, "unsupported");
+    assert.equal(second.promptWindowId, first.promptWindowId);
+    const cold = await shortcut(a.id, "cold");
+    assert.equal(cold.sync, 0);
+    assert.equal(cold.promptWindowId, first.promptWindowId);
+    const standalone = context.pages().find(page => page.url().startsWith(popupURL + "?"));
+    await standalone.waitForURL("**/popup.html?prompt=register&tabId=" + a.id + "&**");
+    await standalone.locator("#confirm").waitFor();
+    assert.equal(await standalone.locator("#menu").isVisible(), false);
+    await Promise.all([standalone.waitForEvent("close"), standalone.keyboard.down("Escape")]);
+    assert.equal((await state()).window, null);
+    assert.deepEqual((await state()).grants, []);
+    assert.equal((await shortcut(builtIn.id)).sync, 0);
+    await shortcut(builtIn.id);
+    await worker.evaluate(async () => {
+      const tab = await chrome.tabs.create({url: "chrome://settings/"});
+      await onCommand("toggle", {...tab, url: "chrome://settings/"});
+      await chrome.tabs.remove(tab.id);
+    });
+    assert.equal((await state()).window, null);
+    assert.equal((await shortcut(a.id, "success", "tile")).sync, 0);
+    assert.equal((await state()).prompt, null);
+    console.log("PASS rejected, unavailable and cold shortcuts reuse one confirmation window, Escape and restricted routes skip prompts");
+
+    await shortcut(a.id);
+    await worker.evaluate(() => { pendingPrompt.expiresAt = Date.now() - 1; });
+    p = await popup(a.id);
+    assert.equal(await p.locator("#registration").isVisible(), false);
+    await p.close();
+    const stale = async (tabId, origin, message) => {
+      const page = await context.newPage();
+      await page.goto(popupURL + "?prompt=register&tabId=" + tabId + "&origin=" + encodeURIComponent(origin));
+      await page.locator("#close").waitFor();
+      assert.match(await text(page), message);
+      assert.equal(await page.locator("#confirm").isVisible(), false);
+      await page.close();
+    };
+    await stale(a.id, other, /주소가 바뀌었습니다/);
+    const closed = await makeTab("https://custom.test/closed");
+    await closed.page.close();
+    await stale(closed.id, custom, /탭이 닫혔습니다/);
+    const badge = await worker.evaluate(async id => {
+      const create = chrome.windows.create;
+      chrome.action.openPopup = async () => { throw new Error("unavailable"); };
+      chrome.windows.create = async () => { throw new Error("unavailable"); };
+      try {
+        await onCommand("toggle", await chrome.tabs.get(id));
+        return [await chrome.action.getBadgeText({tabId: id}), await chrome.action.getTitle({tabId: id})];
+      } finally {
+        chrome.windows.create = create;
+      }
+    }, a.id);
+    assert.equal(badge[0], "!");
+    assert.match(badge[1], /이 사이트 추가/);
+    console.log("PASS expired, navigated and closed targets cannot register, and failure of both prompt paths reports an error");
+
+    for (const mode of ["deny", "reject", "success"]) {
+      await shortcut(a.id);
+      p = await popup(a.id, mode);
+      await worker.evaluate(reject => { globalThis.rejectRegistration = reject; }, mode === "reject");
+      if (mode === "success") {
+        await Promise.all([p.waitForEvent("close"), click(p, "#confirm")]);
+        await a.page.locator("video:popover-open").waitFor();
+        assert.deepEqual((await state()).active, [a.id]);
+        assert.deepEqual((await state()).sites, [custom]);
+      } else {
+        await click(p, "#confirm");
+        await idle(p);
+        assert.deepEqual(await p.evaluate(() => requests), [{origin: custom, sync: true}]);
+        assert.deepEqual((await state()).grants, []);
+        assert.deepEqual((await state()).sites, []);
+        await p.close();
+      }
+    }
+    await stale(a.id, custom, /이미 등록된 사이트입니다/);
+    assert.equal(await worker.evaluate(id => chrome.action.getBadgeText({tabId: id}), a.id), "");
+    assert.equal((await shortcut(a.id)).sync, 0);
+    assert.deepEqual((await state()).active, []);
+    assert.equal((await shortcut(a.id)).sync, 0);
+    await shortcut(b.id);
+    p = await popup(b.id);
+    await click(p, "#confirm");
+    await idle(p);
+    assert.match(await text(p), /등록했습니다.*새로고침/);
+    assert.equal(await p.locator("#registration").isVisible(), false);
+    assert.deepEqual((await state()).grants, [custom, other]);
+    assert.deepEqual((await state()).sites, [custom, other]);
+    await p.close();
+    console.log("PASS confirmation requests synchronously once, rolls back failure, opens a video and retains registration without video");
+
+    p = await manage(b.id);
+    assert.equal(await p.locator("#site-count").textContent(), "2");
+    assert.deepEqual(await p.locator("#site-list p").allTextContents(), ["https://custom.test", "https://other.test"]);
+    await click(p, '.delete[aria-label^="https://custom.test"]');
+    await idle(p);
+    assert.deepEqual((await state()).active, []);
+    assert.deepEqual((await state()).sites, [other]);
+    assert.equal(await p.locator("#site").textContent(), "사이트 등록 해제");
+    await click(p, ".delete");
+    await idle(p);
+    assert.equal(await p.locator("#site").textContent(), "이 사이트 추가");
+    assert.equal(await p.locator("#site-list").textContent(), "등록된 사이트가 없습니다.");
+    assert.deepEqual((await state()).grants, []);
+    await p.close();
+    console.log("PASS list removal restores another site's popup and updates current-site controls and empty state");
+
+    await setGrants([custom, other]);
+    await worker.evaluate(async ({a, b, custom, other}) => {
+      for (const [tabId, origin] of [[a, custom], [b, other]]) await enqueue(() => manageSite({action: "addSite", tabId, origin}));
+      await enqueue(() => perform("toggle", a));
+    }, {a: a.id, b: b.id, custom, other});
+    p = await manage(b.id);
+    await p.locator(".edit").first().click();
+    const input = p.locator("#site-list input");
+    assert.equal(await input.inputValue(), "https://custom.test");
+    for (const [value, message] of [["not a url", "올바른 사이트 주소를 입력하세요."],
+      ["chrome://settings", "등록할 수 없는 주소입니다."], ["chromewebstore.google.com", "등록할 수 없는 주소입니다."],
+      ["www.youtube.com", "기본 지원 사이트는 별도로 등록할 필요가 없습니다."],
+      ["custom.test:8443/watch", "변경된 내용이 없습니다."], ["other.test", "이미 등록된 사이트입니다."]]) {
+      await input.fill(value);
+      await input.press("Enter");
+      assert.equal(await text(p), message);
+      const response = await worker.evaluate(async ({oldOrigin, newOrigin}) => {
+        try { await enqueue(() => editSite({oldOrigin, newOrigin})); } catch (error) { return error.message; }
+      }, {oldOrigin: custom, newOrigin: value});
+      assert.equal(response, message);
+    }
+    assert.deepEqual(await p.evaluate(() => requests), []);
+    await input.press("Escape");
+    assert.equal(await input.count(), 0);
+    await p.close();
+    console.log("PASS client and worker reject malformed, restricted, built-in, duplicate and unchanged edits before permission requests");
+
+    for (const mode of ["deny", "reject", "existing", "late-grant", "disconnect"]) {
+      const before = ["existing", "late-grant"].includes(mode) ? [custom, idn, other].sort() : [custom, other];
+      await setGrants(mode === "late-grant" ? [custom, other] : before);
+      await worker.evaluate(reject => { globalThis.rejectRegistration = reject; }, ["reject", "existing", "late-grant"].includes(mode));
+      p = await manage(b.id, mode);
+      if (mode === "late-grant") {
+        await setGrants(before);
+        await p.evaluate(origin => updateGrants({origins: [origin]}, true), idn);
+      }
+      await edit(p, " 한글.test:8443/v?q=1#x ");
+      assert.deepEqual(await p.evaluate(() => requests), [{origin: idn, sync: true}]);
+      assert.deepEqual((await state()).grants, before);
+      assert.deepEqual((await state()).sites, [custom, other]);
+      assert.deepEqual((await state()).active, [a.id]);
+      if (mode === "deny") assert.equal(await text(p), "사이트 수정을 취소했습니다.");
+      await p.close();
+    }
+    console.log("PASS denied, failed and disconnected edits preserve the old active site and roll back only new grants");
+
+    p = await manage(b.id);
+    await p.locator(".edit").first().click();
+    await p.locator("#site-list input").fill(" 한글.test:8443/v?q=1#x ");
+    await p.locator("#site-list input").press("Enter");
+    await idle(p);
+    assert.deepEqual((await state()).grants, [idn, other].sort());
+    assert.deepEqual((await state()).sites, [idn, other].sort());
+    assert.deepEqual((await state()).active, []);
+    await p.close();
+    p = await manage(b.id, "lost-reply");
+    await edit(p, long);
+    assert.deepEqual((await state()).grants, [idn, long].sort());
+    assert.deepEqual((await state()).sites, [idn, long].sort());
+    await p.close();
+    p = await manage(b.id);
+    await fits(p);
+    await p.locator(".edit").first().click();
+    await fits(p);
+    await p.locator("input").fill("http://custom.test:8080/video");
+    await click(p, ".save");
+    await idle(p);
+    await fits(p);
+    assert.deepEqual(await p.locator("#site-list p").allTextContents(), ["http://custom.test", idn.slice(0, -2)]);
+    await p.close();
+    console.log("PASS atomic edit restores the old popup, normalizes IDN and ports, retains committed grants and fits 288px");
+
+    await worker.evaluate(async ({id, origin}) => {
+      await report(id, new Error(unregisteredMessage(origin)));
+      chrome.scripting.executeScript = async () => { throw new Error("injection failed"); };
+    }, {id: a.id, origin: custom});
+    p = await manage(a.id);
+    await edit(p, custom);
+    assert.match(await text(p), /새로고침/);
+    assert.equal(await p.locator("#site").textContent(), "사이트 등록 해제");
+    assert.equal(await worker.evaluate(id => chrome.action.getBadgeText({tabId: id}), a.id), "");
+    assert.deepEqual((await state()).sites, [custom, idn].sort());
+    assert.deepEqual((await state()).grants, [custom, idn].sort());
+    await p.close();
+    console.log("PASS edited origin keeps registration and clears its stale badge when immediate injection fails");
+  } finally {
+    await context?.close();
+    fs.rmSync(fixture, {recursive: true, force: true});
+  }
+}
+
 async function run() {
   await exercisePermissions();
+  await exerciseSites();
   const context = await chromium.launchPersistentContext("", {
     channel: "chrome", headless: true, ignoreDefaultArgs: ["--disable-extensions", "--disable-back-forward-cache"],
     args: ["--enable-unsafe-extension-debugging"]
