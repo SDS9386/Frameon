@@ -14,6 +14,13 @@ let shortcut;
 let refreshVersion = 0;
 let refreshAfterChange = false;
 
+const grantChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("frameon-grants") : null;
+let requesting;
+if (grantChannel) window.addEventListener("pagehide", () => {
+  if (requesting) grantChannel.postMessage({...requesting, type: "grantAbort"});
+  requesting = null;
+});
+
 // A different popup can grant access while this editor is still open.
 function updateGrants({origins = []}, add) {
   if (!site) return;
@@ -201,8 +208,14 @@ async function changeSite(msg, open = false) {
   setBusy(true);
   status.textContent = "";
   const origin = msg.newOrigin || msg.origin;
+  const grant = grantChannel && msg.action !== "removeSite" ? {origin, token: crypto.randomUUID()} : null;
+  let approved = false;
   try {
     // Keep the request in the click/Enter handler's synchronous call stack.
+    if (grant) {
+      requesting = grant;
+      grantChannel.postMessage({...grant, type: "grantStart"});
+    }
     if (msg.action !== "removeSite" && !await chrome.permissions.request({origins: [origin]})) {
       status.textContent = msg.action === "editSite" ? "사이트 수정을 취소했습니다." : "사이트 등록을 취소했습니다.";
       if (standalone) {
@@ -211,7 +224,9 @@ async function changeSite(msg, open = false) {
       }
       return;
     }
-    const result = await sendChange(msg);
+    requesting = null;
+    approved = msg.newlyGranted;
+    const result = await sendChange(grant ? {...msg, grantToken: grant.token} : msg);
     if (!result.ok) throw new Error(result.message);
     showSite(result, managing && !!editing && msg.action !== "editSite");
     if (managing && msg.action === "addSite") addInput.value = "";
@@ -228,6 +243,8 @@ async function changeSite(msg, open = false) {
   } catch (error) {
     status.textContent = error.message;
   } finally {
+    requesting = null;
+    if (grant) grantChannel.postMessage({...grant, type: "grantEnd", approved});
     setBusy(false);
     if (refreshAfterChange) {
       refreshAfterChange = false;
@@ -303,6 +320,18 @@ async function loadManagement() {
   document.body.classList.add("manage-page");
   $("h1").appendChild(document.createElement("span")).textContent = "사이트 관리";
   $("#manage").hidden = false;
+  const access = $("#open-site-access");
+  access.addEventListener("click", async () => {
+    access.disabled = true;
+    try {
+      const result = await chrome.runtime.sendMessage({action: "openChromeSiteAccess"});
+      if (!result?.ok) throw new Error(result?.message || "Chrome 설정을 열 수 없습니다.");
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      access.disabled = false;
+    }
+  });
   const add = () => saveAddress(addInput);
   $("#add-site").addEventListener("click", add);
   onEnter(addInput, add);

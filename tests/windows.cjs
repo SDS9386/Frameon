@@ -100,6 +100,65 @@ async function exercisePermissions() {
   console.log("PASS cached ready response cannot bypass registration, successful add clears only the matching site error");
 }
 
+async function exerciseSiteSync() {
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const read = name => fs.readFileSync(path.join(__dirname, "..", name), "utf8");
+  const fail = "https://failed.test/*", valid = "https://allowed.test/*", stale = "http://revoked.test/*";
+  const ignored = ["https://www.youtube.com/*", "https://*/*", "http://*/*", "https://*.test/*", "https://path.test/a"];
+  for (const name of ["onInstalled", "onStartup"]) {
+    const scripts = new Map(), attempts = [], removed = [];
+    const grants = [fail, ...ignored, valid];
+    let listener, added, revoked;
+    const event = {addListener() {}};
+    const chrome = {
+      runtime: {onMessage: event, onInstalled: event, onStartup: event, getManifest: () => JSON.parse(read("manifest.json")),
+        [name]: {addListener(fn) { listener = fn; }}},
+      commands: {onCommand: event},
+      windows: {async getAll() { return []; }},
+      tabs: {onAttached: event, onUpdated: event, onRemoved: event, async query() { return []; }},
+      storage: {local: {async get() { return {"window-tab-1": {tabId: 1, popup: 2}}; },
+        async remove(keys) { removed.push(...[keys].flat()); }}},
+      permissions: {onRemoved: {addListener(fn) { revoked = fn; }}, onAdded: {addListener(fn) { added = fn; }},
+        async getAll() { return {origins: grants}; },
+        async contains({origins: [o]}) { return grants.includes(o); }},
+      scripting: {
+        async getRegisteredContentScripts({ids} = {}) { return [...scripts.values()].filter(s => !ids || ids.includes(s.id)); },
+        async registerContentScripts([script]) {
+          attempts.push(script.matches[0]);
+          if (script.matches[0] === fail) throw new Error("registration failed");
+          scripts.set(script.id, script);
+        },
+        async unregisterContentScripts({ids: [id]}) { scripts.delete(id); }
+      }
+    };
+    const worker = vm.runInNewContext(read("background.js") + "\n({registerSite, siteStatus, enqueue, onGrantMessage})",
+      {chrome, importScripts() {}, URL, btoa, setTimeout, clearTimeout});
+    await worker.enqueue(() => worker.registerSite(stale));
+    await worker.siteStatus({});
+    assert.deepEqual(attempts, [stale]); // Reading the list never grants or registers a site.
+    await listener();
+    assert.deepEqual(attempts, [stale, fail, valid]);
+    assert.deepEqual([...scripts.values()].map(s => s.matches[0]), [valid]);
+    assert.deepEqual(removed, ["window-tab-1"]);
+    console.log("PASS " + name + " syncs individual grants, skips built-ins and wildcards, isolates failures and cleans stale windows");
+    if (name === "onStartup") {
+      grants.length = 0;
+      await revoked({origins: [valid]});
+      assert.equal(scripts.size, 0);
+      grants.push(valid, stale);
+      added({origins: [valid, stale]});
+      // Delivery can win the race against grantStart. Only the surviving grant is eligible.
+      for (const type of ["grantStart", "grantEnd"]) worker.onGrantMessage({data: {type, origin: valid, token: "test"}});
+      grants.pop();
+      await new Promise(resolve => setTimeout(resolve, 650));
+      assert.deepEqual(attempts, [stale, fail, valid, valid]);
+      assert.deepEqual([...scripts.values()].map(s => s.matches[0]), [valid]);
+      console.log("PASS late grantStart and grantEnd without a write recover only permissions still held after the grace period");
+    }
+  }
+}
+
 async function exerciseWindows(worker, context, ids, pages) {
   const op = (id, action = "toggle") => worker.evaluate(([id, action]) => enqueue(() => perform(action, id)), [id, action]);
   const groupTabs = groupIds => worker.evaluate(async ids => {
@@ -382,6 +441,13 @@ async function exerciseSites() {
       await pending;
       const storage = chrome.storage.session;
       await storage.set({grants: []});
+      // Simulate Chrome delivering onAdded before permissions.request resolves.
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== "session" || !changes.mockGrant) return;
+        const {origin, token} = changes.mockGrant.newValue;
+        onPermissionsAdded({origins: [origin]});
+        storage.set({delivered: token});
+      });
       chrome.permissions.getAll = async () => ({origins: (await storage.get("grants")).grants});
       chrome.permissions.contains = async ({origins: [o]}) => (await chrome.permissions.getAll()).origins.includes(o);
       chrome.permissions.remove = async ({origins: [o]}) => {
@@ -440,6 +506,11 @@ async function exerciseSites() {
           if (mode === "deny") return false;
           const {grants} = await chrome.storage.session.get("grants");
           await chrome.storage.session.set({grants: [...new Set([...grants, o])]});
+          if (mode === "race") {
+            window.grantId = crypto.randomUUID();
+            await chrome.storage.session.set({mockGrant: {origin: o, token: grantId}});
+            await new Promise(resolve => { window.approve = resolve; });
+          }
           return true;
         };
         const send = chrome.runtime.sendMessage.bind(chrome.runtime);
@@ -532,6 +603,54 @@ async function exerciseSites() {
     assert.deepEqual(await managementTabs(), [{id: optionTab.id, active: true, focused: true}]);
     await options.close();
     console.log("PASS options page is a full manager with four read-only platforms and is focused across windows");
+
+    const settings = await manage(a.id);
+    const access = settings.getByRole("button", {name: "Chrome 사이트 액세스 설정 열기"});
+    await fits(settings);
+    const detailsURL = "chrome://extensions/?id=" + id;
+    const [details] = await Promise.all([context.waitForEvent("page"), access.click()]);
+    await details.waitForURL(detailsURL);
+    await details.waitForLoadState("load");
+    const detailId = await worker.evaluate(async () => (await chrome.storage.session.get("accessTab")).accessTab.id);
+    await settings.bringToFront();
+    await access.click();
+    await settings.locator("#open-site-access:enabled").waitFor();
+    assert.deepEqual(await worker.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({active: true, lastFocusedWindow: true});
+      return [tab.id, accessTab.id];
+    }), [detailId, detailId]);
+    assert.equal(context.pages().filter(page => page.url() === detailsURL).length, 1);
+    await details.goto("chrome://extensions/");
+    assert.equal(await worker.evaluate(async () => { await pending; return accessTab; }), null);
+    await details.close();
+    await settings.close();
+    console.log("PASS site access button refocuses its Chrome details tab and forgets the ID on navigation without tabs permission");
+
+    const changes = await manage(a.id);
+    const ignored = ["https://www.youtube.com/*", "https://*/*", "http://*/*", "https://*.test/*"];
+    await setGrants([custom, ...ignored]);
+    await worker.evaluate(async ({id, origin, ignored}) => {
+      await report(id, new Error(unregisteredMessage(origin)));
+      onPermissionsAdded({origins: [origin, ...ignored]});
+      for (const o of ignored) if (managedGrants.has(o)) throw new Error(o);
+    }, {id: a.id, origin: custom, ignored});
+    await changes.locator("#site-list p").waitFor();
+    assert.deepEqual(await changes.locator("#site-list p").allTextContents(), ["https://custom.test"]);
+    assert.deepEqual(await worker.evaluate(async id => {
+      await pending;
+      return [(await player(id, "ready")).customOrigin, await chrome.action.getBadgeText({tabId: id}), [...registeredCache]];
+    }, a.id), [custom, "", [custom]]);
+    console.log("PASS external onAdded injects matching tabs, clears the badge and updates the manager, ignoring built-ins and wildcards");
+    await worker.evaluate(id => enqueue(() => perform("toggle", id)), a.id);
+    assert.deepEqual((await state()).active, [a.id]);
+    await setGrants([]);
+    await worker.evaluate(() => enqueue(removeRevokedSites));
+    await changes.locator("#site-list .empty").waitFor();
+    assert.deepEqual((await state()).active, []);
+    assert.deepEqual(await worker.evaluate(async id =>
+      [(await chrome.windows.get((await chrome.tabs.get(id)).windowId)).type, [...registeredCache]], a.id), ["normal", []]);
+    await changes.close();
+    console.log("PASS external onRemoved restores an active window, clears the cache and refreshes the open manager");
 
     const call = await shortcut(a.id);
     assert.equal(call.sync, 1);
@@ -653,6 +772,63 @@ async function exerciseSites() {
     assert.deepEqual((await state()).grants, []);
     await p.close();
     console.log("PASS list removal restores another site's popup and updates current-site controls and empty state");
+
+    const held = async (page, origin) => {
+      await page.waitForFunction(async () => !!window.approve && (await chrome.storage.session.get("delivered")).delivered === grantId);
+      await page.waitForTimeout(650); // Exceed the independent grant's grace period.
+      assert.equal(await worker.evaluate(o => managedGrants.get(o)?.tokens.size, origin), 1);
+      assert.ok(!(await state()).sites.includes(origin));
+    };
+    const approve = async page => {
+      await page.evaluate(() => { window.approve(); delete window.approve; });
+      await idle(page);
+    };
+    p = await manage(a.id, "race");
+    await p.locator("#add-input").fill("custom.test");
+    await click(p, "#add-site");
+    await held(p, custom);
+    await approve(p);
+    assert.match(await text(p), /등록했습니다/);
+    await p.locator(".edit").click();
+    await p.locator("#site-list input").fill("other.test");
+    await click(p, ".save");
+    await held(p, other);
+    await approve(p);
+    assert.match(await text(p), /수정했습니다/);
+    assert.deepEqual((await state()).sites, [other]);
+    assert.deepEqual((await state()).grants, [other]);
+    await click(p, ".delete");
+    await idle(p);
+    await p.close();
+    console.log("PASS grantStart defers early onAdded through both add and atomic edit beyond the grace period");
+    for (const mode of ["navigate", "reject"]) {
+      p = await popup(a.id, "race");
+      await click(p, "#site");
+      await held(p, custom);
+      if (mode === "navigate") await a.page.goto("https://other.test/moved");
+      else await worker.evaluate(() => { globalThis.rejectRegistration = true; });
+      await approve(p);
+      assert.match(await text(p), mode === "navigate" ? /주소가 바뀌/ : /registration failed/);
+      assert.deepEqual((await state()).grants, []);
+      assert.deepEqual((await state()).sites, []);
+      await p.close();
+      if (mode === "navigate") await a.page.goto("https://custom.test/watch");
+      else await worker.evaluate(() => { globalThis.rejectRegistration = false; });
+    }
+    console.log("PASS early onAdded cannot defeat grant rollback after navigation or registration failure");
+    const observer = await manage(a.id);
+    p = await popup(a.id, "race");
+    await click(p, "#site");
+    await held(p, custom);
+    await p.close();
+    await observer.locator("#site-list p").waitFor();
+    assert.deepEqual((await state()).sites, [custom]);
+    assert.deepEqual((await state()).grants, [custom]);
+    assert.equal(await worker.evaluate(() => managedGrants.size), 0);
+    await click(observer, ".delete");
+    await idle(observer);
+    await observer.close();
+    console.log("PASS grantAbort recovers approved access when a toolbar page closes before sending addSite");
 
     const enter = (page, selector, composing = false) => page.locator(selector).evaluate((input, isComposing) => {
       window.inClick = true;
@@ -869,6 +1045,7 @@ async function exerciseSites() {
 
 async function run() {
   await exercisePermissions();
+  await exerciseSiteSync();
   await exerciseSites();
   const context = await chromium.launchPersistentContext("", {
     channel: "chrome", headless: true, ignoreDefaultArgs: ["--disable-extensions", "--disable-back-forward-cache"],

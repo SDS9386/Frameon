@@ -66,6 +66,10 @@ body.manage-page {
 #platforms li:nth-child(2)::before { background: #55dfb1; }
 #platforms li:nth-child(3)::before { background: #b08afa; }
 #platforms li:nth-child(4)::before { background: #78a9fe; }
+#manage .site-access { margin-top: 20px; padding-top: 20px; border-top: 1px solid #42404a; }
+#manage .site-access p { font-size: 13px; word-break: keep-all; }
+#manage #open-site-access { display: inline-flex; align-items: center; gap: 9px; max-width: 100%; }
+#open-site-access svg { color: #ffab8d; flex: none; }
 .manage-page #status { position: sticky; bottom: 16px; background: #35323a; color: #fff7ef; border: 1px solid #685058; border-radius: 10px; padding: 12px 16px; font-size: 14px; box-shadow: 0 4px 20px #14141b55; }
 @media (max-width: 520px) {
   body.manage-page { padding: 24px 12px; }
