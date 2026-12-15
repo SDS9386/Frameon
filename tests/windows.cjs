@@ -16,8 +16,9 @@ async function exercisePermissions() {
     let badge = "!", title = "";
     const event = {addListener() {}};
     const commands = {onCommand: event, async getAll() { return [{name: "toggle", shortcut: "Ctrl+Shift+M"}]; }};
+    const saved = {};
     const chrome = {
-      commands, storage: {local: {}},
+      commands, storage: {local: {async get() { return saved; }, async set(data) { Object.assign(saved, data); }}},
       action: {
         async getBadgeText() { return badge; }, async getTitle() { return title; },
         async setBadgeText(data) { badge = data.text; }, async setTitle(data) { title = data.title; }
@@ -84,6 +85,7 @@ async function exercisePermissions() {
     await button.click();
     assert.equal(granted, ["existing", "concurrent", "inject", "success"].includes(scenario), scenario);
     assert.equal(registered, ["concurrent", "inject", "success"].includes(scenario), scenario);
+    assert.deepEqual([...(saved["saved-sites"] || [])], ["inject", "success"].includes(scenario) ? [origin] : [], scenario);
     if (scenario === "success") {
       assert.equal(badge, "");
       assert.equal(title, chrome.runtime.getManifest().name);
@@ -92,7 +94,8 @@ async function exercisePermissions() {
     }
     if (scenario === "inject") assert.deepEqual([badge, title], ["!", "배치 실패"]);
     if (scenario === "existing") {
-      await worker.rollbackGrant("https://www.youtube.com/*", true);
+      await worker.rollbackGrant("https://www.youtube.com/*", false);
+      await worker.rollbackGrant("https://*/*", true);
       assert.equal(granted, true);
     }
   }
@@ -105,10 +108,11 @@ async function exerciseSiteSync() {
   const vm = require("node:vm");
   const read = name => fs.readFileSync(path.join(__dirname, "..", name), "utf8");
   const fail = "https://failed.test/*", valid = "https://allowed.test/*", stale = "http://revoked.test/*";
-  const ignored = ["https://www.youtube.com/*", "https://*/*", "http://*/*", "https://*.test/*", "https://path.test/a"];
+  const ignored = ["<all_urls>", "https://chromewebstore.google.com/*", "https://*/*", "http://*/*", "https://*.test/*", "https://path.test/a"];
   for (const name of ["onInstalled", "onStartup"]) {
     const scripts = new Map(), attempts = [], removed = [];
     const grants = [fail, ...ignored, valid];
+    const data = {"window-tab-1": {tabId: 1, popup: 2}, "saved-sites": [stale, stale, "https://*/*", null]};
     let listener, added, revoked;
     const event = {addListener() {}};
     const chrome = {
@@ -117,7 +121,7 @@ async function exerciseSiteSync() {
       commands: {onCommand: event},
       windows: {async getAll() { return []; }},
       tabs: {onAttached: event, onUpdated: event, onRemoved: event, async query() { return []; }},
-      storage: {local: {async get() { return {"window-tab-1": {tabId: 1, popup: 2}}; },
+      storage: {local: {async get() { return data; }, async set(values) { Object.assign(data, values); },
         async remove(keys) { removed.push(...[keys].flat()); }}},
       permissions: {onRemoved: {addListener(fn) { revoked = fn; }}, onAdded: {addListener(fn) { added = fn; }},
         async getAll() { return {origins: grants}; },
@@ -141,7 +145,10 @@ async function exerciseSiteSync() {
     assert.deepEqual(attempts, [stale, fail, valid]);
     assert.deepEqual([...scripts.values()].map(s => s.matches[0]), [valid]);
     assert.deepEqual(removed, ["window-tab-1"]);
-    console.log("PASS " + name + " syncs individual grants, skips built-ins and wildcards, isolates failures and cleans stale windows");
+    assert.deepEqual([...data["saved-sites"]], [stale, fail, valid].sort());
+    assert.deepEqual(Array.from((await worker.siteStatus({})).sites, s => [s.origin, s.enabled]),
+      [[stale, false], [valid, true], [fail, false]]);
+    console.log("PASS " + name + " syncs individual grants, ignores invalid origins and wildcards, isolates failures and cleans stale windows");
     if (name === "onStartup") {
       grants.length = 0;
       await revoked({origins: [valid]});
@@ -411,6 +418,13 @@ async function exerciseSites() {
   const source = path.resolve(__dirname, "..");
   const fixture = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "frameon-sites-"));
   const custom = "https://custom.test/*", other = "https://other.test/*";
+  const optimized = {
+    youtube: ["www.youtube.com", "youtube.com", "m.youtube.com", "www.youtube-nocookie.com"],
+    chzzk: ["chzzk.naver.com"],
+    twitch: ["twitch.tv", "www.twitch.tv", "player.twitch.tv", "clips.twitch.tv"],
+    soop: ["play.sooplive.com", "vod.sooplive.com"]
+  };
+  const origins = Object.values(optimized).flat().map(host => "https://" + host + "/*");
   const idn = "https://" + new URL("https://한글.test").hostname + "/*";
   const long = "https://" + ("a".repeat(60) + ".").repeat(3) + "test/*";
   let context;
@@ -418,7 +432,7 @@ async function exerciseSites() {
     fs.cpSync(source, fixture, {recursive: true, filter: file => !["tests", ".git"].includes(path.basename(file))});
     const manifest = require(path.join(source, "manifest.json"));
     fs.writeFileSync(path.join(fixture, "manifest.json"), JSON.stringify({...manifest,
-      host_permissions: [custom, other, idn, long, "http://custom.test/*", "https://www.youtube.com/*"]}));
+      host_permissions: [custom, other, idn, long, "http://custom.test/*", ...origins]}));
     context = await chromium.launchPersistentContext("", {channel: "chrome", headless: true,
       ignoreDefaultArgs: ["--disable-extensions"], args: ["--enable-unsafe-extension-debugging"]});
     context.setDefaultTimeout(5000);
@@ -427,7 +441,10 @@ async function exerciseSites() {
     const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
     const popupURL = "chrome-extension://" + id + "/popup.html";
     await context.route(/^https?:/, r => r.fulfill({contentType: "text/html",
-      body: r.request().url().includes("empty") ? "<main>Empty</main>" : "<video controls></video>"}));
+      body: r.request().url().includes("empty") ? "<main>Empty</main>"
+        : r.request().url().includes("www.youtube.com") ? '<div id="movie_player"><video controls></video></div>'
+        : r.request().url().includes("chzzk.naver.com") ? '<div class="pzp"><video controls></video></div>'
+        : "<video controls></video>"}));
     const makeTab = async url => {
       const page = await context.newPage();
       await page.goto(url);
@@ -436,7 +453,14 @@ async function exerciseSites() {
     };
     const a = await makeTab("https://custom.test/watch");
     const b = await makeTab("https://other.test/empty");
-    const builtIn = await makeTab("https://www.youtube.com/watch?v=builtin");
+    const youtube = await makeTab("https://www.youtube.com/watch?v=opt");
+    assert.ok(!("content_scripts" in manifest) && !("host_permissions" in manifest));
+    assert.deepEqual(await worker.evaluate(async () => {
+      await pending;
+      return [(await chrome.storage.local.get("saved-sites"))["saved-sites"], await listSites(),
+        await chrome.scripting.getRegisteredContentScripts()];
+    }), [[], [], []]);
+    console.log("PASS fresh install has no static host access, saved sites or dynamic registrations");
     await worker.evaluate(async () => {
       await pending;
       const storage = chrome.storage.session;
@@ -470,6 +494,7 @@ async function exerciseSites() {
       await pending;
       return {grants: (await chrome.permissions.getAll()).origins.sort(),
         sites: (await listRegisteredSites()).map(s => s.origin).sort(),
+        saved: (await chrome.storage.local.get("saved-sites"))["saved-sites"],
         active: [...activeTabsCache], prompt: pendingPrompt, window: promptWindowId};
     });
     const shortcut = (target, mode = "success", command = "toggle") => worker.evaluate(async ({target, mode, command}) => {
@@ -515,7 +540,7 @@ async function exerciseSites() {
         };
         const send = chrome.runtime.sendMessage.bind(chrome.runtime);
         chrome.runtime.sendMessage = async msg => {
-          const writing = msg.action === "editSite" || msg.action === "addSite";
+          const writing = msg.action === "editSite" || msg.action === "addSite" || msg.action === "setSiteEnabled";
           if (writing && mode === "disconnect") throw new Error("port disconnected");
           const result = await send(msg);
           if (writing && mode === "lost-reply") throw new Error("lost reply");
@@ -547,7 +572,7 @@ async function exerciseSites() {
     };
     const edit = async (p, value) => {
       await p.locator(".edit").first().click();
-      await p.locator("#site-list input").fill(value);
+      await p.locator("#site-list input[type=text]").fill(value);
       await click(p, ".save");
       await idle(p);
     };
@@ -565,11 +590,11 @@ async function exerciseSites() {
       for (const selector of ["#toggle", "#site", "#open-manage", "footer", "#registration"]) {
         assert.equal(await manager.locator(selector).isVisible(), false);
       }
-      assert.deepEqual(await manager.locator("#platforms li").allTextContents(),
-        ["YouTube", "치지직 (CHZZK)", "Twitch", "숲TV (SOOP)"]);
-      assert.equal(await manager.locator("#platforms button").count(), 0);
+      assert.equal(await manager.locator("#platforms").count(), 0);
+      assert.match(await manager.locator(".site-access").innerText(), /YouTube·치지직·Twitch·숲TV.*전용 최적화/);
+      assert.equal(await manager.getByRole("switch").count(), 0);
       assert.equal(await manager.locator("#manage-count").textContent(), "0개");
-      assert.match(await manager.locator("#site-list").textContent(), /아직 직접 등록한 사이트/);
+      assert.match(await manager.locator("#site-list").textContent(), /아직 등록한 사이트/);
       assert.equal(await manager.locator("#site-list kbd").textContent(),
         await worker.evaluate(async () => (await chrome.commands.getAll()).find(c => c.name === "toggle").shortcut));
     };
@@ -602,7 +627,7 @@ async function exerciseSites() {
     await launchManage();
     assert.deepEqual(await managementTabs(), [{id: optionTab.id, active: true, focused: true}]);
     await options.close();
-    console.log("PASS options page is a full manager with four read-only platforms and is focused across windows");
+    console.log("PASS options page explains optional platform optimization and is focused across windows");
 
     const settings = await manage(a.id);
     const access = settings.getByRole("button", {name: "Chrome 사이트 액세스 설정 열기"});
@@ -627,7 +652,7 @@ async function exerciseSites() {
     console.log("PASS site access button refocuses its Chrome details tab and forgets the ID on navigation without tabs permission");
 
     const changes = await manage(a.id);
-    const ignored = ["https://www.youtube.com/*", "https://*/*", "http://*/*", "https://*.test/*"];
+    const ignored = ["<all_urls>", "https://chromewebstore.google.com/*", "https://*/*", "http://*/*", "https://*.test/*"];
     await setGrants([custom, ...ignored]);
     await worker.evaluate(async ({id, origin, ignored}) => {
       await report(id, new Error(unregisteredMessage(origin)));
@@ -640,17 +665,183 @@ async function exerciseSites() {
       await pending;
       return [(await player(id, "ready")).customOrigin, await chrome.action.getBadgeText({tabId: id}), [...registeredCache]];
     }, a.id), [custom, "", [custom]]);
-    console.log("PASS external onAdded injects matching tabs, clears the badge and updates the manager, ignoring built-ins and wildcards");
+    console.log("PASS external onAdded injects matching tabs, clears the badge and updates the manager, ignoring restricted origins and wildcards");
     await worker.evaluate(id => enqueue(() => perform("toggle", id)), a.id);
     assert.deepEqual((await state()).active, [a.id]);
     await setGrants([]);
     await worker.evaluate(() => enqueue(removeRevokedSites));
-    await changes.locator("#site-list .empty").waitFor();
+    await changes.locator('[role="switch"]:not(:checked)').waitFor();
+    assert.deepEqual((await state()).saved, [custom]);
+    assert.deepEqual((await state()).sites, []);
     assert.deepEqual((await state()).active, []);
     assert.deepEqual(await worker.evaluate(async id =>
       [(await chrome.windows.get((await chrome.tabs.get(id)).windowId)).type, [...registeredCache]], a.id), ["normal", []]);
+    await click(changes, ".delete");
+    await idle(changes);
+    assert.deepEqual((await state()).saved, []);
+    await changes.locator("#site-list .empty").waitFor();
     await changes.close();
     console.log("PASS external onRemoved restores an active window, clears the cache and refreshes the open manager");
+
+    const adapterCases = Object.entries(optimized).flatMap(([name, hosts]) =>
+      hosts.map(host => ["https://" + host + "/*", name]));
+    adapterCases.push([custom, "custom"]);
+    await setGrants(adapterCases.map(([origin]) => origin));
+    const registration = await worker.evaluate(cases => enqueue(async () => {
+      for (const [origin] of cases) await manageSite({action: "addSite", origin, fromManage: true});
+      const scripts = await chrome.scripting.getRegisteredContentScripts();
+      const sites = await listSites();
+      return cases.map(([origin]) => [scripts.find(s => s.id === siteId(origin)).js,
+        sites.find(s => s.origin === origin).optimized, filesForOrigin(origin.replace("https:", "http:"))]);
+    }), adapterCases);
+    assert.deepEqual(registration, adapterCases.map(([, name]) =>
+      [["platforms/" + name + ".js", "player.js"], name !== "custom", ["platforms/" + name + ".js", "player.js"]]));
+    assert.deepEqual((await state()).saved, adapterCases.map(([origin]) => origin).sort());
+    assert.deepEqual(await worker.evaluate(() => filesForOrigin("https://bad-youtube.com/*")), ["platforms/custom.js", "player.js"]);
+    console.log("PASS all eleven exact hosts register their dedicated adapter, other hosts use custom, and saved origins are sorted");
+
+    const yt = origins[0], chzzk = "https://chzzk.naver.com/*";
+    await worker.evaluate(origin => enqueue(async () => {
+      await chrome.scripting.updateContentScripts([{id: siteId(origin), js: ["platforms/custom.js", "player.js"]}]);
+      await syncGrantedSites();
+    }), yt);
+    assert.deepEqual(await worker.evaluate(async origin =>
+      (await chrome.scripting.getRegisteredContentScripts({ids: [siteId(origin)]}))[0].js, yt), ["platforms/youtube.js", "player.js"]);
+    await worker.evaluate(cases => enqueue(async () => {
+      for (const [origin] of cases) await manageSite({action: "removeSite", origin, fromManage: true});
+    }), adapterCases);
+    assert.deepEqual((await state()).saved, []);
+    assert.deepEqual((await state()).grants, []);
+    console.log("PASS startup replaces an outdated dynamic adapter and deletion removes all saved addresses and grants");
+
+    const inspect = tabId => worker.evaluate(async id => {
+      const [{result}] = await chrome.scripting.executeScript({target: {tabId: id},
+        func: () => [!!globalThis.broadcastPlayer, Object.keys(globalThis.broadcastPlatforms || {})]});
+      const win = await chrome.windows.get((await chrome.tabs.get(id)).windowId);
+      const ready = await player(id, "ready").catch(() => null);
+      return [win.type, ...result, ready?.customOrigin ?? null];
+    }, tabId);
+    const flip = async page => {
+      await click(page, '[role="switch"]');
+      await idle(page);
+    };
+    const confirmShortcut = async target => {
+      assert.equal((await shortcut(target)).sync, 1);
+      const toolbar = await popup(target);
+      assert.equal(await toolbar.locator("#confirm").isVisible(), true);
+      await Promise.all([toolbar.waitForEvent("close"), click(toolbar, "#confirm")]);
+    };
+    const off = ["normal", false, [], null];
+    await confirmShortcut(youtube.id);
+    assert.deepEqual(await inspect(youtube.id), ["popup", true, ["youtube"], yt]);
+    let switches = await manage(youtube.id);
+    assert.equal(await switches.getByRole("switch").isChecked(), true);
+    assert.equal(await switches.getByText("전용 최적화", {exact: true}).count(), 1);
+    await fits(switches);
+    await flip(switches);
+    assert.deepEqual(await inspect(youtube.id), off);
+    assert.deepEqual(await switches.evaluate(() => requests), []);
+    assert.deepEqual((await state()).saved, [yt]);
+    assert.deepEqual((await state()).grants, []);
+    await checkToolbar(youtube.id, "이 사이트 켜기", 1);
+    await confirmShortcut(youtube.id);
+    await switches.locator('[role="switch"]:checked').waitFor();
+    assert.deepEqual(await inspect(youtube.id), ["popup", true, ["youtube"], yt]);
+    const toolbarOff = await popup(youtube.id);
+    assert.equal(await toolbarOff.locator("#site").textContent(), "이 사이트 끄기");
+    await click(toolbarOff, "#site");
+    await idle(toolbarOff);
+    assert.deepEqual(await toolbarOff.evaluate(() => requests), []);
+    assert.deepEqual(await inspect(youtube.id), off);
+    await switches.locator('[role="switch"]:not(:checked)').waitFor();
+    await toolbarOff.close();
+    console.log("PASS shortcut enables new and OFF YouTube, both switches restore the video and clear the isolated world");
+
+    const ch = await makeTab("https://chzzk.naver.com/live/test");
+    await setGrants([other]);
+    await worker.evaluate(origin => onPermissionsAdded({origins: [origin]}), other);
+    await edit(switches, "other.test");
+    assert.match(await text(switches), /등록이 진행 중|이미 등록된/);
+    await switches.locator('input[type=text][aria-label]').press("Escape");
+    await switches.locator('#site-list p').filter({hasText: "other.test"}).waitFor();
+    assert.deepEqual((await state()).saved, [yt, other].sort());
+    assert.deepEqual((await state()).sites, [other]);
+    await click(switches, '.delete[aria-label^="https://other.test"]');
+    await idle(switches);
+    await edit(switches, "chzzk.naver.com/live/test");
+    assert.deepEqual(await switches.evaluate(() => requests), []);
+    assert.deepEqual((await state()).saved, [chzzk]);
+    assert.deepEqual((await state()).grants, []);
+    assert.equal(await switches.getByRole("switch").isChecked(), false);
+    await switches.close();
+    console.log("PASS OFF edit rejects a pending Chrome grant and changes only the address without requesting access");
+    for (const mode of ["deny", "reject", "existing", "disconnect"]) {
+      const before = mode === "existing" ? [chzzk] : [];
+      await setGrants(before);
+      await worker.evaluate(value => { globalThis.rejectRegistration = value; }, ["reject", "existing"].includes(mode));
+      switches = await manage(ch.id, mode);
+      await flip(switches);
+      assert.deepEqual(await switches.evaluate(() => requests), [{origin: chzzk, sync: true}]);
+      assert.equal(await switches.getByRole("switch").isChecked(), false);
+      assert.deepEqual((await state()).saved, [chzzk]);
+      assert.deepEqual((await state()).sites, []);
+      assert.deepEqual((await state()).grants, before);
+      await switches.close();
+    }
+    console.log("PASS cancelled, failed and disconnected ON requests stay OFF and roll back only newly acquired access");
+
+    switches = await manage(ch.id);
+    await flip(switches);
+    assert.deepEqual(await switches.evaluate(() => requests), [{origin: chzzk, sync: true}]);
+    assert.deepEqual((await state()).grants, [chzzk]);
+    await worker.evaluate(id => enqueue(() => perform("toggle", id)), ch.id);
+    assert.deepEqual(await inspect(ch.id), ["popup", true, ["chzzk"], chzzk]);
+    await setGrants([]);
+    await worker.evaluate(() => enqueue(removeRevokedSites));
+    await switches.locator('[role="switch"]:not(:checked)').waitFor();
+    assert.deepEqual(await inspect(ch.id), off);
+    assert.deepEqual((await state()).saved, [chzzk]);
+    await setGrants([chzzk]);
+    await worker.evaluate(origin => onPermissionsAdded({origins: [origin]}), chzzk);
+    await switches.locator('[role="switch"]:checked').waitFor();
+    assert.deepEqual(await inspect(ch.id), ["normal", true, ["chzzk"], chzzk]);
+    await worker.evaluate(id => enqueue(() => perform("toggle", id)), ch.id);
+    assert.deepEqual(await inspect(ch.id), ["popup", true, ["chzzk"], chzzk]);
+    await click(switches, ".delete");
+    await idle(switches);
+    assert.deepEqual(await inspect(ch.id), off);
+    assert.deepEqual((await state()).saved, []);
+    assert.deepEqual((await state()).grants, []);
+    await switches.locator("#site-list .empty").waitFor();
+    await switches.close();
+    await ch.page.close();
+    console.log("PASS Chrome site access switches CHZZK off and on in place, live list follows, and delete restores the active tab");
+
+    await setGrants([custom]);
+    await worker.evaluate(origin => enqueue(() => manageSite({action: "addSite", fromManage: true, origin})), custom);
+    for (const failure of ["save", "revoke"]) {
+      await setGrants([custom, yt]);
+      const result = await worker.evaluate(({failure, oldOrigin, newOrigin}) => enqueue(async () => {
+        const set = chrome.storage.local.set, remove = chrome.permissions.remove;
+        chrome.storage.local.set = async data => {
+          if (failure === "save" && data["saved-sites"]?.includes(newOrigin)) throw new Error("save");
+          return set.call(chrome.storage.local, data);
+        };
+        chrome.permissions.remove = async data => {
+          if (failure === "revoke" && data.origins.includes(oldOrigin)) throw new Error("revoke");
+          return remove(data);
+        };
+        try { await manageSite({action: "editSite", oldOrigin, newOrigin, newlyGranted: true, enabled: true, fromManage: true}); }
+        catch (error) { return error.message; }
+        finally { chrome.storage.local.set = set; chrome.permissions.remove = remove; }
+      }), {failure, oldOrigin: custom, newOrigin: yt});
+      assert.equal(result, failure);
+      const now = await state();
+      assert.deepEqual([now.saved, now.sites, now.grants], [[custom], [custom], [custom]]);
+      assert.deepEqual(await inspect(a.id), ["normal", true, ["custom"], custom]);
+    }
+    await worker.evaluate(origin => enqueue(() => manageSite({action: "removeSite", fromManage: true, origin})), custom);
+    console.log("PASS failed storage write or old grant revocation preserves the enabled site and rolls back the new one");
 
     const call = await shortcut(a.id);
     assert.equal(call.sync, 1);
@@ -679,8 +870,10 @@ async function exerciseSites() {
     await Promise.all([standalone.waitForEvent("close"), standalone.keyboard.down("Escape")]);
     assert.equal((await state()).window, null);
     assert.deepEqual((await state()).grants, []);
-    assert.equal((await shortcut(builtIn.id)).sync, 0);
-    await shortcut(builtIn.id);
+    assert.equal((await shortcut(youtube.id)).sync, 1);
+    p = await popup(youtube.id);
+    assert.equal(await p.locator("#prompt-host").textContent(), "www.youtube.com");
+    await Promise.all([p.waitForEvent("close"), p.locator("#cancel").click()]);
     await worker.evaluate(async () => {
       const tab = await chrome.tabs.create({url: "chrome://settings/"});
       await onCommand("toggle", {...tab, url: "chrome://settings/"});
@@ -764,11 +957,11 @@ async function exerciseSites() {
     await idle(p);
     assert.deepEqual((await state()).active, []);
     assert.deepEqual((await state()).sites, [other]);
-    await checkToolbar(b.id, "사이트 등록 해제", 1);
+    await checkToolbar(b.id, "이 사이트 끄기", 1);
     await click(p, ".delete");
     await idle(p);
     await checkToolbar(b.id, "이 사이트 추가", 0);
-    assert.match(await p.locator("#site-list").textContent(), /아직 직접 등록한 사이트가 없습니다/);
+    assert.match(await p.locator("#site-list").textContent(), /아직 등록한 사이트가 없습니다/);
     assert.deepEqual((await state()).grants, []);
     await p.close();
     console.log("PASS list removal restores another site's popup and updates current-site controls and empty state");
@@ -790,7 +983,7 @@ async function exerciseSites() {
     await approve(p);
     assert.match(await text(p), /등록했습니다/);
     await p.locator(".edit").click();
-    await p.locator("#site-list input").fill("other.test");
+    await p.locator("#site-list input[type=text]").fill("other.test");
     await click(p, ".save");
     await held(p, other);
     await approve(p);
@@ -838,7 +1031,7 @@ async function exerciseSites() {
     p = await manage(b.id, "shortcut");
     assert.equal(await p.locator("#site-list kbd").textContent(), "Ctrl+Shift+M");
     for (const [value, expected] of [["bad address", /올바른 사이트/], ["chrome://flags", /등록할 수 없는/],
-      ["https://chromewebstore.google.com/", /등록할 수 없는/], ["www.youtube.com", /기본 지원 사이트/]]) {
+      ["https://chromewebstore.google.com/", /등록할 수 없는/], ["*.youtube.com", /올바른 사이트/]]) {
       await p.locator("#add-input").fill(value);
       await enter(p, "#add-input");
       assert.match(await text(p), expected);
@@ -910,7 +1103,7 @@ async function exerciseSites() {
     console.log("PASS Enter grants synchronously, normalizes an IDN, injects an open tab, clears the badge and rejects duplicates");
 
     await p.locator(".edit").click();
-    const draft = p.locator("#site-list input");
+    const draft = p.locator("#site-list input[type=text]");
     await draft.fill("my-draft.test:123/path");
     const another = await popup(a.id);
     await click(another, "#site");
@@ -948,11 +1141,11 @@ async function exerciseSites() {
     }, {a: a.id, b: b.id, custom, other});
     p = await manage(b.id);
     await p.locator(".edit").first().click();
-    const input = p.locator("#site-list input");
+    const input = p.locator("#site-list input[type=text]");
     assert.equal(await input.inputValue(), "https://custom.test");
     for (const [value, message] of [["not a url", "올바른 사이트 주소를 입력하세요."],
       ["chrome://settings", "등록할 수 없는 주소입니다."], ["chromewebstore.google.com", "등록할 수 없는 주소입니다."],
-      ["www.youtube.com", "기본 지원 사이트는 별도로 등록할 필요가 없습니다."],
+      ["*.youtube.com", "올바른 사이트 주소를 입력하세요."],
       ["custom.test:8443/watch", "변경된 내용이 없습니다."], ["other.test", "이미 등록된 사이트입니다."]]) {
       await input.fill(value);
       await input.press("Enter");
@@ -966,7 +1159,7 @@ async function exerciseSites() {
     await input.press("Escape");
     assert.equal(await input.count(), 0);
     await p.close();
-    console.log("PASS client and worker reject malformed, restricted, built-in, duplicate and unchanged edits before permission requests");
+    console.log("PASS client and worker reject malformed, restricted, wildcard, duplicate and unchanged edits before permission requests");
 
     for (const mode of ["deny", "reject", "existing", "late-grant", "disconnect"]) {
       const before = ["existing", "late-grant"].includes(mode) ? [custom, idn, other].sort() : [custom, other];
@@ -989,8 +1182,8 @@ async function exerciseSites() {
 
     p = await manage(b.id);
     await p.locator(".edit").first().click();
-    await p.locator("#site-list input").fill(" 한글.test:8443/v?q=1#x ");
-    await enter(p, "#site-list input");
+    await p.locator("#site-list input[type=text]").fill(" 한글.test:8443/v?q=1#x ");
+    await enter(p, "#site-list input[type=text]");
     await idle(p);
     assert.deepEqual(await p.evaluate(() => requests), [{origin: idn, sync: true}]);
     assert.deepEqual((await state()).grants, [idn, other].sort());
@@ -1006,7 +1199,7 @@ async function exerciseSites() {
     await fits(p);
     await p.locator(".edit").first().click();
     await fits(p);
-    await p.locator("#site-list input").fill("http://custom.test:8080/video");
+    await p.locator("#site-list input[type=text]").fill("http://custom.test:8080/video");
     await click(p, ".save");
     await idle(p);
     await fits(p);
@@ -1021,7 +1214,7 @@ async function exerciseSites() {
     p = await manage(a.id);
     await edit(p, custom);
     assert.match(await text(p), /새로고침/);
-    await checkToolbar(a.id, "사이트 등록 해제", 2);
+    await checkToolbar(a.id, "이 사이트 끄기", 2);
     assert.equal(await worker.evaluate(id => chrome.action.getBadgeText({tabId: id}), a.id), "");
     assert.deepEqual((await state()).sites, [custom, idn].sort());
     assert.deepEqual((await state()).grants, [custom, idn].sort());
@@ -1056,9 +1249,7 @@ async function run() {
     await manager.goto("chrome://extensions");
     const developer = manager.locator("#devMode");
     if (!await developer.evaluate(el => el.checked)) await developer.click();
-    const browser = await context.browser().newBrowserCDPSession();
-    const {id} = await browser.send("Extensions.loadUnpacked", {path: path.resolve(__dirname, "..")});
-    const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+    const {id, worker} = await require("./player.cjs")(context, ["www.youtube.com"]);
     const badge = await worker.evaluate(async () => {
       const [open] = await chrome.tabs.query({active: true, lastFocusedWindow: true});
       await report(open.id, new Error("test"));

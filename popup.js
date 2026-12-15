@@ -36,7 +36,7 @@ function updateGrants({origins = []}, add) {
 chrome.permissions.onAdded?.addListener(change => updateGrants(change, true));
 chrome.permissions.onRemoved?.addListener(change => updateGrants(change, false));
 
-function normalizeAddress(input, builtIn) {
+function normalizeAddress(input) {
   if (typeof input !== "string") throw new Error("올바른 사이트 주소를 입력하세요.");
   let value = input.trim();
   // A bare host may include a port. Do not reinterpret other schemes as HTTPS.
@@ -50,7 +50,6 @@ function normalizeAddress(input, builtIn) {
   if (url.username || url.password || !url.hostname || /[%*\s]/.test(url.hostname)) {
     throw new Error("올바른 사이트 주소를 입력하세요.");
   }
-  if (builtIn.has(url.hostname)) throw new Error("기본 지원 사이트는 별도로 등록할 필요가 없습니다.");
   return url.protocol + "//" + url.hostname + "/*";
 }
 
@@ -71,27 +70,32 @@ function showSite(result, refresh = false) {
   $("#site-count").textContent = site.sites.length;
   if (managing) {
     if (refresh && previous?.sites.length === site.sites.length &&
-        site.sites.every((s, i) => s.origin === previous.sites[i].origin)) return;
+        site.sites.every((s, i) => s.origin === previous.sites[i].origin && s.enabled === previous.sites[i].enabled)) return;
     if (!refresh) editing = null;
     renderList(refresh);
     return;
   }
   if (site.active !== undefined) toggle.textContent = site.active ? "일반 탭으로 복구" : "영상 창 열기";
   $("#host").textContent = site.host || "현재 페이지";
-  siteButton.textContent = site.origin ? (site.registered ? "사이트 등록 해제" : "이 사이트 추가")
-    : site.builtIn ? "기본 지원 사이트" : "이 페이지는 등록할 수 없어요";
+  siteButton.textContent = !site.origin ? "이 페이지는 등록할 수 없어요" : site.registered ? "이 사이트 끄기"
+    : site.sites.some(s => s.origin === site.origin) ? "이 사이트 켜기" : "이 사이트 추가";
+}
+
+function needsGrant(origin) {
+  const grants = new Set(site.grantedOrigins);
+  return site.grantsKnown !== false && !grants.has(origin) && !grants.has(new URL(origin).protocol + "//*/*");
 }
 
 function saveAddress(input, oldOrigin) {
   if (busy || !site) return;
   try {
-    const origin = normalizeAddress(input.value, new Set(site.builtInHosts));
+    const origin = normalizeAddress(input.value);
     if (origin === oldOrigin) throw new Error("변경된 내용이 없습니다.");
     if (site.sites.some(s => s.origin === origin)) throw new Error("이미 등록된 사이트입니다.");
-    if (oldOrigin && !site.sites.some(s => s.origin === oldOrigin)) throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
-    const grants = new Set(site.grantedOrigins);
-    const newlyGranted = site.grantsKnown !== false && !grants.has(origin) && !grants.has(new URL(origin).protocol + "//*/*");
-    return changeSite(oldOrigin ? {action: "editSite", oldOrigin, newOrigin: origin, newlyGranted}
+    const old = site.sites.find(s => s.origin === oldOrigin);
+    if (oldOrigin && !old) throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
+    const newlyGranted = old?.enabled !== false && needsGrant(origin);
+    return changeSite(old ? {action: "editSite", oldOrigin, newOrigin: origin, enabled: old.enabled, newlyGranted}
       : {action: "addSite", origin, newlyGranted});
   } catch (error) {
     status.textContent = error.message;
@@ -110,22 +114,22 @@ function onEnter(input, save) {
 
 function renderList(refresh = false) {
   $("#manage-count").textContent = site.sites.length + "개";
-  const draft = refresh && editing && list.querySelector("input")?.closest("li");
+  const draft = refresh && editing && list.querySelector('input[type="text"]')?.closest("li");
   const focused = draft && draft.contains(document.activeElement) && document.activeElement;
   list.replaceChildren();
   if (!site.sites.length) {
     const empty = list.appendChild(document.createElement("li"));
     empty.className = "empty";
-    empty.appendChild(document.createElement("strong")).textContent = "아직 직접 등록한 사이트가 없습니다.";
+    empty.appendChild(document.createElement("strong")).textContent = "아직 등록한 사이트가 없습니다.";
     if (shortcut) {
       empty.append("위 입력창에 주소를 입력하거나, 원하는 사이트에서 ");
       empty.appendChild(document.createElement("kbd")).textContent = shortcut;
-      empty.append("를 눌러 바로 등록할 수 있습니다.");
+      empty.append("를 눌러 바로 추가할 수 있습니다.");
     } else {
       empty.append("위 입력창에 주소를 입력하거나, 원하는 사이트의 확장 메뉴에서 ‘이 사이트 추가’를 누르세요.");
     }
   }
-  for (const {origin, display} of site.sites) {
+  for (const {origin, display, enabled, optimized} of site.sites) {
     if (draft && editing === origin) {
       list.appendChild(draft);
       continue;
@@ -150,7 +154,20 @@ function renderList(refresh = false) {
       button("저장", "save", save);
       button("취소", "cancel", () => editRow(null));
     } else {
-      row.appendChild(document.createElement("p")).textContent = display;
+      const control = row.appendChild(document.createElement("input"));
+      control.type = "checkbox";
+      control.setAttribute("role", "switch");
+      control.setAttribute("aria-label", display + " 사용");
+      control.checked = enabled;
+      control.addEventListener("change", () => {
+        // Keep the committed state until Chrome accepts the change.
+        control.checked = enabled;
+        changeSite({action: "setSiteEnabled", origin, enabled: !enabled, newlyGranted: !enabled && needsGrant(origin)});
+      });
+      const address = row.appendChild(document.createElement("div"));
+      address.className = "site-address";
+      address.appendChild(document.createElement("p")).textContent = display;
+      if (optimized) address.appendChild(document.createElement("span")).textContent = "전용 최적화";
       button("수정", "edit", () => editRow(origin));
       button("삭제", "delete", () => changeSite({action: "removeSite", origin, fromList: true}));
     }
@@ -193,7 +210,7 @@ async function sendChange(msg) {
   } catch (error) {
     // The worker may have committed the registration before its reply was lost.
     const origin = msg.newOrigin || msg.origin;
-    if (msg.newlyGranted && origin && !site.builtInHosts.includes(new URL(origin).hostname)) {
+    if (msg.newlyGranted && origin) {
       const scripts = await chrome.scripting.getRegisteredContentScripts().catch(() => null);
       if (scripts && !scripts.some(script => script.matches?.includes(origin))) {
         await chrome.permissions.remove({origins: [origin]}).catch(() => {});
@@ -208,7 +225,8 @@ async function changeSite(msg, open = false) {
   setBusy(true);
   status.textContent = "";
   const origin = msg.newOrigin || msg.origin;
-  const grant = grantChannel && msg.action !== "removeSite" ? {origin, token: crypto.randomUUID()} : null;
+  const requestAccess = msg.action !== "removeSite" && msg.enabled !== false;
+  const grant = grantChannel && requestAccess ? {origin, token: crypto.randomUUID()} : null;
   let approved = false;
   try {
     // Keep the request in the click/Enter handler's synchronous call stack.
@@ -216,7 +234,7 @@ async function changeSite(msg, open = false) {
       requesting = grant;
       grantChannel.postMessage({...grant, type: "grantStart"});
     }
-    if (msg.action !== "removeSite" && !await chrome.permissions.request({origins: [origin]})) {
+    if (requestAccess && !await chrome.permissions.request({origins: [origin]})) {
       status.textContent = msg.action === "editSite" ? "사이트 수정을 취소했습니다." : "사이트 등록을 취소했습니다.";
       if (standalone) {
         endPrompt(status.textContent);
@@ -253,7 +271,7 @@ async function changeSite(msg, open = false) {
   }
 }
 
-siteButton.addEventListener("click", () => changeSite({action: site.registered ? "removeSite" : "addSite",
+siteButton.addEventListener("click", () => changeSite({action: site.registered ? "setSiteEnabled" : "addSite", enabled: !site.registered,
   origin: site.origin, newlyGranted: !site.registered && !site.granted}));
 $("#confirm").addEventListener("click", () => changeSite({action: "addSite", origin: site.origin, newlyGranted: !site.granted}, true));
 $("#cancel").addEventListener("click", () => window.close());
@@ -382,6 +400,10 @@ async function load() {
     $("#menu").hidden = true;
     status.textContent = "";
     $("#prompt-host").textContent = site.host;
+    if (site.sites.some(s => s.origin === site.origin && !s.enabled)) {
+      $("#question").replaceChildren($("#prompt-host"), "의 영상 창 기능이 꺼져 있습니다. 다시 켜고 영상 창을 열까요?");
+      $("#confirm").textContent = "켜고 영상 창 열기";
+    }
     registration.hidden = false;
     $("#confirm").focus();
   }

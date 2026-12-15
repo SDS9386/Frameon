@@ -1,4 +1,3 @@
-const files = ["platforms/youtube.js", "platforms/chzzk.js", "platforms/twitch.js", "platforms/soop.js", "player.js"];
 const windowRecords = chrome.storage.local;
 const key = id => "window-tab-" + id;
 const opening = new Map();
@@ -31,19 +30,17 @@ async function player(tabId, method, documentId) {
   return result;
 }
 function unregisteredMessage(origin) {
-  return "등록되지 않은 사이트입니다. 확장 메뉴에서 '이 사이트 추가'를 먼저 누르세요. (" + new URL(origin).origin + ")";
+  return "확장 메뉴에서 '이 사이트 추가' 또는 '이 사이트 켜기'를 먼저 누르세요. (" + new URL(origin).origin + ")";
 }
 async function inject(tabId) {
   const ready = await player(tabId, "ready").catch(() => null);
   const tab = await chrome.tabs.get(tabId);
   // A cached document can outlive both its registration and our access to tab.url.
-  const origin = siteOrigin(tab.url) || ready?.customOrigin;
-  if (origin && !await siteRegistered(origin)) {
-    throw new Error(unregisteredMessage(origin));
-  }
+  const origin = tab.url ? siteOrigin(tab.url) : ready?.customOrigin;
+  if (!origin) throw new Error("이 페이지에는 접근할 수 없습니다.");
+  if (!await siteRegistered(origin)) throw new Error(unregisteredMessage(origin));
   if (ready) return ready.active;
-  const custom = !!origin;
-  try { await chrome.scripting.executeScript({target: {tabId}, files: custom ? customFiles : files}); }
+  try { await chrome.scripting.executeScript({target: {tabId}, files: filesForOrigin(origin)}); }
   catch { throw new Error("이 페이지에는 접근할 수 없습니다. 지원하는 영상 탭에서 실행하세요."); }
 }
 function originalIndex(tabs, saved) {
@@ -293,7 +290,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     enqueue(async () => {
       const saved = await record(id);
       const origin = siteOrigin(sender.url);
-      if (!saved || (origin && !await siteRegistered(origin))) return;
+      if (!saved || !origin || !await siteRegistered(origin)) return;
       if ((await chrome.tabs.get(id)).windowId === saved.popup) await player(id, "start", sender.documentId);
     }).then(() => respond({ok: true}), () => respond({ok: false}));
     return true;
@@ -302,7 +299,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL("popup.html");
   const contentTab = fromPopup ? null : sender.tab;
   if (contentTab && msg.action !== "restore") return;
-  if (["siteStatus", "addSite", "removeSite", "editSite"].includes(msg.action)) {
+  if (["siteStatus", "addSite", "removeSite", "editSite", "setSiteEnabled"].includes(msg.action)) {
     enqueue(() => manageSite(msg)).then(respond, error => respond({ok: false, message: error.message}));
     return true;
   }
@@ -434,10 +431,18 @@ chrome.tabs.onUpdated.addListener((id, change) => {
   });
 });
 
-const customFiles = ["platforms/custom.js", "player.js"];
-const builtInHosts = new Set(chrome.runtime.getManifest().content_scripts[0].matches.map(match => new URL(match).hostname));
+const optimizedHosts = new Map([
+  ["youtube.com", "youtube"], ["www.youtube.com", "youtube"], ["m.youtube.com", "youtube"],
+  ["www.youtube-nocookie.com", "youtube"], ["chzzk.naver.com", "chzzk"],
+  ["twitch.tv", "twitch"], ["www.twitch.tv", "twitch"], ["player.twitch.tv", "twitch"], ["clips.twitch.tv", "twitch"],
+  ["play.sooplive.com", "soop"], ["vod.sooplive.com", "soop"]
+]);
+function filesForOrigin(origin) {
+  const adapter = optimizedHosts.get(new URL(origin).hostname) || "custom";
+  return ["platforms/" + adapter + ".js", "player.js"];
+}
 
-function normalizeAddress(input, builtIn) {
+function normalizeAddress(input) {
   if (typeof input !== "string") throw new Error("올바른 사이트 주소를 입력하세요.");
   let value = input.trim();
   // A bare host may include a port. Do not reinterpret other schemes as HTTPS.
@@ -451,12 +456,11 @@ function normalizeAddress(input, builtIn) {
   if (url.username || url.password || !url.hostname || /[%*\s]/.test(url.hostname)) {
     throw new Error("올바른 사이트 주소를 입력하세요.");
   }
-  if (builtIn.has(url.hostname)) throw new Error("기본 지원 사이트는 별도로 등록할 필요가 없습니다.");
   return url.protocol + "//" + url.hostname + "/*";
 }
 function siteOrigin(url) {
   if (!url) return null;
-  try { return normalizeAddress(url, builtInHosts); } catch { return null; }
+  try { return normalizeAddress(url); } catch { return null; }
 }
 async function listRegisteredSites() {
   try {
@@ -472,6 +476,25 @@ async function listRegisteredSites() {
     return [];
   }
 }
+// Saved addresses survive an OFF switch. Only registered scripts enable playback.
+// All writes run on the same queue as permission events and site changes.
+const savedKey = "saved-sites";
+async function savedSites() {
+  const values = (await chrome.storage.local.get(savedKey))[savedKey];
+  return new Set(Array.isArray(values) ? values.filter(o => o && siteOrigin(o) === o) : []);
+}
+async function saveSites(sites) {
+  await chrome.storage.local.set({[savedKey]: [...sites].sort()});
+}
+async function listSites() {
+  const [saved, scripts] = await Promise.all([savedSites(), listRegisteredSites()]);
+  const enabled = new Set(scripts.map(script => script.origin));
+  for (const origin of enabled) saved.add(origin);
+  return [...saved].map(origin => {
+    const host = new URL(origin).hostname;
+    return {origin, host, display: origin.slice(0, -2), enabled: enabled.has(origin), optimized: optimizedHosts.has(host)};
+  }).sort((a, b) => a.display.localeCompare(b.display));
+}
 function siteId(origin) {
   return "site-" + btoa(origin).replaceAll("=", "").replaceAll("+", "-").replaceAll("/", "_");
 }
@@ -485,6 +508,9 @@ async function unregisterSite(origin) {
   // Prevent new documents from starting while existing tabs are being cleaned up.
   await chrome.scripting.unregisterContentScripts({ids: [siteId(origin)]});
   registeredCache?.delete(origin);
+  await disableOpenTabs(origin);
+}
+async function disableOpenTabs(origin) {
   const granted = await chrome.permissions.contains({origins: [origin]});
   // Chrome hides tab URLs after an external revocation. Ask already-injected
   // scripts to check their own origin; this needs no browsing-history permission.
@@ -513,7 +539,7 @@ async function siteStatus(tab, message = "") {
   const origin = siteOrigin(tab.url);
   const host = tab.url ? new URL(tab.url).hostname : "";
   const [sites, grants, registered, granted] = await Promise.all([
-    listRegisteredSites(),
+    listSites(),
     Promise.resolve().then(() => chrome.permissions.getAll?.()).catch(() => null),
     origin && siteRegistered(origin), origin && chrome.permissions.contains({origins: [origin]})
   ]);
@@ -523,19 +549,32 @@ async function siteStatus(tab, message = "") {
     if (!registered && pendingPrompt.origin === origin && pendingPrompt.windowId === tab.windowId) prompt = pendingPrompt;
     pendingPrompt = null;
   }
-  return {ok: true, origin, host, builtIn: builtInHosts.has(host), registered: !!registered, granted: !!granted,
+  return {ok: true, origin, host, registered: !!registered, granted: !!granted,
     active: activeTabsCache?.has(tab.id),
-    sites, grantedOrigins: grants?.origins ?? [], grantsKnown: !!grants?.origins, builtInHosts: [...builtInHosts], prompt, message};
+    sites, grantedOrigins: grants?.origins ?? [], grantsKnown: !!grants?.origins, prompt, message};
 }
 
 async function registerSite(origin) {
-  await chrome.scripting.registerContentScripts([{id: siteId(origin), js: customFiles,
+  await chrome.scripting.registerContentScripts([{id: siteId(origin), js: filesForOrigin(origin),
     matches: [origin], runAt: "document_start", persistAcrossSessions: true}]);
   registeredCache?.add(origin);
 }
 async function dropSite(origin) {
-  await unregisterSite(origin);
-  if (!await siteRegistered(origin)) await chrome.permissions.remove({origins: [origin]});
+  const access = {origins: [origin]};
+  try {
+    await unregisterSite(origin);
+    if (await siteRegistered(origin)) throw new Error("다른 창에서 사이트를 다시 켰습니다.");
+    if (!await chrome.permissions.remove(access) && await chrome.permissions.contains(access)) {
+      throw new Error("Chrome에서 사이트 접근 권한을 해제하지 못했습니다.");
+    }
+  } catch (error) {
+    // A failed revocation must not leave the previous address disabled.
+    if (await chrome.permissions.contains(access) && !await siteRegistered(origin)) {
+      await registerSite(origin);
+      await applyToOpenTabs(origin);
+    }
+    throw error;
+  }
 }
 async function applySite(tabId, origin) {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -545,7 +584,7 @@ async function applySite(tabId, origin) {
         await chrome.action.getTitle({tabId}) === unregisteredMessage(origin)) await clearError(tabId);
   } catch { /* A badge failure must not undo a registered site. */ }
   try {
-    await chrome.scripting.executeScript({target: {tabId}, files: customFiles});
+    await chrome.scripting.executeScript({target: {tabId}, files: filesForOrigin(origin)});
     return true;
   } catch { return false; }
 }
@@ -618,15 +657,31 @@ async function applyToOpenTabs(origin) {
 
 async function acceptGrant(origin) {
   if (!origin || siteOrigin(origin) !== origin || managedGrants.has(origin)) return;
+  let changed = false;
   try {
-    if (!await chrome.permissions.contains({origins: [origin]}) || await siteRegistered(origin)) return;
+    if (!await chrome.permissions.contains({origins: [origin]})) return;
+    const saved = await savedSites();
+    const [script] = await chrome.scripting.getRegisteredContentScripts({ids: [siteId(origin)]});
     if (managedGrants.has(origin)) return;
-    await registerSite(origin);
-    siteChanges?.postMessage("changed");
+    if (!saved.has(origin)) {
+      await saveSites(saved.add(origin));
+      changed = true;
+    }
+    if (script) {
+      const js = filesForOrigin(origin);
+      if (script.js?.length === js.length && js.every((file, i) => file === script.js[i])) return;
+      await chrome.scripting.updateContentScripts([{id: siteId(origin), js}]);
+      await disableOpenTabs(origin);
+    } else {
+      await registerSite(origin);
+    }
+    changed = true;
     await applyToOpenTabs(origin);
   } catch (error) {
     // Chrome owns this grant. A registration failure must not revoke it.
     console.warn("사이트 권한을 등록에 반영하지 못했습니다.", origin, error.message);
+  } finally {
+    if (changed) siteChanges?.postMessage("changed");
   }
 }
 
@@ -634,51 +689,141 @@ async function removeRevokedSites() {
   for (const {origin} of await listRegisteredSites()) {
     try {
       if (await chrome.permissions.contains({origins: [origin]})) continue;
-      await unregisterSite(origin);
-      siteChanges?.postMessage("changed");
+      try {
+        const saved = await savedSites();
+        if (!saved.has(origin)) await saveSites(saved.add(origin));
+      } finally {
+        await unregisterSite(origin);
+        siteChanges?.postMessage("changed");
+      }
     } catch (error) {
       console.warn("사이트 권한 해제를 반영하지 못했습니다.", origin, error.message);
     }
   }
 }
 async function syncGrantedSites() {
+  // Migrate dynamic registrations from versions without the saved list.
+  const registered = await listRegisteredSites();
+  try {
+    const saved = await savedSites();
+    for (const {origin} of registered) saved.add(origin);
+    await saveSites(saved);
+  } catch (error) {
+    console.warn("저장된 사이트를 동기화하지 못했습니다.", error.message);
+  }
   await removeRevokedSites();
   let grants;
   try { grants = await chrome.permissions.getAll?.(); } catch { return; }
   // Required manifest hosts are not optional user grants.
   const required = new Set(chrome.runtime.getManifest().host_permissions);
+  const saved = await savedSites().catch(() => new Set());
   for (const origin of grants?.origins ?? []) {
-    if (!required.has(origin)) await acceptGrant(origin);
+    if (saved.has(origin) || !required.has(origin)) await acceptGrant(origin);
   }
 }
 
-async function registerAddress(newOrigin, newlyGranted, oldOrigin) {
-  const origin = normalizeAddress(newOrigin, builtInHosts);
+// Commit a new registration before removing a previous one. Undo only work
+// done here: a concurrent registration or a failed injection must survive.
+async function enableSite(origin, saved, oldOrigin) {
+  if (!await chrome.permissions.contains({origins: [origin]})) throw new Error("이 사이트의 접근 권한이 필요합니다.");
+  const registered = await siteRegistered(origin);
+  if (!registered) await registerSite(origin);
+  try {
+    const next = new Set(saved).add(origin);
+    if (oldOrigin) next.delete(oldOrigin);
+    await saveSites(next);
+    if (oldOrigin) await dropSite(oldOrigin);
+  } catch (error) {
+    if (!registered) await unregisterSite(origin).catch(() => {});
+    if (oldOrigin) await saveSites(saved).catch(() => {});
+    throw error;
+  }
+}
+
+async function editSite({oldOrigin, newOrigin, newlyGranted, enabled}) {
+  const origin = normalizeAddress(newOrigin);
   if (origin === oldOrigin) throw new Error("변경된 내용이 없습니다.");
   try {
-    if (oldOrigin !== undefined && (!oldOrigin || siteOrigin(oldOrigin) !== oldOrigin || !await siteRegistered(oldOrigin))) {
-      throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
+    const saved = await savedSites();
+    if (!oldOrigin || siteOrigin(oldOrigin) !== oldOrigin) throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
+    const wasEnabled = await siteRegistered(oldOrigin);
+    if (!wasEnabled && !saved.has(oldOrigin)) throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
+    if (enabled !== undefined && wasEnabled !== enabled) throw new Error("사이트 상태가 바뀌었습니다. 다시 시도하세요.");
+    if (saved.has(origin) || await siteRegistered(origin)) throw new Error("이미 등록된 사이트입니다.");
+    if (!wasEnabled) {
+      if (managedGrants.has(origin) || (await chrome.permissions.getAll?.())?.origins?.includes(origin)) {
+        throw new Error("등록이 진행 중인 사이트입니다.");
+      }
+      saved.delete(oldOrigin);
+      await saveSites(saved.add(origin));
+      return "사이트 주소를 수정했습니다. 꺼짐 상태를 유지합니다.";
     }
-    if (await siteRegistered(origin)) throw new Error("이미 등록된 사이트입니다.");
-    if (!await chrome.permissions.contains({origins: [origin]})) throw new Error("이 사이트의 접근 권한이 필요합니다.");
-    await registerSite(origin);
+    await enableSite(origin, saved.add(oldOrigin), oldOrigin);
   } catch (error) {
     await rollbackGrant(origin, newlyGranted).catch(() => {});
     throw error;
   }
-  // Commit the new registration first. Never revoke it for a later injection failure.
-  if (oldOrigin) await dropSite(oldOrigin);
-  const message = oldOrigin ? "사이트를 수정했습니다." : "사이트를 등록했습니다.";
-  return await applyToOpenTabs(origin) ? message : message + " 페이지를 새로고침하면 적용됩니다.";
+  return await applyToOpenTabs(origin) ? "사이트를 수정했습니다." : "사이트를 수정했습니다. 페이지를 새로고침하면 적용됩니다.";
 }
-function editSite({oldOrigin, newOrigin, newlyGranted}) {
-  return registerAddress(newOrigin, newlyGranted, oldOrigin ?? null);
+
+async function addSite({action, origin, tabId, fromManage, newlyGranted}) {
+  const expected = normalizeAddress(origin);
+  try {
+    if (!fromManage && siteOrigin((await chrome.tabs.get(tabId)).url) !== expected) {
+      throw new Error("탭 주소가 바뀌었습니다. 확장 메뉴를 다시 여세요.");
+    }
+    const saved = await savedSites();
+    if (action === "setSiteEnabled") {
+      if (!saved.has(expected) && !await siteRegistered(expected)) throw new Error("이미 삭제된 사이트입니다.");
+    } else if (fromManage && (saved.has(expected) || await siteRegistered(expected))) {
+      throw new Error("이미 등록된 사이트입니다.");
+    }
+    await enableSite(expected, saved);
+  } catch (error) {
+    await rollbackGrant(expected, newlyGranted).catch(() => {});
+    throw error;
+  }
+  const message = action === "setSiteEnabled" ? "사이트를 켰습니다." : "사이트를 등록했습니다.";
+  if (!await applyToOpenTabs(expected)) return message + " 페이지를 새로고침하면 적용됩니다.";
+  if (fromManage) return message;
+  const commands = await chrome.commands.getAll().catch(() => []);
+  const shortcut = commands.find(command => command.name === "toggle")?.shortcut;
+  return message + (shortcut ? " '영상 창 열기' 버튼이나 단축키(" + shortcut + ")로 영상 창을 여세요."
+    : " 확장 메뉴의 '영상 창 열기'를 사용하세요.");
+}
+
+async function disableSite({action, origin, tabId, fromList, fromManage}) {
+  if (!origin || siteOrigin(origin) !== origin) throw new Error("등록할 수 없는 주소입니다.");
+  if (!fromManage && !fromList && siteOrigin((await chrome.tabs.get(tabId)).url) !== origin) {
+    throw new Error("탭 주소가 바뀌었습니다. 확장 메뉴를 다시 여세요.");
+  }
+  const saved = await savedSites();
+  const registered = await siteRegistered(origin);
+  if (!saved.has(origin) && !registered) throw new Error("이미 삭제된 사이트입니다.");
+  if (action === "removeSite") {
+    saved.delete(origin);
+    await saveSites(saved);
+    try {
+      if (registered) await dropSite(origin);
+      else if ((await chrome.permissions.getAll?.())?.origins?.includes(origin)) {
+        // A site granted externally may still be waiting for registration.
+        await chrome.permissions.remove({origins: [origin]});
+      }
+    } catch (error) {
+      await saveSites(saved.add(origin));
+      throw error;
+    }
+    return "사이트를 삭제했습니다.";
+  }
+  if (!saved.has(origin)) await saveSites(saved.add(origin));
+  if (registered) await dropSite(origin);
+  return "사이트를 껐습니다.";
 }
 async function manageSite(msg) {
-  const {action, tabId, origin: expected, newlyGranted, fromList, fromManage} = msg;
-  if (action === "editSite" || action === "addSite") {
+  const {action, tabId, fromManage} = msg;
+  if ((action === "editSite" && msg.enabled !== false) || action === "addSite" || (action === "setSiteEnabled" && msg.enabled)) {
     // The explicit transaction now owns registration and any rollback.
-    const target = action === "editSite" ? msg.newOrigin : expected;
+    const target = action === "editSite" ? msg.newOrigin : msg.origin;
     const state = managedGrants.get(target);
     if (state) {
       if (state.tokens.has(msg.grantToken)) {
@@ -690,37 +835,9 @@ async function manageSite(msg) {
     }
   }
   let message;
-  if (action === "editSite") {
-    message = await editSite(msg);
-  } else if (action === "addSite" && fromManage === true) {
-    message = await registerAddress(expected, newlyGranted);
-  } else if (action === "removeSite") {
-    if (!expected || siteOrigin(expected) !== expected) throw new Error("등록할 수 없는 주소입니다.");
-    if (fromList !== true && siteOrigin((await chrome.tabs.get(tabId)).url) !== expected) {
-      throw new Error("탭 주소가 바뀌었습니다. 확장 메뉴를 다시 여세요.");
-    }
-    if (!await siteRegistered(expected)) throw new Error("이미 해제된 사이트입니다.");
-    await dropSite(expected);
-    message = "사이트 등록을 해제했습니다.";
-  } else if (action === "addSite") {
-    try {
-      const origin = siteOrigin((await chrome.tabs.get(tabId)).url);
-      if (!origin || origin !== expected) throw new Error("탭 주소가 바뀌었습니다. 확장 메뉴를 다시 여세요.");
-      if (!await chrome.permissions.contains({origins: [origin]})) throw new Error("이 사이트의 접근 권한이 필요합니다.");
-      if (!await siteRegistered(origin)) await registerSite(origin);
-    } catch (error) {
-      await rollbackGrant(expected, newlyGranted).catch(() => {});
-      throw error;
-    }
-    if (!await applySite(tabId, expected)) {
-      message = "등록했습니다. 페이지를 새로고침하면 적용됩니다.";
-    } else {
-      const commands = await chrome.commands.getAll().catch(() => []);
-      const shortcut = commands.find(command => command.name === "toggle")?.shortcut;
-      message = shortcut ? "등록했습니다. '영상 창 열기' 버튼이나 단축키(" + shortcut + ")로 영상 창을 여세요."
-        : "등록했습니다. 확장 메뉴의 '영상 창 열기'를 사용하세요.";
-    }
-  }
+  if (action === "editSite") message = await editSite(msg);
+  else if (action === "addSite" || (action === "setSiteEnabled" && msg.enabled === true)) message = await addSite(msg);
+  else if (action === "removeSite" || (action === "setSiteEnabled" && msg.enabled === false)) message = await disableSite(msg);
   if (message) siteChanges?.postMessage("changed");
   if (fromManage === true) return siteStatus({}, message);
   const tab = await chrome.tabs.get(tabId).catch(() => null);

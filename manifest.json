@@ -3,7 +3,7 @@
   "minimum_chrome_version": "114",
   "name": "프레임온 · Frameon",
   "short_name": "프레임온",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "options_page": "popup.html",
   "icons": {
     "16": "icons/frameon-16.png",
@@ -38,31 +38,6 @@
       "description": "방송 창을 현재 모니터에 4분할 배치"
     }
   },
-  "content_scripts": [
-    {
-      "matches": [
-        "https://youtube.com/*",
-        "https://www.youtube.com/*",
-        "https://m.youtube.com/*",
-        "https://www.youtube-nocookie.com/*",
-        "https://chzzk.naver.com/*",
-        "https://twitch.tv/*",
-        "https://www.twitch.tv/*",
-        "https://player.twitch.tv/*",
-        "https://clips.twitch.tv/*",
-        "https://play.sooplive.com/*",
-        "https://vod.sooplive.com/player/*"
-      ],
-      "js": [
-        "platforms/youtube.js",
-        "platforms/chzzk.js",
-        "platforms/twitch.js",
-        "platforms/soop.js",
-        "player.js"
-      ],
-      "run_at": "document_start"
-    }
-  ],
   "optional_host_permissions": [
     "https://*/*",
     "http://*/*"

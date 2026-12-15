@@ -10,6 +10,28 @@ const article = (id, videoId, width = 320) =>
   </article>`;
 const markup = article("large", "video-a", 480) + '<section id="slot">' + article("small", "video-b", 200) + "</section>";
 
+// Grant only fixture hosts in a disposable copy. Exercise the production
+// dynamic registration path before navigating, including document_start.
+async function loadPlatforms(context, hosts) {
+  const fs = require("node:fs");
+  const source = path.resolve(__dirname, "..");
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "frameon-platforms-"));
+  context.once("close", () => fs.rmSync(dir, {recursive: true, force: true}));
+  fs.cpSync(source, dir, {recursive: true, filter: file => !["tests", ".git"].includes(path.basename(file))});
+  const manifest = require(path.join(source, "manifest.json"));
+  assert.ok(!("content_scripts" in manifest) && !("host_permissions" in manifest));
+  const origins = hosts.map(host => "https://" + host + "/*");
+  fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({...manifest, host_permissions: origins}));
+  const browser = await context.browser().newBrowserCDPSession();
+  const {id} = await browser.send("Extensions.loadUnpacked", {path: dir});
+  const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+  await worker.evaluate(origins => enqueue(async () => {
+    for (const origin of origins) await manageSite({action: "addSite", fromManage: true, origin});
+  }), origins);
+  return {id, worker};
+}
+module.exports = loadPlatforms;
+
 async function run() {
   const context = await chromium.launchPersistentContext("", {
     channel: "chrome", headless: true,
@@ -18,9 +40,9 @@ async function run() {
     args: ["--enable-unsafe-extension-debugging", "--disable-accelerated-video-encode"]
   });
   try {
-    const browser = await context.browser().newBrowserCDPSession();
-    const {id} = await browser.send("Extensions.loadUnpacked", {path: path.resolve(__dirname, "..")});
-    const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+    const {id, worker} = await loadPlatforms(context, [
+      "www.youtube.com", "chzzk.naver.com", "vod.sooplive.com", "play.sooplive.com"
+    ]);
     const page = await context.newPage();
     const devtools = await context.newCDPSession(page);
     const worlds = new Map();
@@ -703,4 +725,4 @@ async function run() {
   }
 }
 
-run().catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });

@@ -961,28 +961,24 @@
       }
       else if (msg.method === "stop") stop();
       else if (msg.method !== "ready") throw new Error("알 수 없는 플레이어 작업입니다.");
-      const customOrigin = platform === globalThis.broadcastPlatforms.custom
-        ? location.protocol + "//" + location.hostname + "/*" : null;
-      respond({ok: true, active, customOrigin});
+      respond({ok: true, active, customOrigin: siteOrigin});
     } catch (error) { respond({ok: false, message: error.message}); }
   }
-  chrome.runtime.onMessage.addListener(onPlayerMessage);
-  if (platform === globalThis.broadcastPlatforms.custom) {
-    const onRemove = (msg, sender, respond) => {
-      if (msg.action !== "disableSite" || msg.origin !== location.protocol + "//" + location.hostname + "/*") return;
-      stop();
-      lifetime.abort();
-      chrome.runtime.onMessage.removeListener(onPlayerMessage);
-      chrome.runtime.onMessage.removeListener(onRemove);
-      delete globalThis.broadcastPlatforms.custom;
-      delete globalThis.broadcastPlayer;
-      respond({disabled: true});
-    };
-    chrome.runtime.onMessage.addListener(onRemove);
+  const siteOrigin = location.protocol + "//" + location.hostname + "/*";
+  function onRemove(msg, sender, respond) {
+    if (sender.id !== chrome.runtime.id || msg.action !== "disableSite" || msg.origin !== siteOrigin) return;
+    stop();
+    lifetime.abort();
+    chrome.runtime.onMessage.removeListener(onPlayerMessage);
+    chrome.runtime.onMessage.removeListener(onRemove);
+    delete globalThis.broadcastPlatforms;
+    delete globalThis.broadcastPlayer;
+    respond({disabled: true});
   }
+  chrome.runtime.onMessage.addListener(onPlayerMessage);
+  chrome.runtime.onMessage.addListener(onRemove);
   globalThis.broadcastPlayer = {
     probe() {
-      if (!platform) throw new Error("YouTube, 치지직, Twitch 또는 숲TV 영상 탭에서 실행하세요.");
       if (!scan().best) throw new Error("조작 가능한 플레이어를 찾지 못했습니다. 영상 페이지에서 플레이어가 표시된 뒤 다시 시도하세요.");
     },
     start(requirePlayer) {
