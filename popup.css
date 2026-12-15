@@ -4,8 +4,8 @@ header, footer { display: flex; align-items: center; }
 header { gap: 10px; margin-bottom: 17px; }
 h1 { margin: 0; font: 700 27px/1 Arial, sans-serif; letter-spacing: -1.3px; }
 button { width: 100%; min-width: 0; background: #31313c; color: #fff7ef; border: 1px solid transparent; border-radius: 9px; padding: 10px; font: inherit; font-weight: 700; cursor: pointer; }
-#toggle, #confirm { background: #ff9474; color: #271d1d; }
-#toggle:hover:enabled, #confirm:hover:enabled { background: #ffab8d; }
+#toggle, #confirm, #add-site { background: #ff9474; color: #271d1d; }
+#toggle:hover:enabled, #confirm:hover:enabled, #add-site:hover:enabled { background: #ffab8d; }
 #toggle:disabled { opacity: .65; }
 section { margin: 16px 0; }
 #host, footer { color: #c6c1c8; font-size: 12px; }
@@ -14,27 +14,63 @@ section { margin: 16px 0; }
 #site:hover:enabled { border-color: #ff9474; }
 #site:disabled { background: transparent; color: #c6c1c8; }
 button:disabled { cursor: default; }
-button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid #ffbea8; outline-offset: 3px; }
+button:focus-visible, input:focus-visible { outline: 2px solid #ffbea8; outline-offset: 3px; }
 footer { justify-content: space-between; gap: 8px; border-top: 1px solid #42404a; padding-top: 12px; }
 [hidden], #status:empty { display: none; }
 kbd { color: #eee2d8; font: 12px/1.4 Consolas, monospace; }
 #status { margin: 12px 0 0; font-size: 13px; overflow-wrap: anywhere; }
-#manage { margin-bottom: 14px; font-size: 13px; }
-summary { cursor: pointer; padding: 3px 0; font-weight: 700; }
-summary:hover, #site-count, #prompt-host { color: #ffab8d; }
-#site-list { list-style: none; margin: 8px 0 0; padding: 0; max-height: 180px; overflow-y: auto; }
-#site-list li { padding: 8px; min-width: 0; background: #2b2b35; border-radius: 9px; }
-#site-list li + li { margin-top: 6px; }
-#site-list p { margin: 0; overflow-wrap: anywhere; }
-#site-list div { display: flex; gap: 6px; margin-top: 7px; }
-#site-list button { padding: 5px 8px; font-size: 12px; border: 1px solid #54515e; border-radius: 6px; }
-#site-list button:hover:enabled, #cancel:hover:enabled, #close:hover:enabled { border-color: #ff9474; }
-#site-list .delete { color: #ffb8ac; }
-#site-list .save { color: #271d1d; background: #ffab8d; }
-#site-list input { width: 100%; min-width: 0; font: inherit; padding: 7px; color: inherit; background: #202028; border: 1px solid #797584; border-radius: 5px; }
+#open-manage { margin: -6px 0 16px; background: transparent; border-color: #54515e; font-size: 13px; }
+#open-manage:hover:enabled, #cancel:hover:enabled, #close:hover:enabled { border-color: #ff9474; }
+#site-count, #prompt-host { color: #ffab8d; }
 #registration { margin: 0; }
 #question { margin: 0 0 14px; word-break: keep-all; overflow-wrap: anywhere; }
 #cancel, #close { margin-top: 8px; }
 .prompt-window { padding: 16px; }
 .prompt-window header { margin-bottom: 12px; }
 .prompt-window #menu { display: none; }
+
+/* The toolbar and registration window keep their compact layout. */
+body.manage-page {
+  width: 100%; max-width: 680px; padding: 44px 20px 64px; color-scheme: dark;
+  font-family: "Malgun Gothic", system-ui, sans-serif;
+}
+.manage-page header { margin: 0 0 26px 2px; gap: 12px; }
+.manage-page h1 { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.manage-page h1 span { border-left: 1px solid #54515e; padding-left: 14px; font: 600 18px/1.35 "Malgun Gothic", system-ui, sans-serif; letter-spacing: -.6px; }
+#manage section { background: #292933; border: 1px solid #42404a; border-radius: 16px; padding: 24px; margin: 0 0 18px; }
+#manage h2 { margin: 0; display: flex; align-items: center; gap: 9px; font-size: 18px; letter-spacing: -.5px; }
+#manage p { color: #c6c1c8; margin: 8px 0 0; line-height: 1.65; }
+#manage ul { list-style: none; margin: 16px 0 0; padding: 0; }
+#manage button { width: auto; flex-shrink: 0; padding: 8px 14px; border: 1px solid #54515e; }
+#manage button:disabled { opacity: .65; }
+#manage button:hover:enabled { border-color: #ff9474; }
+#manage .address, #site-list li { display: flex; align-items: center; gap: 12px; }
+#manage .address { margin-top: 16px; }
+#manage input { min-width: 0; flex: 1; background: #202028; color: #fff7ef; border: 1px solid #54515e; border-radius: 9px; padding: 10px 12px; font: inherit; }
+#manage input::placeholder { color: #aba7b2; }
+#manage #add-site { padding: 10px 20px; border-color: transparent; }
+#manage #address-note { font-size: 13px; }
+#manage-count { font-size: 13px; color: #ffb19a; background: #463338; padding: 2px 9px; border-radius: 14px; }
+#site-list li { border-top: 1px solid #42404a; padding: 14px 0; }
+#site-list li:last-child { padding-bottom: 0; }
+#manage #site-list p { flex: 1; min-width: 0; margin: 0; color: #fff7ef; overflow-wrap: anywhere; }
+#site-list div { display: flex; gap: 8px; }
+#site-list .delete { color: #ffb8ac; }
+#site-list .save { background: #ff9474; color: #271d1d; }
+#site-list .empty { display: block; color: #c6c1c8; line-height: 1.8; word-break: keep-all; }
+#site-list .empty strong { display: block; color: #fff7ef; font-weight: 600; }
+#site-list kbd { padding: 2px 6px; border-radius: 4px; background: #202028; color: #ffbea8; }
+#platforms { display: flex; flex-wrap: wrap; gap: 8px; }
+#platforms li { display: flex; align-items: center; gap: 7px; background: #202028; border: 1px solid #42404a; border-radius: 20px; padding: 6px 12px; font-size: 13px; }
+#platforms li::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #ff6166; }
+#platforms li:nth-child(2)::before { background: #55dfb1; }
+#platforms li:nth-child(3)::before { background: #b08afa; }
+#platforms li:nth-child(4)::before { background: #78a9fe; }
+.manage-page #status { position: sticky; bottom: 16px; background: #35323a; color: #fff7ef; border: 1px solid #685058; border-radius: 10px; padding: 12px 16px; font-size: 14px; box-shadow: 0 4px 20px #14141b55; }
+@media (max-width: 520px) {
+  body.manage-page { padding: 24px 12px; }
+  #manage section { padding: 16px; }
+  #manage .address, #site-list li { flex-direction: column; align-items: stretch; }
+  #manage input { width: 100%; }
+  #manage #site-list button { flex: 1; }
+}

@@ -7,7 +7,12 @@ const registration = $("#registration");
 const params = new URLSearchParams(location.search);
 const standalone = params.get("prompt") === "register";
 let site, tabId, editing;
+const addInput = $("#add-input");
 let busy = false;
+let managing = false;
+let shortcut;
+let refreshVersion = 0;
+let refreshAfterChange = false;
 
 // A different popup can grant access while this editor is still open.
 function updateGrants({origins = []}, add) {
@@ -19,6 +24,7 @@ function updateGrants({origins = []}, add) {
     if (origin === site.origin) site.granted = add;
   }
   site.grantedOrigins = [...grants];
+  refreshManagement();
 }
 chrome.permissions.onAdded?.addListener(change => updateGrants(change, true));
 chrome.permissions.onRemoved?.addListener(change => updateGrants(change, false));
@@ -43,30 +49,80 @@ function normalizeAddress(input, builtIn) {
 
 function setBusy(value) {
   busy = value;
+  if (managing && value) refreshVersion++;
+  $("#open-manage").disabled = value;
+  $("#add-site").disabled = addInput.disabled = value;
   toggle.disabled = value;
   siteButton.disabled = value || !site?.origin;
   $("#confirm").disabled = $("#cancel").disabled = value;
   for (const control of list.querySelectorAll("button, input")) control.disabled = value;
 }
 
-function showSite(result) {
+function showSite(result, refresh = false) {
+  const previous = site;
   site = result;
+  $("#site-count").textContent = site.sites.length;
+  if (managing) {
+    if (refresh && previous?.sites.length === site.sites.length &&
+        site.sites.every((s, i) => s.origin === previous.sites[i].origin)) return;
+    if (!refresh) editing = null;
+    renderList(refresh);
+    return;
+  }
   if (site.active !== undefined) toggle.textContent = site.active ? "일반 탭으로 복구" : "영상 창 열기";
   $("#host").textContent = site.host || "현재 페이지";
   siteButton.textContent = site.origin ? (site.registered ? "사이트 등록 해제" : "이 사이트 추가")
     : site.builtIn ? "기본 지원 사이트" : "이 페이지는 등록할 수 없어요";
-  editing = null;
-  renderList();
 }
 
-function renderList() {
-  $("#site-count").textContent = site.sites.length;
+function saveAddress(input, oldOrigin) {
+  if (busy || !site) return;
+  try {
+    const origin = normalizeAddress(input.value, new Set(site.builtInHosts));
+    if (origin === oldOrigin) throw new Error("변경된 내용이 없습니다.");
+    if (site.sites.some(s => s.origin === origin)) throw new Error("이미 등록된 사이트입니다.");
+    if (oldOrigin && !site.sites.some(s => s.origin === oldOrigin)) throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
+    const grants = new Set(site.grantedOrigins);
+    const newlyGranted = site.grantsKnown !== false && !grants.has(origin) && !grants.has(new URL(origin).protocol + "//*/*");
+    return changeSite(oldOrigin ? {action: "editSite", oldOrigin, newOrigin: origin, newlyGranted}
+      : {action: "addSite", origin, newlyGranted});
+  } catch (error) {
+    status.textContent = error.message;
+    input.focus();
+  }
+}
+
+function onEnter(input, save) {
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      save();
+    }
+  });
+}
+
+function renderList(refresh = false) {
+  $("#manage-count").textContent = site.sites.length + "개";
+  const draft = refresh && editing && list.querySelector("input")?.closest("li");
+  const focused = draft && draft.contains(document.activeElement) && document.activeElement;
   list.replaceChildren();
   if (!site.sites.length) {
-    list.appendChild(document.createElement("li")).textContent = "등록된 사이트가 없습니다.";
-    return;
+    const empty = list.appendChild(document.createElement("li"));
+    empty.className = "empty";
+    empty.appendChild(document.createElement("strong")).textContent = "아직 직접 등록한 사이트가 없습니다.";
+    if (shortcut) {
+      empty.append("위 입력창에 주소를 입력하거나, 원하는 사이트에서 ");
+      empty.appendChild(document.createElement("kbd")).textContent = shortcut;
+      empty.append("를 눌러 바로 등록할 수 있습니다.");
+    } else {
+      empty.append("위 입력창에 주소를 입력하거나, 원하는 사이트의 확장 메뉴에서 ‘이 사이트 추가’를 누르세요.");
+    }
   }
   for (const {origin, display} of site.sites) {
+    if (draft && editing === origin) {
+      list.appendChild(draft);
+      continue;
+    }
     const row = list.appendChild(document.createElement("li"));
     const actions = document.createElement("div");
     const button = (label, name, onClick) => {
@@ -82,27 +138,8 @@ function renderList() {
       input.value = display;
       input.setAttribute("aria-label", display + " 새 사이트 주소");
       input.spellcheck = false;
-      const save = () => {
-        if (busy) return;
-        try {
-          const newOrigin = normalizeAddress(input.value, new Set(site.builtInHosts));
-          if (newOrigin === origin) throw new Error("변경된 내용이 없습니다.");
-          if (site.sites.some(s => s.origin === newOrigin)) throw new Error("이미 등록된 사이트입니다.");
-          const grantedOrigins = new Set(site.grantedOrigins);
-          const newlyGranted = site.grantsKnown !== false && !grantedOrigins.has(newOrigin) &&
-            !grantedOrigins.has(new URL(newOrigin).protocol + "//*/*");
-          return changeSite({action: "editSite", oldOrigin: origin, newOrigin, newlyGranted});
-        } catch (error) {
-          status.textContent = error.message;
-          input.focus();
-        }
-      };
-      input.addEventListener("keydown", event => {
-        if (event.key === "Enter" && !event.isComposing) {
-          event.preventDefault();
-          save();
-        }
-      });
+      const save = () => saveAddress(input, origin);
+      onEnter(input, save);
       button("저장", "save", save);
       button("취소", "cancel", () => editRow(null));
     } else {
@@ -112,6 +149,12 @@ function renderList() {
     }
     row.appendChild(actions);
   }
+  if (draft && !draft.isConnected) {
+    // Keep the address available for copying if another tab deleted the site.
+    list.prepend(draft);
+    status.textContent = "다른 곳에서 등록을 해제했습니다. 입력한 주소를 복사하거나 편집을 취소하세요.";
+  }
+  if (focused) focused.focus({preventScroll: true});
 }
 
 function editRow(origin) {
@@ -120,7 +163,7 @@ function editRow(origin) {
   editing = origin;
   status.textContent = "";
   renderList();
-  const target = list.children[index].querySelector(origin ? "input" : ".edit");
+  const target = list.children[index]?.querySelector(origin ? "input" : ".edit") || addInput;
   target.focus();
   if (origin) target.select();
 }
@@ -137,7 +180,7 @@ function endPrompt(message) {
 
 async function sendChange(msg) {
   try {
-    const result = await chrome.runtime.sendMessage({...msg, tabId});
+    const result = await chrome.runtime.sendMessage(managing ? {...msg, fromManage: true} : {...msg, tabId});
     if (!result) throw new Error("등록 결과를 확인할 수 없습니다. 확장 메뉴를 다시 여세요.");
     return result;
   } catch (error) {
@@ -170,7 +213,8 @@ async function changeSite(msg, open = false) {
     }
     const result = await sendChange(msg);
     if (!result.ok) throw new Error(result.message);
-    showSite(result);
+    showSite(result, managing && !!editing && msg.action !== "editSite");
+    if (managing && msg.action === "addSite") addInput.value = "";
     status.textContent = result.message;
     if (open) {
       try {
@@ -185,6 +229,10 @@ async function changeSite(msg, open = false) {
     status.textContent = error.message;
   } finally {
     setBusy(false);
+    if (refreshAfterChange) {
+      refreshAfterChange = false;
+      refreshManagement();
+    }
   }
 }
 
@@ -218,12 +266,66 @@ toggle.addEventListener("click", async () => {
   }
 });
 
+$("#open-manage").addEventListener("click", async () => {
+  if (busy) return;
+  setBusy(true);
+  try {
+    const result = await chrome.runtime.sendMessage({action: "openManage"});
+    if (!result?.ok) throw new Error(result?.message || "사이트 관리 페이지를 열 수 없습니다.");
+    window.close();
+  } catch (error) {
+    status.textContent = error.message;
+    setBusy(false);
+  }
+});
+
+async function refreshManagement() {
+  if (!managing) return;
+  if (busy) {
+    refreshAfterChange = true;
+    return;
+  }
+  const version = ++refreshVersion;
+  try {
+    const result = await chrome.runtime.sendMessage({action: "siteStatus", fromManage: true});
+    if (version !== refreshVersion) return;
+    if (!result.ok) throw new Error(result.message);
+    showSite(result, true);
+    setBusy(false);
+  } catch (error) {
+    if (version === refreshVersion) status.textContent = error.message;
+  }
+}
+
+async function loadManagement() {
+  managing = true;
+  document.title = "프레임온 · 사이트 관리";
+  document.body.classList.add("manage-page");
+  $("h1").appendChild(document.createElement("span")).textContent = "사이트 관리";
+  $("#manage").hidden = false;
+  const add = () => saveAddress(addInput);
+  $("#add-site").addEventListener("click", add);
+  onEnter(addInput, add);
+  const commands = await chrome.commands.getAll().catch(() => []);
+  shortcut = commands.find(command => command.name === "toggle")?.shortcut;
+  window.addEventListener("focus", refreshManagement);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshManagement();
+  });
+  const changes = new BroadcastChannel("frameon-sites");
+  changes.onmessage = refreshManagement;
+  await refreshManagement();
+}
+
 async function load() {
   if (standalone) {
     document.body.classList.add("prompt-window");
     $("#menu").hidden = true;
     tabId = Number(params.get("tabId"));
+  } else if (params.get("page") === "manage" || await chrome.tabs.getCurrent?.()) {
+    return loadManagement();
   } else {
+    $("#menu").hidden = false;
     const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
     tabId = tab?.id;
     chrome.commands.getAll().then(commands => {
@@ -257,5 +359,6 @@ async function load() {
 }
 load().catch(error => {
   siteButton.textContent = "사이트를 확인할 수 없어요";
-  endPrompt(error.message);
+  if (managing) status.textContent = error.message;
+  else endPrompt(error.message);
 });

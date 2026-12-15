@@ -2,23 +2,43 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>프레임온 · Frameon</title>
   <link rel="stylesheet" href="popup.css">
   <script defer src="popup.js"></script>
 </head>
 <body>
   <header><img src="icons/frameon-48.png" width="38" height="38" alt=""><h1>Frameon</h1></header>
-  <main id="menu">
+  <main id="menu" hidden>
     <button id="toggle" disabled>영상 창 열기</button>
     <section aria-label="사이트 관리">
       <p id="host">현재 사이트</p>
       <button id="site" disabled>사이트 확인 중…</button>
     </section>
-    <details id="manage">
-      <summary>등록된 사이트 관리 (<span id="site-count">0</span>)</summary>
-      <ul id="site-list"></ul>
-    </details>
+    <button id="open-manage">사이트 관리 페이지 열기 (<span id="site-count">0</span>)</button>
     <footer hidden><span>창 전환 단축키</span><kbd id="shortcut"></kbd></footer>
+  </main>
+  <main id="manage" hidden>
+    <section aria-labelledby="add-label">
+      <h2><label id="add-label" for="add-input">새 사이트 직접 추가</label></h2>
+      <div class="address">
+        <input id="add-input" type="text" spellcheck="false" autocomplete="off" autocapitalize="none"
+          placeholder="예: example.com 또는 https://example.com" aria-describedby="address-note" disabled>
+        <button id="add-site" disabled>사이트 추가</button>
+      </div>
+      <p id="address-note">주소에 프로토콜을 생략하면 HTTPS로 등록합니다. 포트와 경로는 제외합니다.</p>
+    </section>
+    <section aria-labelledby="list-title">
+      <h2 id="list-title">내가 등록한 사이트 <span id="manage-count">0개</span></h2>
+      <ul id="site-list"></ul>
+    </section>
+    <section aria-labelledby="built-in-title">
+      <h2 id="built-in-title">기본 지원 사이트</h2>
+      <p>기본 지원 사이트는 별도 등록 없이 바로 사용할 수 있습니다.</p>
+      <ul id="platforms">
+        <li>YouTube</li><li>치지직 (CHZZK)</li><li>Twitch</li><li>숲TV (SOOP)</li>
+      </ul>
+    </section>
   </main>
   <section id="registration" aria-label="사이트 등록 확인" hidden>
     <p id="question"><strong id="prompt-host"></strong>은(는) 등록되지 않은 사이트입니다. 이 사이트를 등록하고 영상 창을 열까요?</p>

@@ -392,6 +392,10 @@ async function exerciseSites() {
       const register = chrome.scripting.registerContentScripts.bind(chrome.scripting);
       chrome.scripting.registerContentScripts = async scripts => {
         if (globalThis.rejectRegistration) throw new Error("registration failed");
+        if (globalThis.concurrentRegistration) {
+          await register(scripts);
+          throw new Error("another registration won");
+        }
         return register(scripts);
       };
     });
@@ -415,11 +419,16 @@ async function exerciseSites() {
       await done;
       return {sync, calls, windowId: tab.windowId, promptWindowId};
     }, {target, mode, command});
-    const popup = async (target, mode = "") => {
+    const popup = async (target, mode = "", management = false) => {
       const p = await context.newPage();
       await p.setViewportSize({width: 288, height: 600});
-      await p.addInitScript(({target, mode}) => {
-        chrome.tabs.query = async () => [{id: target}];
+      await p.addInitScript(({target, mode, management}) => {
+        if (!management) {
+          // A toolbar popup has no tab of its own. Options pages keep Chrome's real getCurrent.
+          chrome.tabs.getCurrent = async () => undefined;
+          chrome.tabs.query = async () => [{id: target}];
+        }
+        if (mode === "shortcut") chrome.commands.getAll = async () => [{name: "toggle", shortcut: "Ctrl+Shift+M"}];
         window.requests = [];
         chrome.permissions.remove = async ({origins: [o]}) => {
           const {grants} = await chrome.storage.session.get("grants");
@@ -435,13 +444,14 @@ async function exerciseSites() {
         };
         const send = chrome.runtime.sendMessage.bind(chrome.runtime);
         chrome.runtime.sendMessage = async msg => {
-          if (msg.action === "editSite" && mode === "disconnect") throw new Error("port disconnected");
+          const writing = msg.action === "editSite" || msg.action === "addSite";
+          if (writing && mode === "disconnect") throw new Error("port disconnected");
           const result = await send(msg);
-          if (msg.action === "editSite" && mode === "lost-reply") throw new Error("lost reply");
+          if (writing && mode === "lost-reply") throw new Error("lost reply");
           return result;
         };
-      }, {target, mode});
-      await p.goto(popupURL);
+      }, {target, mode, management});
+      await p.goto(popupURL + (management ? "?page=manage" : "?fixture=toolbar"));
       await p.waitForFunction(() => !document.querySelector("#toggle").disabled);
       assert.equal(await p.evaluate(() => Array.isArray(window.requests)), true);
       return p;
@@ -455,11 +465,14 @@ async function exerciseSites() {
     const idle = p => p.waitForFunction(() => !document.querySelector("#toggle").disabled);
     const text = p => p.locator("#status").textContent();
     const fits = async p => assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= 288));
-    const manage = async (target, mode) => {
-      const p = await popup(target, mode);
-      assert.equal(await p.locator("#manage").evaluate(el => el.open), false);
-      await p.locator("summary").click();
-      return p;
+    const manage = (target, mode) => popup(target, mode, true);
+    const checkToolbar = async (target, label, count) => {
+      const toolbar = await popup(target);
+      assert.equal(await toolbar.locator("#site").textContent(), label);
+      assert.equal(await toolbar.locator("#site-count").textContent(), String(count));
+      assert.equal(await toolbar.locator("#manage").isVisible(), false);
+      await fits(toolbar);
+      await toolbar.close();
     };
     const edit = async (p, value) => {
       await p.locator(".edit").first().click();
@@ -467,6 +480,58 @@ async function exerciseSites() {
       await click(p, ".save");
       await idle(p);
     };
+
+    const launchManage = async () => {
+      const toolbar = await popup(a.id);
+      assert.equal(await toolbar.locator("details").count(), 0);
+      assert.match(await toolbar.locator("#open-manage").textContent(), /사이트 관리 페이지 열기 \(0\)/);
+      await fits(toolbar);
+      await Promise.all([toolbar.waitForEvent("close"), toolbar.locator("#open-manage").click()]);
+    };
+    const checkManager = async manager => {
+      await manager.locator("body.manage-page #add-site:enabled").waitFor();
+      assert.equal(await manager.title(), "프레임온 · 사이트 관리");
+      for (const selector of ["#toggle", "#site", "#open-manage", "footer", "#registration"]) {
+        assert.equal(await manager.locator(selector).isVisible(), false);
+      }
+      assert.deepEqual(await manager.locator("#platforms li").allTextContents(),
+        ["YouTube", "치지직 (CHZZK)", "Twitch", "숲TV (SOOP)"]);
+      assert.equal(await manager.locator("#platforms button").count(), 0);
+      assert.equal(await manager.locator("#manage-count").textContent(), "0개");
+      assert.match(await manager.locator("#site-list").textContent(), /아직 직접 등록한 사이트/);
+      assert.equal(await manager.locator("#site-list kbd").textContent(),
+        await worker.evaluate(async () => (await chrome.commands.getAll()).find(c => c.name === "toggle").shortcut));
+    };
+    const managementTabs = () => worker.evaluate(async url => {
+      const focused = (await chrome.windows.getLastFocused()).id;
+      return (await chrome.tabs.query({})).filter(t => [url, url + "?page=manage"].includes(t.url))
+        .map(t => ({id: t.id, active: t.active, focused: t.windowId === focused}));
+    }, popupURL);
+    const [manager] = await Promise.all([context.waitForEvent("page", {predicate: page =>
+      page.url() === popupURL + "?page=manage"}), launchManage()]);
+    await checkManager(manager);
+    const firstManager = await managementTabs();
+    assert.equal(firstManager.length, 1);
+    await launchManage();
+    assert.deepEqual(await managementTabs(), [{id: firstManager[0].id, active: true, focused: true}]);
+    await manager.close();
+    console.log("PASS toolbar opens one dedicated management tab and reuses it without overflowing 288px");
+
+    assert.equal(manifest.options_page, "popup.html");
+    const options = await context.newPage();
+    await options.goto(popupURL);
+    await checkManager(options);
+    const [optionTab] = await managementTabs();
+    await worker.evaluate(async id => {
+      const normal = await chrome.windows.getLastFocused();
+      await chrome.windows.create({tabId: id, type: "normal"});
+      await chrome.windows.update(normal.id, {focused: true});
+    }, optionTab.id);
+    await a.page.bringToFront();
+    await launchManage();
+    assert.deepEqual(await managementTabs(), [{id: optionTab.id, active: true, focused: true}]);
+    await options.close();
+    console.log("PASS options page is a full manager with four read-only platforms and is focused across windows");
 
     const call = await shortcut(a.id);
     assert.equal(call.sync, 1);
@@ -574,20 +639,131 @@ async function exerciseSites() {
     console.log("PASS confirmation requests synchronously once, rolls back failure, opens a video and retains registration without video");
 
     p = await manage(b.id);
-    assert.equal(await p.locator("#site-count").textContent(), "2");
+    assert.equal(await p.locator("#manage-count").textContent(), "2개");
     assert.deepEqual(await p.locator("#site-list p").allTextContents(), ["https://custom.test", "https://other.test"]);
     await click(p, '.delete[aria-label^="https://custom.test"]');
     await idle(p);
     assert.deepEqual((await state()).active, []);
     assert.deepEqual((await state()).sites, [other]);
-    assert.equal(await p.locator("#site").textContent(), "사이트 등록 해제");
+    await checkToolbar(b.id, "사이트 등록 해제", 1);
     await click(p, ".delete");
     await idle(p);
-    assert.equal(await p.locator("#site").textContent(), "이 사이트 추가");
-    assert.equal(await p.locator("#site-list").textContent(), "등록된 사이트가 없습니다.");
+    await checkToolbar(b.id, "이 사이트 추가", 0);
+    assert.match(await p.locator("#site-list").textContent(), /아직 직접 등록한 사이트가 없습니다/);
     assert.deepEqual((await state()).grants, []);
     await p.close();
     console.log("PASS list removal restores another site's popup and updates current-site controls and empty state");
+
+    const enter = (page, selector, composing = false) => page.locator(selector).evaluate((input, isComposing) => {
+      window.inClick = true;
+      input.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true, isComposing}));
+      window.inClick = false;
+    }, composing);
+    p = await manage(b.id, "shortcut");
+    assert.equal(await p.locator("#site-list kbd").textContent(), "Ctrl+Shift+M");
+    for (const [value, expected] of [["bad address", /올바른 사이트/], ["chrome://flags", /등록할 수 없는/],
+      ["https://chromewebstore.google.com/", /등록할 수 없는/], ["www.youtube.com", /기본 지원 사이트/]]) {
+      await p.locator("#add-input").fill(value);
+      await enter(p, "#add-input");
+      assert.match(await text(p), expected);
+      const error = await worker.evaluate(async origin => {
+        try { await enqueue(() => manageSite({action: "addSite", fromManage: true, origin})); }
+        catch (e) { return e.message; }
+      }, value);
+      assert.match(error, expected);
+    }
+    await p.locator("#add-input").fill("한글.test");
+    await enter(p, "#add-input", true);
+    assert.deepEqual(await p.evaluate(() => requests), []);
+    await p.close();
+    console.log("PASS direct add validates in both contexts, ignores IME Enter and displays the assigned shortcut");
+
+    const typed = " 한글.test:8443/v?id=8#part ";
+    for (const mode of ["deny", "reject", "existing", "disconnect"]) {
+      const before = mode === "existing" ? [idn] : [];
+      await setGrants(before);
+      await worker.evaluate(reject => { globalThis.rejectRegistration = reject; }, ["reject", "existing"].includes(mode));
+      p = await manage(b.id, mode);
+      await p.locator("#add-input").fill(typed);
+      await click(p, "#add-site");
+      await idle(p);
+      assert.deepEqual(await p.evaluate(() => requests), [{origin: idn, sync: true}]);
+      assert.deepEqual((await state()).grants, before);
+      assert.deepEqual((await state()).sites, []);
+      assert.equal(await p.locator("#add-input").inputValue(), typed);
+      if (mode === "deny") assert.match(await text(p), /등록을 취소했습니다/);
+      await p.close();
+    }
+    console.log("PASS direct add retains preexisting access and input on denial, registration failure and disconnection");
+
+    await worker.evaluate(() => { globalThis.concurrentRegistration = true; });
+    p = await manage(b.id);
+    await p.locator("#add-input").fill("custom.test");
+    await click(p, "#add-site");
+    await idle(p);
+    assert.match(await text(p), /another registration won/);
+    assert.deepEqual((await state()).grants, [custom]);
+    assert.deepEqual((await state()).sites, [custom]);
+    await worker.evaluate(async origin => {
+      globalThis.concurrentRegistration = false;
+      await enqueue(() => dropSite(origin));
+    }, custom);
+    await p.close();
+    console.log("PASS direct addition protects the existing registration and grant when another client registers first");
+
+    const target = await makeTab(idn.slice(0, -1) + "watch");
+    const ready = () => worker.evaluate(tabId => player(tabId, "ready").catch(() => null), target.id);
+    assert.equal(await ready(), null);
+    await worker.evaluate(({id, origin}) => report(id, new Error(unregisteredMessage(origin))), {id: target.id, origin: idn});
+    p = await manage(b.id);
+    await p.locator("#add-input").fill(typed);
+    await enter(p, "#add-input");
+    await idle(p);
+    assert.deepEqual(await p.evaluate(() => requests), [{origin: idn, sync: true}]);
+    assert.deepEqual((await state()).grants, [idn]);
+    assert.deepEqual((await state()).sites, [idn]);
+    assert.equal((await ready()).customOrigin, idn);
+    assert.equal(await worker.evaluate(id => chrome.action.getBadgeText({tabId: id}), target.id), "");
+    assert.equal(await p.locator("#add-input").inputValue(), "");
+    assert.equal(await p.locator("#site-list p").textContent(), idn.slice(0, -2));
+    await p.locator("#add-input").fill(typed);
+    await p.locator("#add-input").press("Enter");
+    assert.match(await text(p), /이미 등록된 사이트입니다/);
+    assert.equal(await p.evaluate(() => requests.length), 1);
+    await fits(p);
+    console.log("PASS Enter grants synchronously, normalizes an IDN, injects an open tab, clears the badge and rejects duplicates");
+
+    await p.locator(".edit").click();
+    const draft = p.locator("#site-list input");
+    await draft.fill("my-draft.test:123/path");
+    const another = await popup(a.id);
+    await click(another, "#site");
+    await idle(another);
+    assert.deepEqual(await another.evaluate(() => requests), [{origin: custom, sync: true}]);
+    await p.waitForFunction(() => document.querySelector("#manage-count").textContent === "2개");
+    await another.close();
+    await p.bringToFront();
+    await p.evaluate(async () => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await refreshManagement();
+    });
+    assert.equal(await draft.inputValue(), "my-draft.test:123/path");
+    assert.equal(await p.locator("#add-input").inputValue(), typed);
+    assert.equal(await p.locator("#site-list p").textContent(), "https://custom.test");
+    await draft.press("Escape");
+    assert.equal(await draft.count(), 0);
+    assert.equal(await p.locator("#add-input").inputValue(), typed);
+    assert.deepEqual(await p.locator("#site-list p").allTextContents(), ["https://custom.test", idn.slice(0, -2)]);
+    for (let i = 0; i < 2; i++) {
+      await p.locator(".delete").first().click();
+      await idle(p);
+    }
+    assert.deepEqual((await state()).grants, []);
+    assert.deepEqual((await state()).sites, []);
+    await p.close();
+    await target.page.close();
+    console.log("PASS toolbar changes refresh a background manager, and focus or visibility refreshes preserve both drafts");
 
     await setGrants([custom, other]);
     await worker.evaluate(async ({a, b, custom, other}) => {
@@ -638,8 +814,9 @@ async function exerciseSites() {
     p = await manage(b.id);
     await p.locator(".edit").first().click();
     await p.locator("#site-list input").fill(" 한글.test:8443/v?q=1#x ");
-    await p.locator("#site-list input").press("Enter");
+    await enter(p, "#site-list input");
     await idle(p);
+    assert.deepEqual(await p.evaluate(() => requests), [{origin: idn, sync: true}]);
     assert.deepEqual((await state()).grants, [idn, other].sort());
     assert.deepEqual((await state()).sites, [idn, other].sort());
     assert.deepEqual((await state()).active, []);
@@ -653,7 +830,7 @@ async function exerciseSites() {
     await fits(p);
     await p.locator(".edit").first().click();
     await fits(p);
-    await p.locator("input").fill("http://custom.test:8080/video");
+    await p.locator("#site-list input").fill("http://custom.test:8080/video");
     await click(p, ".save");
     await idle(p);
     await fits(p);
@@ -668,12 +845,22 @@ async function exerciseSites() {
     p = await manage(a.id);
     await edit(p, custom);
     assert.match(await text(p), /새로고침/);
-    assert.equal(await p.locator("#site").textContent(), "사이트 등록 해제");
+    await checkToolbar(a.id, "사이트 등록 해제", 2);
     assert.equal(await worker.evaluate(id => chrome.action.getBadgeText({tabId: id}), a.id), "");
     assert.deepEqual((await state()).sites, [custom, idn].sort());
     assert.deepEqual((await state()).grants, [custom, idn].sort());
     await p.close();
     console.log("PASS edited origin keeps registration and clears its stale badge when immediate injection fails");
+
+    p = await manage(a.id);
+    await p.locator("#add-input").fill("other.test");
+    await click(p, "#add-site");
+    await idle(p);
+    assert.match(await text(p), /등록했습니다.*새로고침/);
+    assert.deepEqual((await state()).sites, [custom, other, idn].sort());
+    assert.deepEqual((await state()).grants, [custom, other, idn].sort());
+    await p.close();
+    console.log("PASS direct addition survives immediate injection failure and reports the need to refresh");
   } finally {
     await context?.close();
     fs.rmSync(fixture, {recursive: true, force: true});

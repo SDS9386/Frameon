@@ -258,6 +258,26 @@ async function perform(action, tabId, area, layout) {
   if (action !== "status") await clearError(tabId);
   return {ok: true, active: Boolean(await record(tabId)), message};
 }
+async function openManage() {
+  const options = chrome.runtime.getURL("popup.html");
+  const url = options + "?page=manage";
+  // A second request can arrive before Chrome commits the first tab's URL.
+  const existing = (await chrome.tabs.query({})).find(tab => {
+    const address = (tab.pendingUrl || tab.url)?.split("#")[0];
+    return address === url || address === options;
+  });
+  if (existing) {
+    try {
+      const tab = await chrome.tabs.update(existing.id, {active: true});
+      await chrome.windows.update(tab.windowId, {focused: true});
+      return {ok: true};
+    } catch (error) {
+      if (await chrome.tabs.get(existing.id).catch(() => null)) throw error;
+    }
+  }
+  await chrome.tabs.create({url, active: true});
+  return {ok: true};
+}
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg.action === "resume" && sender.tab && sender.frameId === 0) {
     const id = sender.tab.id;
@@ -269,8 +289,8 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     }).then(() => respond({ok: true}), () => respond({ok: false}));
     return true;
   }
-  // A standalone confirmation is an extension page in a tab, unlike the toolbar popup.
-  const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split("?")[0] === chrome.runtime.getURL("popup.html");
+  // Both the options page and the standalone confirmation have a sender tab.
+  const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL("popup.html");
   const contentTab = fromPopup ? null : sender.tab;
   if (contentTab && msg.action !== "restore") return;
   if (["siteStatus", "addSite", "removeSite", "editSite"].includes(msg.action)) {
@@ -278,6 +298,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     return true;
   }
   enqueue(async () => {
+    if (msg.action === "openManage") return openManage();
     const id = contentTab?.id ?? msg.tabId;
     if (msg.action === "toggle" && msg.origin) {
       if (siteOrigin((await chrome.tabs.get(id)).url) !== msg.origin) throw new Error("탭 주소가 바뀌었습니다.");
@@ -478,7 +499,7 @@ async function siteStatus(tab, message = "") {
   ]);
   let prompt;
   if (pendingPrompt && Date.now() >= pendingPrompt.expiresAt) pendingPrompt = null;
-  if (pendingPrompt?.tabId === tab.id) {
+  if (pendingPrompt && pendingPrompt.tabId === tab.id) {
     if (!registered && pendingPrompt.origin === origin && pendingPrompt.windowId === tab.windowId) prompt = pendingPrompt;
     pendingPrompt = null;
   }
@@ -509,11 +530,14 @@ async function applySite(tabId, origin) {
   } catch { return false; }
 }
 
-async function editSite({oldOrigin, newOrigin, newlyGranted}) {
+// Notify other open management tabs after registration. Chrome can grant access
+// before the script exists, or the site can already have permission.
+const siteChanges = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("frameon-sites") : null;
+async function registerAddress(newOrigin, newlyGranted, oldOrigin) {
   const origin = normalizeAddress(newOrigin, builtInHosts);
   if (origin === oldOrigin) throw new Error("변경된 내용이 없습니다.");
   try {
-    if (!oldOrigin || siteOrigin(oldOrigin) !== oldOrigin || !await siteRegistered(oldOrigin)) {
+    if (oldOrigin !== undefined && (!oldOrigin || siteOrigin(oldOrigin) !== oldOrigin || !await siteRegistered(oldOrigin))) {
       throw new Error("수정할 사이트가 더 이상 등록되어 있지 않습니다.");
     }
     if (await siteRegistered(origin)) throw new Error("이미 등록된 사이트입니다.");
@@ -524,16 +548,22 @@ async function editSite({oldOrigin, newOrigin, newlyGranted}) {
     throw error;
   }
   // Commit the new registration first. Never revoke it for a later injection failure.
-  await dropSite(oldOrigin);
+  if (oldOrigin) await dropSite(oldOrigin);
   const tabs = await chrome.tabs.query({url: origin}).catch(() => []);
   const applied = await Promise.all(tabs.map(tab => applySite(tab.id, origin)));
-  return applied.includes(false) ? "사이트를 수정했습니다. 페이지를 새로고침하면 적용됩니다." : "사이트를 수정했습니다.";
+  const message = oldOrigin ? "사이트를 수정했습니다." : "사이트를 등록했습니다.";
+  return applied.includes(false) ? message + " 페이지를 새로고침하면 적용됩니다." : message;
+}
+function editSite({oldOrigin, newOrigin, newlyGranted}) {
+  return registerAddress(newOrigin, newlyGranted, oldOrigin ?? null);
 }
 async function manageSite(msg) {
-  const {action, tabId, origin: expected, newlyGranted, fromList} = msg;
+  const {action, tabId, origin: expected, newlyGranted, fromList, fromManage} = msg;
   let message;
   if (action === "editSite") {
     message = await editSite(msg);
+  } else if (action === "addSite" && fromManage === true) {
+    message = await registerAddress(expected, newlyGranted);
   } else if (action === "removeSite") {
     if (!expected || siteOrigin(expected) !== expected) throw new Error("등록할 수 없는 주소입니다.");
     if (fromList !== true && siteOrigin((await chrome.tabs.get(tabId)).url) !== expected) {
@@ -561,13 +591,18 @@ async function manageSite(msg) {
         : "등록했습니다. 확장 메뉴의 '영상 창 열기'를 사용하세요.";
     }
   }
+  if (message) siteChanges?.postMessage("changed");
+  if (fromManage === true) return siteStatus({}, message);
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab && action === "siteStatus") throw new Error("대상 탭이 닫혔습니다.");
   return siteStatus(tab || {id: tabId}, message);
 }
 chrome.permissions.onRemoved.addListener(() => enqueue(async () => {
   for (const {origin} of await listRegisteredSites()) {
-    if (!await chrome.permissions.contains({origins: [origin]})) await unregisterSite(origin);
+    if (!await chrome.permissions.contains({origins: [origin]})) {
+      await unregisterSite(origin);
+      siteChanges?.postMessage("changed");
+    }
   }
 }));
 
