@@ -48,7 +48,10 @@ async function exercisePermissions() {
           if (["existing", "concurrent", "reject"].includes(scenario)) throw new Error("registration failed");
           registered = true;
         },
-        async executeScript() { if (scenario === "inject") throw new Error("injection failed"); }
+        async executeScript() {
+          if (scenario === "inject") throw new Error("injection failed");
+          return [{documentId: "fixture", result: new URL(tab.url).origin}];
+        }
       }
     };
     const worker = vm.runInNewContext(read("background.js") + "\n({manageSite, inject, rollbackGrant, applyBounds})",
@@ -113,10 +116,10 @@ async function exerciseSiteSync() {
     const scripts = new Map(), attempts = [], removed = [];
     const grants = [fail, ...ignored, valid];
     const data = {"window-tab-1": {tabId: 1, popup: 2}, "saved-sites": [stale, stale, "https://*/*", null]};
-    let listener, added, revoked;
+    let listener, added, revoked, receive;
     const event = {addListener() {}};
     const chrome = {
-      runtime: {onMessage: event, onInstalled: event, onStartup: event, getManifest: () => JSON.parse(read("manifest.json")),
+      runtime: {onMessage: {addListener(fn) { receive = fn; }}, onInstalled: event, onStartup: event, getManifest: () => JSON.parse(read("manifest.json")),
         [name]: {addListener(fn) { listener = fn; }}},
       commands: {onCommand: event},
       windows: {async getAll() { return []; }},
@@ -150,9 +153,15 @@ async function exerciseSiteSync() {
       [[stale, false], [valid, true], [fail, false]]);
     console.log("PASS " + name + " syncs individual grants, ignores invalid origins and wildcards, isolates failures and cleans stale windows");
     if (name === "onStartup") {
+      const resume = url => new Promise(resolve => receive({action: "resume"},
+        {tab: {id: 4}, frameId: 0, url}, response => resolve({...response})));
+      assert.deepEqual(await resume(valid), {ok: true});
+      assert.deepEqual(await resume("chrome://settings/"), {ok: true, disabled: true});
       grants.length = 0;
       await revoked({origins: [valid]});
       assert.equal(scripts.size, 0);
+      assert.deepEqual(await resume(valid), {ok: true, disabled: true});
+      console.log("PASS BFCache resume explicitly disables revoked or ineligible top documents");
       grants.push(valid, stale);
       added({origins: [valid, stale]});
       // Delivery can win the race against grantStart. Only the surviving grant is eligible.
@@ -363,6 +372,36 @@ async function exerciseRaces(worker, context, id, page) {
   assert.deepEqual(manual[1], manual[0]);
   console.log("PASS manual attach racing a restore preserves the chosen position and pin");
 
+  for (const phase of ["move", "group"]) {
+    const outcome = await worker.evaluate(async ({id, phase}) => {
+      const {windowId, index} = await chrome.tabs.get(id);
+      const anchor = await chrome.tabs.create({windowId, active: false});
+      const other = await chrome.windows.create({type: "normal", url: ["about:blank", "about:blank"]});
+      const move = chrome.tabs.move, group = chrome.tabs.group;
+      try {
+        await group({createProperties: {windowId}, tabIds: [anchor.id, id]});
+        await enqueue(() => perform("toggle", id));
+        chrome.tabs[phase] = async (...args) => {
+          chrome.tabs[phase] = phase === "move" ? move : group;
+          const result = await chrome.tabs[phase](...args);
+          await move(id, {windowId: other.id, index: 0});
+          return result;
+        };
+        await enqueue(() => perform("restore", id));
+        const current = await chrome.tabs.get(id);
+        return [current.windowId === other.id, current.index, current.groupId, !!await record(id)];
+      } finally {
+        chrome.tabs.move = move;
+        chrome.tabs.group = group;
+        await chrome.tabs.remove(anchor.id);
+        await move(id, {windowId, index});
+        await chrome.windows.remove(other.id);
+      }
+    }, {id, phase});
+    assert.deepEqual(outcome, [true, 0, -1, false], phase);
+  }
+  console.log("PASS external moves after the first restore move or group join keep the chosen window and index");
+
   const transfer = await worker.evaluate(async id => {
     const {windowId,index} = await chrome.tabs.get(id);
     const other = await chrome.windows.create({type:"normal",url:"about:blank"});
@@ -570,6 +609,63 @@ async function exerciseSites() {
       await fits(toolbar);
       await toolbar.close();
     };
+
+    // Pause the actual file injection, not the initial tab lookup. Both test
+    // hosts are accessible but only the source has a dynamic registration.
+    const moving = await makeTab("https://custom.test/before-injection");
+    await setGrants([custom]);
+    const crossed = await worker.evaluate(async ({id, origin}) => {
+      await enqueue(() => registerSite(origin));
+      const execute = chrome.scripting.executeScript;
+      chrome.scripting.executeScript = async options => {
+        if (options.target.tabId === id && options.files) {
+          const loaded = new Promise(resolve => {
+            const listener = (tabId, change) => {
+              if (tabId !== id || change.status !== "complete") return;
+              chrome.tabs.onUpdated.removeListener(listener);
+              resolve();
+            };
+            chrome.tabs.onUpdated.addListener(listener);
+          });
+          await chrome.tabs.update(id, {url: "https://other.test/during-injection"});
+          await loaded;
+        }
+        return execute(options);
+      };
+      try {
+        const message = await enqueue(() => perform("toggle", id)).then(() => "", e => e.message);
+        await pending;
+        return [message, !!await record(id), await player(id, "ready").catch(() => null)];
+      } finally {
+        chrome.scripting.executeScript = execute;
+        await enqueue(() => dropSite(origin));
+      }
+    }, {id: moving.id, origin: custom});
+    assert.match(crossed[0], /주소가 바뀌/);
+    assert.deepEqual(crossed.slice(1), [false, null]);
+    assert.equal(await moving.page.locator(":popover-open").count(), 0);
+    await moving.page.close();
+    console.log("PASS navigation during file injection cannot leave a receiver or an expanded unregistered document");
+
+    const retry = await context.newPage();
+    await retry.addInitScript(() => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      window.failRead = true;
+      chrome.runtime.sendMessage = async msg => {
+        if (window.failRead && msg.action === "siteStatus") throw new Error("read failed");
+        return send(msg);
+      };
+    });
+    await retry.goto(popupURL + "?page=manage");
+    await retry.locator("#retry-load:enabled").waitFor();
+    assert.equal(await retry.locator("#add-input").isDisabled(), true);
+    await retry.evaluate(() => { window.failRead = false; });
+    await retry.locator("#retry-load").click();
+    await retry.locator("#add-input:enabled").waitFor();
+    assert.equal(await retry.locator("#retry-load").isVisible(), false);
+    assert.equal(await text(retry), "");
+    await retry.close();
+    console.log("PASS management can retry a failed initial read");
     const edit = async (p, value) => {
       await p.locator(".edit").first().click();
       await p.locator("#site-list input[type=text]").fill(value);
@@ -848,7 +944,7 @@ async function exerciseSites() {
     assert.deepEqual(call.calls, [call.windowId]);
     let p = await popup(a.id);
     assert.equal(await p.evaluate(() => document.activeElement.id), "confirm");
-    assert.equal(await p.locator("#prompt-host").textContent(), "custom.test");
+    assert.equal(await p.locator("#prompt-host").textContent(), "https://custom.test");
     await fits(p);
     assert.equal((await state()).prompt, null);
     await Promise.all([p.waitForEvent("close"), p.locator("#cancel").click()]);
@@ -872,7 +968,7 @@ async function exerciseSites() {
     assert.deepEqual((await state()).grants, []);
     assert.equal((await shortcut(youtube.id)).sync, 1);
     p = await popup(youtube.id);
-    assert.equal(await p.locator("#prompt-host").textContent(), "www.youtube.com");
+    assert.equal(await p.locator("#prompt-host").textContent(), "https://www.youtube.com");
     await Promise.all([p.waitForEvent("close"), p.locator("#cancel").click()]);
     await worker.evaluate(async () => {
       const tab = await chrome.tabs.create({url: "chrome://settings/"});
@@ -883,6 +979,25 @@ async function exerciseSites() {
     assert.equal((await shortcut(a.id, "success", "tile")).sync, 0);
     assert.equal((await state()).prompt, null);
     console.log("PASS rejected, unavailable and cold shortcuts reuse one confirmation window, Escape and restricted routes skip prompts");
+
+    for (const action of ["navigate", "close"]) {
+      const target = await makeTab("https://custom.test/prompt-" + action);
+      const [confirmation] = await Promise.all([context.waitForEvent("page"), shortcut(target.id, "unsupported")]);
+      await confirmation.locator("#confirm").waitFor();
+      const original = confirmation.url();
+      const notice = await worker.evaluate(async id => {
+        await onCommand("toggle", {...await chrome.tabs.get(id), incognito: true});
+        const title = await chrome.action.getTitle({tabId: id});
+        await clearError(id);
+        return title;
+      }, b.id);
+      assert.match(notice, /시크릿 탭.*확장 메뉴/);
+      assert.equal(confirmation.url(), original);
+      await Promise.all([confirmation.waitForEvent("close"), action === "close" ?
+        target.page.close() : target.page.goto("https://other.test/next")]);
+      if (!target.page.isClosed()) await target.page.close();
+    }
+    console.log("PASS private fallback leaves a regular prompt untouched and target navigation or closure dismisses it");
 
     await shortcut(a.id);
     await worker.evaluate(() => { pendingPrompt.expiresAt = Date.now() - 1; });
@@ -976,6 +1091,79 @@ async function exerciseSites() {
       await page.evaluate(() => { window.approve(); delete window.approve; });
       await idle(page);
     };
+
+    for (const button of ["#site", "#confirm"]) {
+      await worker.evaluate(o => enqueue(() => saveSites(new Set([o]))), custom);
+      if (button === "#confirm") await shortcut(a.id);
+      const paused = await popup(a.id, "race");
+      assert.match(await paused.locator(button).textContent(), /켜기|켜고/);
+      assert.equal(await paused.locator("#host").textContent(), "https://custom.test");
+      await click(paused, button);
+      await held(paused, custom);
+      await worker.evaluate(o => enqueue(() => manageSite({action: "removeSite", fromManage: true, origin: o})), custom);
+      await setGrants([custom]); // Chrome finishes approval after the other manager deleted the row.
+      await approve(paused);
+      assert.match(await text(paused), /이미 삭제/);
+      const result = await state();
+      assert.deepEqual([result.saved, result.sites, result.grants, result.active], [[], [], [], []]);
+      await paused.close();
+    }
+    console.log("PASS toolbar and shortcut cannot recreate a deleted OFF row after delayed approval");
+
+    for (const commit of [true, false]) {
+      await setGrants([other]);
+      const heldGrant = await worker.evaluate(async ({origin, missing, commit}) => {
+        for (const token of ["first", "second"]) {
+          onGrantMessage({data: {type: "grantStart", origin, token}});
+        }
+        // The owner fails before another already approved request reaches the worker.
+        await enqueue(() => manageSite({action: "editSite", enabled: true, oldOrigin: missing, newOrigin: origin,
+          grantToken: "first", newlyGranted: true, fromManage: true})).catch(() => {});
+        const held = await chrome.permissions.contains({origins: [origin]});
+        await enqueue(() => manageSite({action: commit ? "addSite" : "grantFailed", fromManage: true,
+          origin, grantToken: "second", newlyGranted: false}));
+        await pending;
+        return held;
+      }, {origin: other, missing: custom, commit});
+      assert.equal(heldGrant, true);
+      const result = await state();
+      assert.deepEqual(result.grants, commit ? [other] : []);
+      assert.deepEqual(result.sites, result.grants);
+      if (commit) await worker.evaluate(origin => enqueue(() => manageSite({action: "removeSite", fromManage: true, origin})), other);
+    }
+    console.log("PASS concurrent requests defer rollback until all writers fail and preserve a committed grant");
+
+    await setGrants([custom, "https://*/*"]);
+    await worker.evaluate(async origin => {
+      await enqueue(() => manageSite({action: "addSite", origin, fromManage: true}));
+      await enqueue(() => saveSites(new Set([origin, "https://other.test/*"])));
+      globalThis.originalContains = chrome.permissions.contains;
+      chrome.permissions.contains = async access => (await originalContains(access)) ||
+        (await chrome.permissions.getAll()).origins.includes("https://*/*");
+    }, custom);
+    const keyboard = await manage(a.id);
+    try {
+      const current = keyboard.getByRole("switch").first();
+      await keyboard.bringToFront();
+      await current.focus();
+      await keyboard.keyboard.press("Space");
+      await idle(keyboard);
+      assert.match(await text(keyboard), /모든 사이트 접근은 계속 허용/);
+      assert.deepEqual((await state()).grants, ["https://*/*"]);
+      assert.equal(await current.evaluate(el => document.activeElement === el && !el.checked), true);
+      for (const expected of ["https://other.test 사용", "add-input"]) {
+        await keyboard.locator(".delete").first().focus();
+        await keyboard.keyboard.press("Enter");
+        await idle(keyboard);
+        assert.equal(await keyboard.evaluate(() => document.activeElement.id || document.activeElement.getAttribute("aria-label")), expected);
+      }
+    } finally {
+      await worker.evaluate(() => { chrome.permissions.contains = originalContains; delete globalThis.originalContains; });
+      await keyboard.close();
+      await setGrants([]);
+    }
+    console.log("PASS broad Chrome access stays visible after OFF, keyboard focus follows switches and deletion");
+
     p = await manage(a.id, "race");
     await p.locator("#add-input").fill("custom.test");
     await click(p, "#add-site");
@@ -986,10 +1174,25 @@ async function exerciseSites() {
     await p.locator("#site-list input[type=text]").fill("other.test");
     await click(p, ".save");
     await held(p, other);
+    const intent = await worker.evaluate(async origin => {
+      const saved = await chrome.storage.session.get(null);
+      const intent = Object.values(saved).find(item => item?.newOrigin === origin);
+      // Drop the in-memory token as on a worker restart, then replay onAdded.
+      for (const timer of managedGrants.get(origin).tokens.values()) clearTimeout(timer);
+      managedGrants.delete(origin);
+      await restoreGrantIntents();
+      onPermissionsAdded({origins: [origin]});
+      return [intent?.oldOrigin, intent?.newOrigin, managedGrants.get(origin)?.tokens.has(intent?.token)];
+    }, other);
+    assert.deepEqual(intent, [custom, other, true]);
+    await held(p, other);
     await approve(p);
     assert.match(await text(p), /수정했습니다/);
     assert.deepEqual((await state()).sites, [other]);
     assert.deepEqual((await state()).grants, [other]);
+    assert.deepEqual(await worker.evaluate(async () => Object.keys(await chrome.storage.session.get(null))
+      .filter(k => k.startsWith("frameon-grant-"))), []);
+    console.log("PASS recovered session intent prevents onAdded from preempting a delayed edit");
     await click(p, ".delete");
     await idle(p);
     await p.close();

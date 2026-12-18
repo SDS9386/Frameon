@@ -23,25 +23,58 @@ async function forgetRecord(id) {
 async function floatingFrom(windowId) {
   return Object.values(await windowRecords.get(null)).filter(saved => saved?.origin === windowId);
 }
-async function player(tabId, method, documentId) {
+async function player(tabId, method, documentId, expectedOrigin) {
   const target = documentId ? {documentId} : {frameId: 0};
-  const result = await chrome.tabs.sendMessage(tabId, {action: "player", method}, target);
+  const message = {action: "player", method};
+  if (expectedOrigin) message.origin = expectedOrigin;
+  const result = await chrome.tabs.sendMessage(tabId, message, target);
   if (!result?.ok) throw new Error(result?.message || "플레이어에 접근할 수 없습니다.");
+  if (expectedOrigin && result.customOrigin !== expectedOrigin) throw addressChanged();
   return result;
+}
+function addressChanged() {
+  return new Error("탭 주소가 바뀌었습니다. 다시 시도하세요.");
 }
 function unregisteredMessage(origin) {
   return "확장 메뉴에서 '이 사이트 추가' 또는 '이 사이트 켜기'를 먼저 누르세요. (" + new URL(origin).origin + ")";
 }
-async function inject(tabId) {
+const privatePromptMessage = "현재 시크릿 탭의 확장 메뉴에서 '이 사이트 추가' 또는 '이 사이트 켜기'를 누르세요.";
+async function checkTarget(tabId, origin) {
+  if (!await siteRegistered(origin)) throw new Error(unregisteredMessage(origin));
+  if (siteOrigin((await chrome.tabs.get(tabId)).url) !== origin) throw addressChanged();
+}
+async function installPlayer(tabId, origin) {
+  await checkTarget(tabId, origin);
+  // The tab may commit another document during any await. Pin the file injection
+  // to the top document whose URL we actually checked, even with a broad grant.
+  try {
+    const [frame] = await chrome.scripting.executeScript({target: {tabId}, func: () => location.origin});
+    if (!frame?.documentId || siteOrigin(frame.result) !== origin) throw addressChanged();
+    await chrome.scripting.executeScript({target: {tabId, documentIds: [frame.documentId]}, files: filesForOrigin(origin)});
+    await checkTarget(tabId, origin);
+    return await player(tabId, "ready", frame.documentId, origin);
+  } catch (error) {
+    // A same-frame navigation can win while Chrome dispatches the files. Clean
+    // up only an unregistered receiver, never another enabled site's player.
+    const current = await player(tabId, "ready").catch(() => null);
+    const actual = current?.customOrigin;
+    if (actual && siteOrigin(actual) === actual && !await siteRegistered(actual)) {
+      await chrome.tabs.sendMessage(tabId, {action: "disableSite", origin: actual}, {frameId: 0}).catch(() => {});
+    }
+    if (siteOrigin((await chrome.tabs.get(tabId)).url) !== origin) throw addressChanged();
+    throw new Error("이 페이지에는 접근할 수 없습니다. 지원하는 영상 탭에서 실행하세요.", {cause: error});
+  }
+}
+async function inject(tabId, expectedOrigin) {
   const ready = await player(tabId, "ready").catch(() => null);
   const tab = await chrome.tabs.get(tabId);
   // A cached document can outlive both its registration and our access to tab.url.
   const origin = tab.url ? siteOrigin(tab.url) : ready?.customOrigin;
   if (!origin) throw new Error("이 페이지에는 접근할 수 없습니다.");
-  if (!await siteRegistered(origin)) throw new Error(unregisteredMessage(origin));
-  if (ready) return ready.active;
-  try { await chrome.scripting.executeScript({target: {tabId}, files: filesForOrigin(origin)}); }
-  catch { throw new Error("이 페이지에는 접근할 수 없습니다. 지원하는 영상 탭에서 실행하세요."); }
+  if ((expectedOrigin && expectedOrigin !== origin) || (ready && ready.customOrigin !== origin)) throw addressChanged();
+  if (!ready) return installPlayer(tabId, origin);
+  await checkTarget(tabId, origin);
+  return ready;
 }
 function originalIndex(tabs, saved) {
   // Older records may still have only the two adjacent IDs after an upgrade.
@@ -76,9 +109,12 @@ async function returnToWindow(id, windowId, saved) {
   if (groupId !== -1 && tabs.some(t => t.groupId === groupId)) {
     // Chrome rejects ungrouped insertions in the middle of a group.
     await chrome.tabs.move(id, {windowId, index: -1});
+    if ((await chrome.tabs.get(id)).windowId !== windowId) throw new Error("탭이 다른 창으로 이동했습니다.");
     const joined = await chrome.tabs.group({groupId, tabIds: [id]}).then(() => true, () => false);
     if (joined) {
       const members = (await chrome.tabs.query({windowId})).filter(t => t.groupId === groupId);
+      const current = await chrome.tabs.get(id);
+      if (current.windowId !== windowId || current.groupId !== groupId) throw new Error("탭이 다른 위치로 이동했습니다.");
       if (members.length) {
         index = Math.max(members[0].index, Math.min(index, members.at(-1).index));
         // The tab is already back in its group even if the group moved again.
@@ -86,6 +122,7 @@ async function returnToWindow(id, windowId, saved) {
         return;
       }
     }
+    if ((await chrome.tabs.get(id)).windowId !== windowId) throw new Error("탭이 다른 창으로 이동했습니다.");
   }
   index = outsideGroup(tabs, index);
   try {
@@ -137,15 +174,16 @@ async function restore(tab, saved, alreadyStopped = false) {
   // A newly committed document may still be loading without a content script.
   if (!cleaned && tab.status !== "loading" && restored.status !== "loading") await chrome.tabs.reload(tab.id);
 }
-async function openPlayer(tab) {
+async function openPlayer(tab, expectedOrigin) {
   const win = await chrome.windows.get(tab.windowId);
   if (win.type !== "normal") throw new Error("일반 Chrome 창의 영상 탭에서 실행하세요.");
-  await inject(tab.id);
-  await player(tab.id, "probe");
+  const {customOrigin: origin} = await inject(tab.id, expectedOrigin || siteOrigin(tab.url));
+  await player(tab.id, "probe", undefined, origin);
   const floating = await floatingFrom(win.id);
   const siblings = await chrome.tabs.query({windowId: win.id});
   const source = siblings.find(t => t.id === tab.id);
   if (!source) throw new Error("탭이 다른 창으로 이동했습니다. 다시 시도하세요.");
+  if (siteOrigin(source.url) !== origin) throw addressChanged();
   const beforeIds = siblings.slice(0, source.index).map(t => t.id);
   const afterIds = siblings.slice(source.index + 1).map(t => t.id);
   for (const other of floating) {
@@ -179,7 +217,9 @@ async function openPlayer(tab) {
   try {
     await windowRecords.set({[key(tab.id)]: saved});
     activeTabsCache?.add(tab.id);
-    await player(tab.id, "open");
+    await checkTarget(tab.id, origin);
+    await player(tab.id, "open", undefined, origin);
+    await checkTarget(tab.id, origin);
   } catch (error) {
     await restore(await chrome.tabs.get(tab.id), saved);
     throw error;
@@ -241,13 +281,13 @@ async function clearError(tabId) {
   await chrome.action.setBadgeText({tabId, text: ""});
   await chrome.action.setTitle({tabId, title: chrome.runtime.getManifest().name});
 }
-async function perform(action, tabId, area, layout) {
+async function perform(action, tabId, area, layout, expectedOrigin) {
   const tab = await chrome.tabs.get(tabId);
   const saved = await record(tabId);
   let message = "";
   if (action === "toggle" || action === "restore") {
     if (saved) await restore(tab, saved);
-    else if (action === "toggle") await openPlayer(tab);
+    else if (action === "toggle") await openPlayer(tab, expectedOrigin);
   } else if (action === "tile") message = await tile(tab, area, layout);
   else if (action === "status") {
     message = (await chrome.action.getBadgeText({tabId})) === "!" ? await chrome.action.getTitle({tabId}) : "";
@@ -288,18 +328,21 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg.action === "resume" && sender.tab && sender.frameId === 0) {
     const id = sender.tab.id;
     enqueue(async () => {
-      const saved = await record(id);
       const origin = siteOrigin(sender.url);
-      if (!saved || !origin || !await siteRegistered(origin)) return;
-      if ((await chrome.tabs.get(id)).windowId === saved.popup) await player(id, "start", sender.documentId);
-    }).then(() => respond({ok: true}), () => respond({ok: false}));
+      if (!origin || !await siteRegistered(origin)) return {ok: true, disabled: true};
+      const saved = await record(id);
+      if (saved && (await chrome.tabs.get(id)).windowId === saved.popup) {
+        await player(id, "start", sender.documentId, origin);
+      }
+      return {ok: true};
+    }).then(respond, () => respond({ok: false}));
     return true;
   }
   // Both the options page and the standalone confirmation have a sender tab.
   const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL("popup.html");
   const contentTab = fromPopup ? null : sender.tab;
   if (contentTab && msg.action !== "restore") return;
-  if (["siteStatus", "addSite", "removeSite", "editSite", "setSiteEnabled"].includes(msg.action)) {
+  if (["siteStatus", "addSite", "removeSite", "editSite", "setSiteEnabled", "grantFailed"].includes(msg.action)) {
     enqueue(() => manageSite(msg)).then(respond, error => respond({ok: false, message: error.message}));
     return true;
   }
@@ -311,7 +354,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       if (siteOrigin((await chrome.tabs.get(id)).url) !== msg.origin) throw new Error("탭 주소가 바뀌었습니다.");
       if (await record(id)) return {ok: true, active: true};
     }
-    return perform(msg.action, id, contentTab ? undefined : msg.area, msg.layout);
+    return perform(msg.action, id, contentTab ? undefined : msg.area, msg.layout, msg.origin);
   })
     .then(respond, error => respond({ok: false, message: error.message}));
   return true;
@@ -328,13 +371,14 @@ async function report(tabId, error) {
   }
 }
 async function openConfirmation(tab, origin) {
+  if (tab.incognito) throw new Error("시크릿 탭에서는 확장 메뉴를 열어 주세요.");
   const base = chrome.runtime.getURL("popup.html?prompt=register&tabId=");
   const url = base + tab.id + "&origin=" + encodeURIComponent(origin);
   // A service worker can go to sleep while a confirmation is still open.
   const windows = await chrome.windows.getAll?.({windowTypes: ["popup"], populate: true}).catch(() => []) ?? [];
   const previous = windows.find(w => {
     const first = w.tabs?.[0];
-    return (w.id === promptWindowId || promptWindowId === null) && (first?.pendingUrl || first?.url)?.startsWith(base);
+    return !w.incognito && (w.id === promptWindowId || promptWindowId === null) && (first?.pendingUrl || first?.url)?.startsWith(base);
   });
   if (previous) {
     try {
@@ -364,15 +408,25 @@ function onCommand(command, tab) {
   return enqueue(async () => {
     try {
       if (origin && !await record(tab.id) && !await siteRegistered(origin)) {
+        if (tab.incognito && !prompt && chrome.action.openPopup) {
+          // A cold worker cannot tell synchronously whether this tab is enabled.
+          prompt = pendingPrompt = {tabId: tab.id, origin, windowId: tab.windowId, expiresAt: Date.now() + 15000};
+          try { await chrome.action.openPopup({windowId: tab.windowId}); return; }
+          catch { /* Keep the fallback inside the private tab. */ }
+        }
         if (await opened) return;
         if (pendingPrompt === prompt) pendingPrompt = null;
-        if (siteOrigin((await chrome.tabs.get(tab.id)).url) !== origin) return;
-        try { await openConfirmation(tab, origin); }
+        const current = await chrome.tabs.get(tab.id);
+        if (siteOrigin(current.url) !== origin) return;
+        if (tab.incognito || current.incognito) {
+          return report(tab.id, new Error(privatePromptMessage));
+        }
+        try { await openConfirmation(current, origin); }
         catch { await report(tab.id, new Error(unregisteredMessage(origin))); }
         return;
       }
       if (pendingPrompt === prompt) pendingPrompt = null;
-      await perform(command, tab.id);
+      await perform(command, tab.id, undefined, undefined, origin);
     } catch (error) {
       if (pendingPrompt === prompt) pendingPrompt = null;
       await report(tab.id, error);
@@ -415,14 +469,17 @@ chrome.tabs.onUpdated.addListener((id, change) => {
     if (accessTab?.id === id && !accessTab.loaded) await rememberAccessTab({id, loaded: true});
     const saved = await record(id);
     if (!saved) return;
-    let injected = false;
     try {
-      if (await inject(id)) return;
-      injected = true;
-      if ((await chrome.tabs.get(id)).windowId === saved.popup) await player(id, "start");
+      const ready = await inject(id);
+      if (ready.active) return;
+      if ((await chrome.tabs.get(id)).windowId === saved.popup) await player(id, "start", undefined, ready.customOrigin);
     } catch (error) {
       try {
-        await restore(await chrome.tabs.get(id), saved, !injected);
+        // Even an unregistered document may have a live receiver. Stop it, but
+        // don't reload an unsupported navigation just because there was none.
+        const stopped = await player(id, "stop").catch(() => null);
+        const remaining = stopped || await player(id, "ready").catch(() => null);
+        await restore(await chrome.tabs.get(id), saved, !remaining?.active);
       } catch (restoreError) {
         return report(id, restoreError);
       }
@@ -533,7 +590,17 @@ async function disableOpenTabs(origin) {
 }
 async function rollbackGrant(expected, newlyGranted) {
   if (newlyGranted !== true || !expected || siteOrigin(expected) !== expected) return;
-  if (!await siteRegistered(expected)) await chrome.permissions.remove({origins: [expected]});
+  if (await siteRegistered(expected)) return;
+  // A second editor can already have approval but not yet have sent its write.
+  await restoreGrantIntents(expected);
+  const state = managedGrants.get(expected);
+  if (state?.rollback) return;
+  if (state?.tokens.size) {
+    state.rollback = true;
+    await chrome.storage.session?.set({[rollbackKey(expected)]: expected}).catch(() => {});
+    return;
+  }
+  await chrome.permissions.remove({origins: [expected]});
 }
 async function siteStatus(tab, message = "") {
   const origin = siteOrigin(tab.url);
@@ -559,17 +626,25 @@ async function registerSite(origin) {
     matches: [origin], runAt: "document_start", persistAcrossSessions: true}]);
   registeredCache?.add(origin);
 }
-async function dropSite(origin) {
+async function removeSiteAccess(origin) {
   const access = {origins: [origin]};
+  const removed = await chrome.permissions.remove(access);
+  if (!await chrome.permissions.contains(access)) return "";
+  const grants = (await chrome.permissions.getAll()).origins;
+  if (grants.includes(new URL(origin).protocol + "//*/*") || grants.includes("<all_urls>")) {
+    return " Chrome에서 모든 사이트 접근은 계속 허용됩니다.";
+  }
+  if (removed) return " Chrome에서 이 사이트 접근은 계속 허용됩니다.";
+  throw new Error("Chrome에서 사이트 접근 권한을 해제하지 못했습니다.");
+}
+async function dropSite(origin) {
   try {
     await unregisterSite(origin);
     if (await siteRegistered(origin)) throw new Error("다른 창에서 사이트를 다시 켰습니다.");
-    if (!await chrome.permissions.remove(access) && await chrome.permissions.contains(access)) {
-      throw new Error("Chrome에서 사이트 접근 권한을 해제하지 못했습니다.");
-    }
+    return await removeSiteAccess(origin);
   } catch (error) {
     // A failed revocation must not leave the previous address disabled.
-    if (await chrome.permissions.contains(access) && !await siteRegistered(origin)) {
+    if (await chrome.permissions.contains({origins: [origin]}) && !await siteRegistered(origin)) {
       await registerSite(origin);
       await applyToOpenTabs(origin);
     }
@@ -580,11 +655,13 @@ async function applySite(tabId, origin) {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (siteOrigin(tab?.url) !== origin) return false;
   try {
-    if (await chrome.action.getBadgeText({tabId}) === "!" &&
-        await chrome.action.getTitle({tabId}) === unregisteredMessage(origin)) await clearError(tabId);
+    if (await chrome.action.getBadgeText({tabId}) === "!") {
+      const title = await chrome.action.getTitle({tabId});
+      if (title === unregisteredMessage(origin) || (tab.incognito && title === privatePromptMessage)) await clearError(tabId);
+    }
   } catch { /* A badge failure must not undo a registered site. */ }
   try {
-    await chrome.scripting.executeScript({target: {tabId}, files: filesForOrigin(origin)});
+    await installPlayer(tabId, origin);
     return true;
   } catch { return false; }
 }
@@ -596,6 +673,30 @@ const siteChanges = typeof BroadcastChannel !== "undefined" ? new BroadcastChann
 // A short grace period also covers a worker woken by onAdded after grantStart.
 const managedGrants = new Map();
 const grantMessages = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("frameon-grants") : null;
+const grantKey = token => "frameon-grant-" + token;
+const rollbackKey = origin => "frameon-rollback-" + origin;
+async function restoreGrantIntents(onlyOrigin) {
+  const saved = await chrome.storage.session?.get(null).catch(() => null);
+  if (!saved) return;
+  for (const [name, intent] of Object.entries(saved)) {
+    if (!name.startsWith("frameon-grant-") || !intent?.token || name !== grantKey(intent.token)) continue;
+    if (onlyOrigin && intent.origin !== onlyOrigin) continue;
+    if (intent.expiresAt <= Date.now()) {
+      await chrome.storage.session.remove(name).catch(() => {});
+      onPermissionsAdded({origins: [intent.origin]});
+    } else {
+      onGrantMessage({data: {...intent, type: "grantStart"}});
+    }
+  }
+  if (!onlyOrigin) {
+    for (const [name, origin] of Object.entries(saved)) {
+      if (!name.startsWith("frameon-rollback-") || !origin || siteOrigin(origin) !== origin || name !== rollbackKey(origin)) continue;
+      const state = grantState(origin);
+      state.rollback = true;
+      settleGrant(origin, state);
+    }
+  }
+}
 function grantState(origin) {
   if (!managedGrants.has(origin)) managedGrants.set(origin, {tokens: new Map(), pending: false});
   return managedGrants.get(origin);
@@ -604,6 +705,16 @@ function settleGrant(origin, state) {
   clearTimeout(state.timer);
   state.timer = null;
   if (state.tokens.size) return;
+  if (state.rollback) {
+    // Serialized behind the last writer. A committed script always wins.
+    enqueue(async () => {
+      if (managedGrants.get(origin) !== state || state.tokens.size) return;
+      managedGrants.delete(origin);
+      await chrome.storage.session?.remove(rollbackKey(origin)).catch(() => {});
+      await rollbackGrant(origin, true);
+    });
+    return;
+  }
   if (!state.pending) {
     managedGrants.delete(origin);
     return;
@@ -621,10 +732,16 @@ function onGrantMessage({data}) {
     const state = grantState(origin);
     if (state.tokens.has(token)) return;
     // Bound abandoned transactions even if a renderer dies without pagehide.
-    const timeout = setTimeout(() => onGrantMessage({data: {type: "grantAbort", origin, token}}), 120000);
+    const remaining = data.expiresAt ? Math.max(0, data.expiresAt - Date.now()) : 120000;
+    const timeout = setTimeout(() => onGrantMessage({data: {type: "grantAbort", origin, token}}), remaining);
     state.tokens.set(token, timeout);
     settleGrant(origin, state);
+  } else if (type === "deferRollback") {
+    const state = grantState(origin);
+    state.rollback = true;
+    settleGrant(origin, state);
   } else if (type === "grantEnd" || type === "grantAbort") {
+    chrome.storage.session?.remove(grantKey(token)).catch(() => {});
     const state = managedGrants.get(origin);
     if (!state?.tokens.has(token)) {
       // The worker might have slept through grantStart.
@@ -657,6 +774,8 @@ async function applyToOpenTabs(origin) {
 
 async function acceptGrant(origin) {
   if (!origin || siteOrigin(origin) !== origin || managedGrants.has(origin)) return;
+  await restoreGrantIntents(origin);
+  if (managedGrants.has(origin)) return;
   let changed = false;
   try {
     if (!await chrome.permissions.contains({origins: [origin]})) return;
@@ -732,7 +851,7 @@ async function enableSite(origin, saved, oldOrigin) {
     const next = new Set(saved).add(origin);
     if (oldOrigin) next.delete(oldOrigin);
     await saveSites(next);
-    if (oldOrigin) await dropSite(oldOrigin);
+    if (oldOrigin) return await dropSite(oldOrigin);
   } catch (error) {
     if (!registered) await unregisterSite(origin).catch(() => {});
     if (oldOrigin) await saveSites(saved).catch(() => {});
@@ -742,6 +861,7 @@ async function enableSite(origin, saved, oldOrigin) {
 
 async function editSite({oldOrigin, newOrigin, newlyGranted, enabled}) {
   const origin = normalizeAddress(newOrigin);
+  let notice;
   if (origin === oldOrigin) throw new Error("변경된 내용이 없습니다.");
   try {
     const saved = await savedSites();
@@ -758,12 +878,13 @@ async function editSite({oldOrigin, newOrigin, newlyGranted, enabled}) {
       await saveSites(saved.add(origin));
       return "사이트 주소를 수정했습니다. 꺼짐 상태를 유지합니다.";
     }
-    await enableSite(origin, saved.add(oldOrigin), oldOrigin);
+    notice = await enableSite(origin, saved.add(oldOrigin), oldOrigin);
   } catch (error) {
     await rollbackGrant(origin, newlyGranted).catch(() => {});
     throw error;
   }
-  return await applyToOpenTabs(origin) ? "사이트를 수정했습니다." : "사이트를 수정했습니다. 페이지를 새로고침하면 적용됩니다.";
+  const message = await applyToOpenTabs(origin) ? "사이트를 수정했습니다." : "사이트를 수정했습니다. 페이지를 새로고침하면 적용됩니다.";
+  return message + notice;
 }
 
 async function addSite({action, origin, tabId, fromManage, newlyGranted}) {
@@ -801,29 +922,31 @@ async function disableSite({action, origin, tabId, fromList, fromManage}) {
   const registered = await siteRegistered(origin);
   if (!saved.has(origin) && !registered) throw new Error("이미 삭제된 사이트입니다.");
   if (action === "removeSite") {
+    let notice = "";
     saved.delete(origin);
     await saveSites(saved);
     try {
-      if (registered) await dropSite(origin);
+      if (registered) notice = await dropSite(origin);
       else if ((await chrome.permissions.getAll?.())?.origins?.includes(origin)) {
         // A site granted externally may still be waiting for registration.
-        await chrome.permissions.remove({origins: [origin]});
+        notice = await removeSiteAccess(origin);
       }
     } catch (error) {
       await saveSites(saved.add(origin));
       throw error;
     }
-    return "사이트를 삭제했습니다.";
+    return "사이트를 삭제했습니다." + notice;
   }
   if (!saved.has(origin)) await saveSites(saved.add(origin));
-  if (registered) await dropSite(origin);
-  return "사이트를 껐습니다.";
+  const notice = registered ? await dropSite(origin) : "";
+  return notice ? "영상 창 기능을 껐습니다." + notice : "사이트를 껐습니다.";
 }
 async function manageSite(msg) {
   const {action, tabId, fromManage} = msg;
-  if ((action === "editSite" && msg.enabled !== false) || action === "addSite" || (action === "setSiteEnabled" && msg.enabled)) {
+  if ((action === "editSite" && msg.enabled !== false) || action === "addSite" || (action === "setSiteEnabled" && msg.enabled) || action === "grantFailed") {
     // The explicit transaction now owns registration and any rollback.
     const target = action === "editSite" ? msg.newOrigin : msg.origin;
+    if (msg.grantToken) await chrome.storage.session?.remove(grantKey(msg.grantToken)).catch(() => {});
     const state = managedGrants.get(target);
     if (state) {
       if (state.tokens.has(msg.grantToken)) {
@@ -832,6 +955,10 @@ async function manageSite(msg) {
       }
       state.pending = false;
       settleGrant(target, state);
+    }
+    if (action === "grantFailed") {
+      await rollbackGrant(target, msg.newlyGranted);
+      return {ok: true};
     }
   }
   let message;
@@ -847,6 +974,7 @@ async function manageSite(msg) {
 chrome.permissions.onRemoved.addListener(() => enqueue(removeRevokedSites));
 
 enqueue(async () => {
+  await restoreGrantIntents();
   const session = await chrome.storage.session?.get("accessTab").catch(() => null);
   accessTab = session?.accessTab ?? null;
   await listRegisteredSites();

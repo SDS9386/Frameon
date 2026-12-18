@@ -1,6 +1,8 @@
 (() => {
+  if (globalThis.broadcastPlayer) return;
   const platforms = globalThis.broadcastPlatforms ??= {};
   platforms.soop = {
+    id: "soop",
     hosts: ["play.sooplive.com", "vod.sooplive.com"],
     route: location.hostname === "vod.sooplive.com" ? /^\/player\/\d+(?:\/|$)/ : /^\/[\w-]+(?:\/\d+)?\/?$/,
     fullscreenButton: "button.btn_fullScreen_mode",

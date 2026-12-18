@@ -41,7 +41,8 @@ async function run() {
   });
   try {
     const {id, worker} = await loadPlatforms(context, [
-      "www.youtube.com", "chzzk.naver.com", "vod.sooplive.com", "play.sooplive.com"
+      "www.youtube.com", "chzzk.naver.com", "vod.sooplive.com", "play.sooplive.com",
+      "m.youtube.com", "www.twitch.tv", "custom.example"
     ]);
     const page = await context.newPage();
     const devtools = await context.newCDPSession(page);
@@ -482,6 +483,13 @@ async function run() {
     await exitPopup();
     console.log("PASS content-visibility hidden is excluded while auto and offscreen remain eligible");
 
+    await setBody('<article id="contents" class="html5-video-player" style="display:contents"><video></video></article>');
+    await toggle();
+    await opened("#contents");
+    await exitPopup();
+    assert.equal(await page.locator("#contents").evaluate(el => el.style.display), "contents");
+    console.log("PASS display:contents player expands and restores its original display");
+
     await setBody('<style>.gone {visibility:hidden}</style><main><article class="html5-video-player">' +
       '<video id="first" data-video-id="v"></video><video id="second" data-video-id="v"></video></article></main>');
     await toggle();
@@ -492,14 +500,19 @@ async function run() {
     await exitPopup();
     console.log("PASS active visibility changes hand off hidden video and release a hidden ancestor");
 
-    for (const mode of ["replace", "late", "nested"]) {
+    for (const mode of ["replace", "late", "nested", "wrapped"]) {
       await setBody("<main>" + article("copy", "shadow") + "</main>");
       await toggle();
       await page.evaluate(mode => {
         const target = document.querySelector("article"), copy = target.cloneNode(true);
         const host = document.createElement("div");
         const attach = h => h.attachShadow({mode:"open"}).append(copy);
-        if (mode === "late") {
+        if (mode === "wrapped") {
+          const wrapper = document.createElement("section");
+          wrapper.append(host);
+          target.replaceWith(wrapper);
+          setTimeout(() => attach(host), 300);
+        } else if (mode === "late") {
           target.remove();
           setTimeout(() => {
             document.querySelector("main").append(host);
@@ -538,6 +551,20 @@ async function run() {
     await exitPopup();
     assert.deepEqual(await declarations(), originals);
     console.log("PASS variable shorthands and their priorities survive important inline layout");
+
+    for (const names of [["border-top", "border-right", "border-bottom", "border-left"],
+                         ["border-width", "border-style", "border-color"]]) {
+      await styled.evaluate((el, names) => {
+        el.style.cssText = "";
+        names.forEach((name, i) => el.style.setProperty(name, "var(--" + name + ")", i % 2 ? "" : "important"));
+      }, names);
+      await toggle();
+      await exitPopup();
+      assert.deepEqual(await styled.evaluate((el, names) => names.map(name =>
+        [el.style.getPropertyValue(name), el.style.getPropertyPriority(name)]), names),
+        names.map((name, i) => ["var(--" + name + ")", i % 2 ? "" : "important"]));
+    }
+    console.log("PASS individual border var() shorthands retain their values and priorities");
 
     await page.evaluate(() => history.replaceState({}, "", "/shorts/A"));
     await setBody('<main><ytd-reel-video-renderer is-active>' + article("oldReel","") +
@@ -665,6 +692,86 @@ async function run() {
     await exitPopup();
     console.log("PASS timeout on an unchanged watch route restores the previous video selection");
 
+    await startWatch();
+    await page.evaluate(() => {
+      history.pushState({}, "", "/watch?v=B");
+      document.querySelector("ytd-watch-flexy").remove();
+    });
+    await settle();
+    await afterTimeout(async () => {
+      await setBody(watchPlayer("B"));
+      await opened("#movie_player");
+    });
+    await page.evaluate(() => {
+      history.pushState({}, "", "/live/live1");
+      document.querySelector("ytd-watch-flexy").outerHTML =
+        '<ytd-watch-grid><div id="movie_player"><video></video></div></ytd-watch-grid>';
+    });
+    await opened("ytd-watch-grid #movie_player");
+    await exitPopup();
+    console.log("PASS slow destination after timeout and ID-less YouTube live layout remain eligible");
+
+    const waitForMainVideo = async (url, preview, main, selector) => {
+      await toggle();
+      await page.evaluate(async ({url, preview}) => {
+        history.pushState({}, "", url);
+        document.querySelector("main").replaceChildren();
+        document.querySelector("aside").innerHTML = preview;
+        const video = document.querySelector("aside video");
+        const canvas = document.createElement("canvas");
+        video.muted = true;
+        video.srcObject = canvas.captureStream(10);
+        canvas.getContext("2d").fillRect(0, 0, 20, 20);
+        await video.play();
+      }, {url, preview});
+      await settle();
+      assert.equal(await page.locator("aside :popover-open").count(), 0);
+      await page.locator("main").evaluate((el, html) => { el.innerHTML = html; }, main);
+      await opened(selector);
+      await page.evaluate(() => document.querySelector("aside video").srcObject.getTracks().forEach(t => t.stop()));
+      await exitPopup();
+    };
+    await page.evaluate(() => history.replaceState({}, "", "/shorts/S1"));
+    await setBody('<main><ytd-reel-video-renderer is-active>' + article("short", "") +
+      '</ytd-reel-video-renderer></main><aside></aside>');
+    await waitForMainVideo("/watch?v=W2", article("preview", ""),
+      watchPlayer("W2").replaceAll("ytd-watch-flexy", "ytd-watch-grid"), "#movie_player");
+    console.log("PASS ID-less Shorts to watch waits for the grid video ID over a playing preview");
+
+    await page.evaluate(() => history.replaceState({}, "", "/clip/clip-id"));
+    await setBody(watchPlayer("source-id"));
+    await page.locator("video").evaluate(el => { el.srcObject = new MediaStream(); });
+    await toggle();
+    await opened("#movie_player");
+    assert.equal(await evaluate("broadcastPlatforms.youtube.navigationId(new URL(location.href)) == null"), true);
+    const rejected = await worker.evaluate(id => chrome.tabs.sendMessage(id,
+      {action: "player", method: "stop", origin: "https://other.example/*"}), tab.id);
+    assert.deepEqual(rejected, {ok: false, message: "탭 주소가 바뀌었습니다. 다시 시도하세요."});
+    await opened("#movie_player");
+    await evaluate("globalThis.originalAdapter = broadcastPlatforms.youtube; 0");
+    await worker.evaluate(tabId => chrome.scripting.executeScript({
+      target: {tabId}, files: ["platforms/youtube.js", "player.js"]
+    }), tab.id);
+    assert.equal(await evaluate('originalAdapter === broadcastPlatforms.youtube && originalAdapter.id === "youtube"'), true);
+    await page.locator("video").evaluate(el => {
+      const ad = document.createElement("video");
+      ad.srcObject = new MediaStream();
+      el.replaceWith(ad);
+    });
+    await page.locator("#movie_player:popover-open").waitFor({state: "detached", timeout: 3000});
+    await exitPopup();
+    console.log("PASS clips use the source video ID, reject stale origins and isolate ads after reinjection");
+
+    // Simulate a frozen document that missed disableSite. Exercise the real
+    // resume reply without depending on Chrome's BFCache eviction policy.
+    await worker.evaluate(() => chrome.scripting.unregisterContentScripts({ids: [siteId("https://www.youtube.com/*")]}));
+    assert.equal(await evaluate("!!globalThis.broadcastPlayer"), true);
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted: true})));
+    await settle();
+    assert.equal(await evaluate("!!(globalThis.broadcastPlayer || globalThis.broadcastPlatforms)"), false);
+    await assert.rejects(worker.evaluate(id => chrome.tabs.sendMessage(id, {action: "player", method: "ready"}), tab.id));
+    console.log("PASS disabled site removes its globals and message listeners on persisted pageshow");
+
     const vod = '<div class="pzp pzp-pc--vod"><video class="webplayer-internal-video"></video>' +
       '<button class="pzp-pc-fullscreen-button">Full</button></div>';
     await context.route("https://chzzk.naver.com/**", r => r.fulfill({contentType: "text/html", body: "<main>" + vod + "</main>"}));
@@ -682,6 +789,11 @@ async function run() {
     await exitPopup();
     assert.equal(await page.locator(".pzp:popover-open").count(), 0);
     console.log("PASS CHZZK VOD quality source replacement and ambiguous primary players");
+
+    await page.evaluate(() => history.replaceState({}, "", "/live/ch1"));
+    await setBody('<main><div class="pzp"><video></video></div></main><aside></aside>');
+    await waitForMainVideo("/video/222", '<div class="pzp"><video></video></div>', vod, "main .pzp-pc--vod");
+    console.log("PASS CHZZK live to VOD waits for the primary video over a playing ad");
 
     const soop = '<article id="player"><video id="video"></video></article>';
     await context.route("https://*.sooplive.com/**", r => r.fulfill({contentType:"text/html",body:"<main>" + soop + "</main>"}));
@@ -720,6 +832,91 @@ async function run() {
       } else await assert.rejects(toggle, /플레이어를 찾지 못했습니다/);
     }
     console.log("PASS SOOP VOD subpath keeps its quality identity and only broadcast frames expand");
+
+    await context.route("https://**/*", r => r.fulfill({contentType: "text/html", body: "<main></main>"}));
+    await page.goto("https://m.youtube.com/shorts/active");
+    await setBody('<ytm-reel-video-renderer is-active="false">' + article("inactive", "other", 720) +
+      '</ytm-reel-video-renderer><ytm-reel-video-renderer is-active>' + article("mobile", "active", 180) +
+      '</ytm-reel-video-renderer>');
+    await toggle();
+    await opened("#mobile");
+    await exitPopup();
+    await page.evaluate(() => history.replaceState({}, "", "/watch?v=mobile"));
+    for (const attr of ['class="fullscreen-icon"', 'aria-label="Enter full screen"',
+                        'title="Exit fullscreen"', 'aria-label="Toggle fullscreen"', 'title="전체 화면 종료"']) {
+      await setBody('<article class="html5-video-player"><video></video><button ' + attr + '>Full</button></article>');
+      await toggle();
+      await page.locator("button").click();
+      await page.locator("body > div[popover]").waitFor({state: "detached", timeout: 3000});
+    }
+    console.log("PASS mobile Shorts prefer the active reel and mobile fullscreen controls restore the tab");
+
+    await page.goto("https://www.twitch.tv/videos/111");
+    await setBody('<main><div class="video-player"><video></video></div></main>');
+    await toggle();
+    await page.evaluate(() => {
+      history.pushState({}, "", "/videos/222");
+      document.querySelector(".video-player").outerHTML = '<div id="next" class="video-player"><video></video></div>';
+    });
+    await opened("#next");
+    await exitPopup();
+    console.log("PASS Twitch VOD replacement without DOM IDs remains eligible");
+
+    await page.goto("https://custom.example/lesson");
+    for (const attr of ['aria-label="Enter full screen"', 'role="button" title="Full screen"',
+                        'role="button" aria-label="전체화면"', 'role="button" title="전체 화면"']) {
+      const tag = attr.startsWith("role") ? "span" : "button";
+      await setBody('<section><video></video><' + tag + ' ' + attr +
+        ' onclick="this.dataset.clicked = 1">Full</' + tag + '></section>');
+      const button = page.locator(tag);
+      await button.click();
+      assert.equal(await button.getAttribute("data-clicked"), "1");
+      await toggle();
+      await opened("section");
+      await exitPopup();
+    }
+    for (const slotted of [false, true]) {
+      await setBody('<main><div id="host"></div></main>');
+      await page.locator("#host").evaluate((host, slotted) => {
+        if (slotted) host.innerHTML = '<video slot="media"></video>';
+        host.attachShadow({mode: "open"}).innerHTML =
+          (slotted ? '<div><slot name="media"></slot></div>' : "<video></video>") +
+          '<button title="Full screen">Full</button>';
+      }, slotted);
+      await toggle();
+      await opened("#host");
+      await exitPopup();
+    }
+    for (const tag of ["header", "nav", "aside", "footer"]) {
+      await setBody('<div id="app"><article><video></video></article><' + tag +
+        '><button aria-label="Toggle fullscreen navigation"></button></' + tag + '></div>');
+      await assert.rejects(toggle, /플레이어를 찾지 못했습니다/);
+    }
+    console.log("PASS custom button labels, normal tab clicks, direct and slotted shadow media and app landmarks");
+
+    for (const url of ["youtube.com/embed/v1", "www.youtube-nocookie.com/embed/v2", "chzzk.naver.com/embed/live/abc",
+      "tv.naver.com/embed/123", "player.twitch.tv/?channel=abc", "clips.twitch.tv/embed?clip=abc",
+      "play.sooplive.com/channel/123", "vod.sooplive.com/player/123", "player.vimeo.com/video/123"]) {
+      await setBody('<iframe src="https://' + url + '"></iframe>');
+      await toggle();
+      await opened("iframe");
+      await exitPopup();
+    }
+    const unrelated = ["youtube.com.evil.example/embed/v", "example.test/?to=https://youtube.com/embed/v",
+      "www.youtube.com/watch?v=v", "tv.naver.com/static?next=/embed/v", "player.twitch.tv/login",
+      "clips.twitch.tv/embedded", "play.sooplive.com/login/callback", "vod.sooplive.com/player/text",
+      "player.vimeo.com/video/123/settings"];
+    await setBody(unrelated.map(url => '<iframe src="https://' + url + '"></iframe>').join(""));
+    await assert.rejects(toggle, /플레이어를 찾지 못했습니다/);
+    console.log("PASS custom embeds require a supported player hostname and path");
+
+    await setBody('<iframe data-video-id="container" src="https://player.vimeo.com/video/123"></iframe>');
+    await toggle();
+    await opened("iframe");
+    await page.locator("iframe").evaluate(el => { el.src = "https://player.vimeo.com/video/456"; });
+    await page.locator("iframe:popover-open").waitFor({state: "detached", timeout: 3000});
+    await exitPopup();
+    console.log("PASS reused custom iframe releases a changed src even with a stable container ID");
   } finally {
     await context.close();
   }

@@ -1,6 +1,8 @@
 (() => {
+  if (globalThis.broadcastPlayer) return;
   const platforms = globalThis.broadcastPlatforms ??= {};
   platforms.chzzk = {
+    id: "chzzk",
     hosts: ["chzzk.naver.com"],
     route: /^\/(live|video|clips|embed)\//,
     fullscreenButton: ".pzp-pc-fullscreen-button, [class*=\"fullscreen-button\"], [class*=\"fullscreen_button\"]",

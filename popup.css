@@ -50,6 +50,7 @@ body.manage-page {
 #manage input::placeholder { color: #aba7b2; }
 #manage #add-site { padding: 10px 20px; border-color: transparent; }
 #manage #address-note { font-size: 13px; }
+#manage #retry-load { margin-top: 12px; }
 #manage-count { font-size: 13px; color: #ffb19a; background: #463338; padding: 2px 9px; border-radius: 14px; }
 #site-list li { border-top: 1px solid #42404a; padding: 14px 0; }
 #site-list li:last-child { padding-bottom: 0; }

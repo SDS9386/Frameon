@@ -13,11 +13,15 @@ let managing = false;
 let shortcut;
 let refreshVersion = 0;
 let refreshAfterChange = false;
+let targetGone = false;
 
 const grantChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("frameon-grants") : null;
 let requesting;
 if (grantChannel) window.addEventListener("pagehide", () => {
-  if (requesting) grantChannel.postMessage({...requesting, type: "grantAbort"});
+  if (requesting) {
+    chrome.storage.session?.remove("frameon-grant-" + requesting.token).catch(() => {});
+    grantChannel.postMessage({...requesting, type: "grantAbort"});
+  }
   requesting = null;
 });
 
@@ -76,7 +80,7 @@ function showSite(result, refresh = false) {
     return;
   }
   if (site.active !== undefined) toggle.textContent = site.active ? "일반 탭으로 복구" : "영상 창 열기";
-  $("#host").textContent = site.host || "현재 페이지";
+  $("#host").textContent = site.origin?.slice(0, -2) || site.host || "현재 페이지";
   siteButton.textContent = !site.origin ? "이 페이지는 등록할 수 없어요" : site.registered ? "이 사이트 끄기"
     : site.sites.some(s => s.origin === site.origin) ? "이 사이트 켜기" : "이 사이트 추가";
 }
@@ -135,6 +139,7 @@ function renderList(refresh = false) {
       continue;
     }
     const row = list.appendChild(document.createElement("li"));
+    row.dataset.origin = origin;
     const actions = document.createElement("div");
     const button = (label, name, onClick) => {
       const button = actions.appendChild(document.createElement("button"));
@@ -162,14 +167,14 @@ function renderList(refresh = false) {
       control.addEventListener("change", () => {
         // Keep the committed state until Chrome accepts the change.
         control.checked = enabled;
-        changeSite({action: "setSiteEnabled", origin, enabled: !enabled, newlyGranted: !enabled && needsGrant(origin)});
+        changeSite({action: "setSiteEnabled", origin, enabled: !enabled, newlyGranted: !enabled && needsGrant(origin)}, false, control);
       });
       const address = row.appendChild(document.createElement("div"));
       address.className = "site-address";
       address.appendChild(document.createElement("p")).textContent = display;
       if (optimized) address.appendChild(document.createElement("span")).textContent = "전용 최적화";
       button("수정", "edit", () => editRow(origin));
-      button("삭제", "delete", () => changeSite({action: "removeSite", origin, fromList: true}));
+      button("삭제", "delete", event => changeSite({action: "removeSite", origin, fromList: true}, false, event.currentTarget));
     }
     row.appendChild(actions);
   }
@@ -210,28 +215,60 @@ async function sendChange(msg) {
   } catch (error) {
     // The worker may have committed the registration before its reply was lost.
     const origin = msg.newOrigin || msg.origin;
-    if (msg.newlyGranted && origin) {
-      const scripts = await chrome.scripting.getRegisteredContentScripts().catch(() => null);
-      if (scripts && !scripts.some(script => script.matches?.includes(origin))) {
-        await chrome.permissions.remove({origins: [origin]}).catch(() => {});
-      }
+    if (msg.grantToken || msg.newlyGranted) {
+      await cancelWrite(origin, msg);
     }
     throw error;
   }
 }
 
-async function changeSite(msg, open = false) {
+async function cancelWrite(origin, {grantToken, newlyGranted}) {
+  // A lost reply can mean that another editor is still using this grant.
+  const result = await chrome.runtime.sendMessage({action: "grantFailed", origin, grantToken, newlyGranted}).catch(() => null);
+  if (result?.ok || !newlyGranted) return;
+  if (chrome.storage.session) {
+    const saved = await chrome.storage.session.get(null).catch(() => null);
+    if (!saved) return;
+    if (Object.entries(saved).some(([key, item]) => key.startsWith("frameon-grant-") &&
+      item?.origin === origin && item.token !== grantToken && item.expiresAt > Date.now())) {
+      // Both the write and its recovery message failed. Leave ownership for
+      // the remaining writer, including a worker that wakes up later.
+      await chrome.storage.session.set({["frameon-rollback-" + origin]: origin}).catch(() => {});
+      grantChannel?.postMessage({type: "deferRollback", token: grantToken, origin});
+      return;
+    }
+  }
+  const scripts = await chrome.scripting.getRegisteredContentScripts().catch(() => null);
+  if (!scripts || scripts.some(script => script.matches?.includes(origin))) return;
+  await chrome.permissions.remove({origins: [origin]}).catch(() => {});
+}
+
+function restoreListFocus(origin, index) {
+  if (!document.hasFocus() || document.activeElement !== document.body) return;
+  const rows = [...list.children].filter(row => row.dataset.origin);
+  const row = rows.find(item => item.dataset.origin === origin) || rows[Math.min(index, rows.length - 1)];
+  const control = row?.querySelector("input") || addInput;
+  control.focus({preventScroll: true});
+  control.scrollIntoView({block: "nearest"});
+}
+
+async function changeSite(msg, open = false, source) {
   if (busy) return;
+  const focusIndex = source && document.activeElement === source ? site.sites.findIndex(s => s.origin === msg.origin) : -1;
   setBusy(true);
   status.textContent = "";
   const origin = msg.newOrigin || msg.origin;
   const requestAccess = msg.action !== "removeSite" && msg.enabled !== false;
-  const grant = grantChannel && requestAccess ? {origin, token: crypto.randomUUID()} : null;
+  const grant = grantChannel && requestAccess ? {origin, token: crypto.randomUUID(), expiresAt: Date.now() + 120000,
+    oldOrigin: msg.oldOrigin, newOrigin: msg.newOrigin} : null;
+  let intent;
   let approved = false;
   try {
     // Keep the request in the click/Enter handler's synchronous call stack.
     if (grant) {
       requesting = grant;
+      // Start persisting synchronously. Waiting here would lose the user gesture.
+      intent = chrome.storage.session?.set({["frameon-grant-" + grant.token]: grant}).catch(() => {});
       grantChannel.postMessage({...grant, type: "grantStart"});
     }
     if (requestAccess && !await chrome.permissions.request({origins: [origin]})) {
@@ -242,8 +279,13 @@ async function changeSite(msg, open = false) {
       }
       return;
     }
+    await intent;
     requesting = null;
     approved = msg.newlyGranted;
+    if (targetGone) {
+      await cancelWrite(origin, {...msg, grantToken: grant?.token});
+      return;
+    }
     const result = await sendChange(grant ? {...msg, grantToken: grant.token} : msg);
     if (!result.ok) throw new Error(result.message);
     showSite(result, managing && !!editing && msg.action !== "editSite");
@@ -262,8 +304,14 @@ async function changeSite(msg, open = false) {
     status.textContent = error.message;
   } finally {
     requesting = null;
-    if (grant) grantChannel.postMessage({...grant, type: "grantEnd", approved});
+    if (grant) {
+      await intent;
+      chrome.storage.session?.remove("frameon-grant-" + grant.token).catch(() => {});
+      grantChannel.postMessage({...grant, type: "grantEnd", approved});
+    }
     setBusy(false);
+    if (targetGone) window.close();
+    if (focusIndex !== -1) restoreListFocus(origin, focusIndex);
     if (refreshAfterChange) {
       refreshAfterChange = false;
       refreshManagement();
@@ -271,9 +319,13 @@ async function changeSite(msg, open = false) {
   }
 }
 
-siteButton.addEventListener("click", () => changeSite({action: site.registered ? "setSiteEnabled" : "addSite", enabled: !site.registered,
-  origin: site.origin, newlyGranted: !site.registered && !site.granted}));
-$("#confirm").addEventListener("click", () => changeSite({action: "addSite", origin: site.origin, newlyGranted: !site.granted}, true));
+function changeCurrentSite(open) {
+  const saved = site.sites.some(s => s.origin === site.origin);
+  return changeSite({action: saved || site.registered ? "setSiteEnabled" : "addSite", enabled: !site.registered,
+    origin: site.origin, newlyGranted: !site.registered && !site.granted}, open);
+}
+siteButton.addEventListener("click", () => changeCurrentSite(false));
+$("#confirm").addEventListener("click", () => changeCurrentSite(true));
 $("#cancel").addEventListener("click", () => window.close());
 $("#close").addEventListener("click", () => window.close());
 document.addEventListener("keydown", event => {
@@ -321,14 +373,21 @@ async function refreshManagement() {
     return;
   }
   const version = ++refreshVersion;
+  const retry = $("#retry-load");
+  retry.disabled = true;
   try {
     const result = await chrome.runtime.sendMessage({action: "siteStatus", fromManage: true});
     if (version !== refreshVersion) return;
     if (!result.ok) throw new Error(result.message);
+    if (!retry.hidden) status.textContent = "";
+    retry.hidden = true;
     showSite(result, true);
     setBusy(false);
   } catch (error) {
-    if (version === refreshVersion) status.textContent = error.message;
+    if (version === refreshVersion) {
+      status.textContent = error.message;
+      if (!site) retry.hidden = retry.disabled = false;
+    }
   }
 }
 
@@ -338,6 +397,7 @@ async function loadManagement() {
   document.body.classList.add("manage-page");
   $("h1").appendChild(document.createElement("span")).textContent = "사이트 관리";
   $("#manage").hidden = false;
+  $("#retry-load").addEventListener("click", refreshManagement);
   const access = $("#open-site-access");
   access.addEventListener("click", async () => {
     access.disabled = true;
@@ -362,6 +422,30 @@ async function loadManagement() {
   const changes = new BroadcastChannel("frameon-sites");
   changes.onmessage = refreshManagement;
   await refreshManagement();
+}
+
+// The standalone prompt may outlive both its target and the service worker.
+async function watchPromptTarget() {
+  let address;
+  const dismiss = () => {
+    targetGone = true;
+    registration.hidden = true;
+    if (!busy) window.close();
+  };
+  const check = async () => {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab?.url || tab.incognito || (address && tab.url !== address)) return dismiss();
+    try {
+      if (normalizeAddress(tab.url) !== site.origin) return dismiss();
+    } catch { return dismiss(); }
+    address = tab.url;
+  };
+  chrome.tabs.onRemoved.addListener(id => { if (id === tabId) dismiss(); });
+  chrome.tabs.onUpdated.addListener((id, change) => {
+    if (id === tabId && (change.url || change.status === "complete")) check();
+  });
+  window.addEventListener("focus", check);
+  await check();
 }
 
 async function load() {
@@ -395,11 +479,13 @@ async function load() {
   if (standalone) {
     if (!site.origin || site.origin !== params.get("origin")) return endPrompt("탭 주소가 바뀌었습니다. 대상 탭에서 다시 시도하세요.");
     if (site.registered) return endPrompt("이미 등록된 사이트입니다. 대상 탭에서 영상 창을 여세요.");
+    await watchPromptTarget();
+    if (targetGone) return;
   }
   if (standalone || (!site.registered && site.prompt?.tabId === tabId && site.prompt.origin === site.origin)) {
     $("#menu").hidden = true;
     status.textContent = "";
-    $("#prompt-host").textContent = site.host;
+    $("#prompt-host").textContent = site.origin.slice(0, -2);
     if (site.sites.some(s => s.origin === site.origin && !s.enabled)) {
       $("#question").replaceChildren($("#prompt-host"), "의 영상 창 기능이 꺼져 있습니다. 다시 켜고 영상 창을 열까요?");
       $("#confirm").textContent = "켜고 영상 창 열기";

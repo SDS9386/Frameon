@@ -7,6 +7,7 @@
   let selection = null;
   let pendingNavigation = null;
   const pendingShadowHosts = new Map();
+  const maxShadowHosts = 200;
   let shadowTimer;
   let discovery = null;
   let needsDiscovery = true;
@@ -72,8 +73,8 @@
     return !rect.width || !rect.height;
   }
   function isVisible(el) {
-    return el.ownerDocument.defaultView?.getComputedStyle(el).visibility === "visible" &&
-      el.checkVisibility?.() !== false;
+    const style = el.ownerDocument.defaultView?.getComputedStyle(el);
+    return style?.visibility === "visible" && (style.display === "contents" || el.checkVisibility?.() !== false);
   }
   function isOpaque(media) {
     for (let el = media; el; el = composedParent(el)) {
@@ -197,11 +198,11 @@
     const old = selection.key;
     const next = identity(candidate);
     if (old.contentId && next.contentId && old.contentId !== next.contentId) return false;
-    const sameId = old.contentId && old.contentId === next.contentId;
-    const youtube = platform === globalThis.broadcastPlatforms.youtube;
-    if (sameId && !youtube) return true;
     // An embedded player can navigate to a different broadcast in the same frame.
     if (candidate.media.localName === "iframe") return !!old.source && old.source === next.source;
+    const sameId = old.contentId && old.contentId === next.contentId;
+    const youtube = platform.id === "youtube";
+    if (sameId && !youtube) return true;
     // Quality controls may change the source of the exact same video element.
     // A replacement player/media pair must still pass an identity check.
     if (candidate.media === selection.best.media && candidate.player === selection.best.player &&
@@ -270,13 +271,18 @@
       pendingNavigation = null;
       return chooseTarget(result);
     }
-    if (expectedId && old.contentId) {
-      // A new active Shorts reel may have no ID. Never accept an unrelated
-      // playing preview or a reel whose explicit ID conflicts with the URL.
-      const reel = result.candidates.find(c => c.activeReel && !sameNodes(c) && !identity(c).contentId);
-      if (!reel) return result.candidates.find(sameNodes) || null;
+    if (expectedId && platform.contentId) {
+      // Even an ID-less origin can lead to a known VOD. Allow only explicit
+      // ID-less layouts as fallbacks, never a preview with a conflicting ID.
+      const fallback = result.candidates.find(c => {
+        if (c.activeReel) return !sameNodes(c) && !identity(c).contentId;
+        if (previous.otherPlayers.has(c.player) || !platform.allowsIdlessPlayer?.(c.player)) return false;
+        const next = identity(c);
+        return !next.contentId && !unchanged(c, next);
+      });
+      if (!fallback) return result.candidates.find(sameNodes) || null;
       pendingNavigation = null;
-      return reel;
+      return fallback;
     }
     const candidate = result.candidates.find(c => c.activeReel || !previous.otherPlayers.has(c.player) ||
       (location.pathname.startsWith("/shorts/") && c.media.paused === false));
@@ -371,7 +377,8 @@
   // CSSOM reports empty longhand values for a shorthand awaiting var() substitution.
   function variableShorthands(style, values) {
     const saved = [];
-    for (const name of ["margin", "padding", "border", "inset", "background", "overflow"]) {
+    for (const name of ["margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left",
+      "border-width", "border-style", "border-color", "inset", "background", "overflow"]) {
       const value = style.getPropertyValue(name);
       if (!/var\(/i.test(value)) continue;
       const parts = Object.keys(longhands({[name]: "initial"}));
@@ -587,8 +594,13 @@
     const now = performance.now();
     const expired = pendingNavigation && now >= pendingNavigation.expiresAt;
     if (expired) {
-      // Only a timeout on the same route should restore the previous selection.
-      selection = url === pageURL ? pendingNavigation.previous : null;
+      // The destination may still be loading after its previous player left.
+      const {previous, fromURL} = pendingNavigation;
+      const {best} = previous;
+      const stillShowing = discovery?.best?.player === best.player && targetConnected(best) &&
+        [best.media, best.player, ...best.enclosing].every(isVisible) &&
+        !isCollapsed(best.media) && !best.enclosing.some(isCollapsed);
+      selection = url === pageURL && (url === fromURL || stillShowing) ? previous : null;
       pendingNavigation = null;
       needsDiscovery = true;
     }
@@ -696,9 +708,18 @@
   // encountered hosts, for a bounded time while there is no selected player.
   function waitForShadow(host) {
     if (!active || !host?.isConnected || host.shadowRoot || pendingShadowHosts.has(host) ||
-        host.nodeType !== Node.ELEMENT_NODE || pendingShadowHosts.size >= 200) return;
+        host.nodeType !== Node.ELEMENT_NODE || pendingShadowHosts.size >= maxShadowHosts) return;
     pendingShadowHosts.set(host, performance.now() + 850);
     if (!discovery?.best) startShadowChecks();
+  }
+  function waitForShadowTree(root) {
+    if (!root.isConnected || pendingShadowHosts.size >= maxShadowHosts) return;
+    const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let el = root.nodeType === Node.ELEMENT_NODE ? root : walker.nextNode();
+    for (let i = 0; el && i < maxShadowHosts && pendingShadowHosts.size < maxShadowHosts; i++) {
+      waitForShadow(el);
+      el = walker.nextNode();
+    }
   }
   function startShadowChecks() {
     if (shadowTimer || !pendingShadowHosts.size) return;
@@ -756,7 +777,7 @@
 
   function matchesPlayerContainer(el) {
     return el.matches(platform.players.join(",")) ||
-      (platform === globalThis.broadcastPlatforms.custom && !!el.querySelector("video"));
+      (platform.id === "custom" && !!el.querySelector("video"));
   }
 
   function onChanges(changes) {
@@ -766,7 +787,7 @@
       if (change.type !== "childList") continue;
       for (const node of change.addedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        if (detached) waitForShadow(node);
+        if (detached) waitForShadowTree(node);
         if (node.hasAttribute(stamp)) cleanCopy(node);
         if (node.childElementCount) for (const child of node.querySelectorAll("[" + stamp + "]")) cleanCopy(child);
       }
@@ -849,8 +870,7 @@
       // A newly discovered shadow can itself contain a not-yet-upgraded host.
       for (const root of result.roots) {
         if (!root.host || observers.has(root)) continue;
-        const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-        while (pendingShadowHosts.size < 200 && walker.nextNode()) waitForShadow(walker.currentNode);
+        waitForShadowTree(root);
       }
       startShadowChecks();
       for (const target of result.hiddenSizes || []) waitingSizes.observe(target);
@@ -936,7 +956,9 @@
   // has been unregistered. Ask the worker to restart this document only.
   window.addEventListener("pageshow", event => {
     if (event.persisted && !active && chrome.runtime.id) {
-      chrome.runtime.sendMessage({action: "resume"}).catch(() => {});
+      chrome.runtime.sendMessage({action: "resume"}).then(response => {
+        if (response?.disabled === true) disableSite();
+      }).catch(() => {});
     }
   }, {signal: lifetime.signal});
   function handlePopupClick(event) {
@@ -944,7 +966,7 @@
         event.target?.ownerDocument?.fullscreenElement) return;
     const button = event.composedPath().find(el => el?.nodeType === Node.ELEMENT_NODE && (
       el.matches(platform.fullscreenButton) ||
-      (el.matches('button,[role="button"]') && /^(전체\s*화면|full\s*screen)(?:$|\s*[(（]|\s+(?:모드|보기|전환))/i.test(
+      (el.matches('button,[role="button"]') && /^(?:전체\s*화면|(?:(?:enter|exit|toggle)\s+)?full\s*screen)(?:$|\s*[(（]|\s+(?:모드|보기|전환|종료))/i.test(
         el.getAttribute("aria-label") || el.title || ""))
     ));
     if (!button) return;
@@ -954,6 +976,10 @@
   }
   function onPlayerMessage(msg, sender, respond) {
     if (msg.action !== "player" || sender.id !== chrome.runtime.id) return;
+    if ("origin" in msg && msg.origin !== siteOrigin) {
+      respond({ok: false, message: "탭 주소가 바뀌었습니다. 다시 시도하세요."});
+      return;
+    }
     try {
       if (msg.method === "probe") globalThis.broadcastPlayer.probe();
       else if (msg.method === "open" || msg.method === "start") {
@@ -965,14 +991,18 @@
     } catch (error) { respond({ok: false, message: error.message}); }
   }
   const siteOrigin = location.protocol + "//" + location.hostname + "/*";
-  function onRemove(msg, sender, respond) {
-    if (sender.id !== chrome.runtime.id || msg.action !== "disableSite" || msg.origin !== siteOrigin) return;
+  function disableSite() {
+    if (lifetime.signal.aborted) return;
     stop();
     lifetime.abort();
     chrome.runtime.onMessage.removeListener(onPlayerMessage);
     chrome.runtime.onMessage.removeListener(onRemove);
     delete globalThis.broadcastPlatforms;
     delete globalThis.broadcastPlayer;
+  }
+  function onRemove(msg, sender, respond) {
+    if (sender.id !== chrome.runtime.id || msg.action !== "disableSite" || msg.origin !== siteOrigin) return;
+    disableSite();
     respond({disabled: true});
   }
   chrome.runtime.onMessage.addListener(onPlayerMessage);

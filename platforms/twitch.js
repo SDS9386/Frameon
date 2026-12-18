@@ -1,6 +1,8 @@
 (() => {
+  if (globalThis.broadcastPlayer) return;
   const platforms = globalThis.broadcastPlatforms ??= {};
   platforms.twitch = {
+    id: "twitch",
     hosts: ["www.twitch.tv", "twitch.tv", "player.twitch.tv", "clips.twitch.tv"],
     route: /^\//,
     fullscreenButton: "[data-a-target=\"player-fullscreen-button\"]",
