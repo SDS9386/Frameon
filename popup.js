@@ -63,6 +63,7 @@ function setBusy(value) {
   $("#open-manage").disabled = value;
   $("#add-site").disabled = addInput.disabled = value;
   toggle.disabled = value;
+  $("#fit-aspect").disabled = $("#fullscreen").disabled = value;
   siteButton.disabled = value || !site?.origin;
   $("#confirm").disabled = $("#cancel").disabled = value;
   for (const control of list.querySelectorAll("button, input")) control.disabled = value;
@@ -79,7 +80,7 @@ function showSite(result, refresh = false) {
     renderList(refresh);
     return;
   }
-  if (site.active !== undefined) toggle.textContent = site.active ? "일반 탭으로 복구" : "영상 창 열기";
+  if (site.active !== undefined) showWindowActions(site.active);
   $("#host").textContent = site.origin?.slice(0, -2) || site.host || "현재 페이지";
   siteButton.textContent = !site.origin ? "이 페이지는 등록할 수 없어요" : site.registered ? "이 사이트 끄기"
     : site.sites.some(s => s.origin === site.origin) ? "이 사이트 켜기" : "이 사이트 추가";
@@ -336,22 +337,30 @@ document.addEventListener("keydown", event => {
   else window.close();
 });
 
+function showWindowActions(active, fullscreen) {
+  toggle.textContent = active ? "일반 탭으로 복구" : "영상 창 열기";
+  $("#window-actions").hidden = !active;
+  if (fullscreen !== undefined) $("#fullscreen").textContent = fullscreen ? "전체화면 해제" : "전체화면 (상단 바 숨김)";
+}
 function showToggle(result) {
   if (!result.ok) throw new Error(result.message);
-  toggle.textContent = result.active ? "일반 탭으로 복구" : "영상 창 열기";
+  showWindowActions(result.active, result.fullscreen);
   status.textContent = result.message || "";
 }
-toggle.addEventListener("click", async () => {
+async function windowAction(action) {
   if (busy) return;
   setBusy(true);
   try {
-    showToggle(await chrome.runtime.sendMessage({action: "toggle", tabId}));
+    showToggle(await chrome.runtime.sendMessage({action, tabId}));
   } catch (error) {
     status.textContent = error.message;
   } finally {
     setBusy(false);
   }
-});
+}
+toggle.addEventListener("click", () => windowAction("toggle"));
+$("#fit-aspect").addEventListener("click", () => windowAction("fitAspect"));
+$("#fullscreen").addEventListener("click", () => windowAction("toggleFullscreen"));
 
 $("#open-manage").addEventListener("click", async () => {
   if (busy) return;
@@ -391,12 +400,41 @@ async function refreshManagement() {
   }
 }
 
+async function loadDisplaySettings() {
+  const defaults = {"auto-fit-aspect": true, "hide-top-hint": false};
+  const keys = Object.keys(defaults);
+  const update = (key, value) => {
+    $("#" + key).checked = typeof value === "boolean" ? value : defaults[key];
+  };
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area !== "local") return;
+    for (const key of keys) if (changes[key]) update(key, changes[key].newValue);
+  });
+  const saved = await chrome.storage.local.get(defaults);
+  for (const key of keys) {
+    const input = $("#" + key);
+    update(key, saved[key]);
+    input.disabled = false;
+    input.addEventListener("change", async () => {
+      const value = input.checked;
+      try {
+        await chrome.storage.local.set({[key]: value});
+      } catch {
+        const current = await chrome.storage.local.get(key).catch(() => ({[key]: !value}));
+        update(key, current[key]);
+        status.textContent = "영상 창 표시 설정을 저장할 수 없습니다.";
+      }
+    });
+  }
+}
+
 async function loadManagement() {
   managing = true;
   document.title = "프레임온 · 사이트 관리";
   document.body.classList.add("manage-page");
   $("h1").appendChild(document.createElement("span")).textContent = "사이트 관리";
   $("#manage").hidden = false;
+  loadDisplaySettings().catch(() => { status.textContent = "영상 창 표시 설정을 불러올 수 없습니다."; });
   $("#retry-load").addEventListener("click", refreshManagement);
   const access = $("#open-site-access");
   access.addEventListener("click", async () => {

@@ -116,6 +116,8 @@ async function exerciseSiteSync() {
     const scripts = new Map(), attempts = [], removed = [];
     const grants = [fail, ...ignored, valid];
     const data = {"window-tab-1": {tabId: 1, popup: 2}, "saved-sites": [stale, stale, "https://*/*", null]};
+    data["auto-fit-aspect"] = false;
+    data["hide-top-hint"] = true;
     let listener, added, revoked, receive;
     const event = {addListener() {}};
     const chrome = {
@@ -148,6 +150,8 @@ async function exerciseSiteSync() {
     assert.deepEqual(attempts, [stale, fail, valid]);
     assert.deepEqual([...scripts.values()].map(s => s.matches[0]), [valid]);
     assert.deepEqual(removed, ["window-tab-1"]);
+    assert.deepEqual([data["auto-fit-aspect"], data["hide-top-hint"]], [false, true]);
+    console.log("PASS " + name + " preserves display preferences");
     assert.deepEqual([...data["saved-sites"]], [stale, fail, valid].sort());
     assert.deepEqual(Array.from((await worker.siteStatus({})).sites, s => [s.origin, s.enabled]),
       [[stale, false], [valid, true], [fail, false]]);
@@ -688,7 +692,8 @@ async function exerciseSites() {
       }
       assert.equal(await manager.locator("#platforms").count(), 0);
       assert.match(await manager.locator(".site-access").innerText(), /YouTube·치지직·Twitch·숲TV.*전용 최적화/);
-      assert.equal(await manager.getByRole("switch").count(), 0);
+      assert.equal(await manager.locator("#site-list").getByRole("switch").count(), 0);
+      assert.equal(await manager.locator("#display-settings").getByRole("switch").count(), 2);
       assert.equal(await manager.locator("#manage-count").textContent(), "0개");
       assert.match(await manager.locator("#site-list").textContent(), /아직 등록한 사이트/);
       assert.equal(await manager.locator("#site-list kbd").textContent(),
@@ -766,7 +771,7 @@ async function exerciseSites() {
     assert.deepEqual((await state()).active, [a.id]);
     await setGrants([]);
     await worker.evaluate(() => enqueue(removeRevokedSites));
-    await changes.locator('[role="switch"]:not(:checked)').waitFor();
+    await changes.locator('#site-list [role="switch"]:not(:checked)').waitFor();
     assert.deepEqual((await state()).saved, [custom]);
     assert.deepEqual((await state()).sites, []);
     assert.deepEqual((await state()).active, []);
@@ -818,7 +823,7 @@ async function exerciseSites() {
       return [win.type, ...result, ready?.customOrigin ?? null];
     }, tabId);
     const flip = async page => {
-      await click(page, '[role="switch"]');
+      await click(page, '#site-list [role="switch"]');
       await idle(page);
     };
     const confirmShortcut = async target => {
@@ -831,7 +836,7 @@ async function exerciseSites() {
     await confirmShortcut(youtube.id);
     assert.deepEqual(await inspect(youtube.id), ["popup", true, ["youtube"], yt]);
     let switches = await manage(youtube.id);
-    assert.equal(await switches.getByRole("switch").isChecked(), true);
+    assert.equal(await switches.locator("#site-list").getByRole("switch").isChecked(), true);
     assert.equal(await switches.getByText("전용 최적화", {exact: true}).count(), 1);
     await fits(switches);
     await flip(switches);
@@ -841,7 +846,7 @@ async function exerciseSites() {
     assert.deepEqual((await state()).grants, []);
     await checkToolbar(youtube.id, "이 사이트 켜기", 1);
     await confirmShortcut(youtube.id);
-    await switches.locator('[role="switch"]:checked').waitFor();
+    await switches.locator('#site-list [role="switch"]:checked').waitFor();
     assert.deepEqual(await inspect(youtube.id), ["popup", true, ["youtube"], yt]);
     const toolbarOff = await popup(youtube.id);
     assert.equal(await toolbarOff.locator("#site").textContent(), "이 사이트 끄기");
@@ -849,7 +854,7 @@ async function exerciseSites() {
     await idle(toolbarOff);
     assert.deepEqual(await toolbarOff.evaluate(() => requests), []);
     assert.deepEqual(await inspect(youtube.id), off);
-    await switches.locator('[role="switch"]:not(:checked)').waitFor();
+    await switches.locator('#site-list [role="switch"]:not(:checked)').waitFor();
     await toolbarOff.close();
     console.log("PASS shortcut enables new and OFF YouTube, both switches restore the video and clear the isolated world");
 
@@ -868,7 +873,7 @@ async function exerciseSites() {
     assert.deepEqual(await switches.evaluate(() => requests), []);
     assert.deepEqual((await state()).saved, [chzzk]);
     assert.deepEqual((await state()).grants, []);
-    assert.equal(await switches.getByRole("switch").isChecked(), false);
+    assert.equal(await switches.locator("#site-list").getByRole("switch").isChecked(), false);
     await switches.close();
     console.log("PASS OFF edit rejects a pending Chrome grant and changes only the address without requesting access");
     for (const mode of ["deny", "reject", "existing", "disconnect"]) {
@@ -878,7 +883,7 @@ async function exerciseSites() {
       switches = await manage(ch.id, mode);
       await flip(switches);
       assert.deepEqual(await switches.evaluate(() => requests), [{origin: chzzk, sync: true}]);
-      assert.equal(await switches.getByRole("switch").isChecked(), false);
+      assert.equal(await switches.locator("#site-list").getByRole("switch").isChecked(), false);
       assert.deepEqual((await state()).saved, [chzzk]);
       assert.deepEqual((await state()).sites, []);
       assert.deepEqual((await state()).grants, before);
@@ -894,12 +899,12 @@ async function exerciseSites() {
     assert.deepEqual(await inspect(ch.id), ["popup", true, ["chzzk"], chzzk]);
     await setGrants([]);
     await worker.evaluate(() => enqueue(removeRevokedSites));
-    await switches.locator('[role="switch"]:not(:checked)').waitFor();
+    await switches.locator('#site-list [role="switch"]:not(:checked)').waitFor();
     assert.deepEqual(await inspect(ch.id), off);
     assert.deepEqual((await state()).saved, [chzzk]);
     await setGrants([chzzk]);
     await worker.evaluate(origin => onPermissionsAdded({origins: [origin]}), chzzk);
-    await switches.locator('[role="switch"]:checked').waitFor();
+    await switches.locator('#site-list [role="switch"]:checked').waitFor();
     assert.deepEqual(await inspect(ch.id), ["normal", true, ["chzzk"], chzzk]);
     await worker.evaluate(id => enqueue(() => perform("toggle", id)), ch.id);
     assert.deepEqual(await inspect(ch.id), ["popup", true, ["chzzk"], chzzk]);
@@ -1143,7 +1148,7 @@ async function exerciseSites() {
     }, custom);
     const keyboard = await manage(a.id);
     try {
-      const current = keyboard.getByRole("switch").first();
+      const current = keyboard.locator("#site-list").getByRole("switch").first();
       await keyboard.bringToFront();
       await current.focus();
       await keyboard.keyboard.press("Space");
@@ -1439,7 +1444,274 @@ async function exerciseSites() {
   }
 }
 
+async function exerciseDisplay() {
+  // Use native window geometry. An emulated viewport would mask Chrome's popup frame.
+  const context = await chromium.launchPersistentContext("", {
+    channel: "chrome", headless: true, viewport: null, ignoreDefaultArgs: ["--disable-extensions"],
+    args: ["--enable-unsafe-extension-debugging", "--screen-info={1600x900}"]
+  });
+  try {
+    context.setDefaultTimeout(5000);
+    const {worker, id} = await require("./player.cjs")(context, ["www.youtube.com"]);
+    await context.route("https://www.youtube.com/**", route => route.fulfill({
+      contentType: "text/html", body: '<div id="movie_player"><video muted controls></video>' +
+        '<button class="ytp-fullscreen-button" style="position:absolute;bottom:10px;z-index:2">Full</button></div>'
+    }));
+    await context.route("https://www.youtube-nocookie.com/**", route => route.fulfill({body: "embed"}));
+    const play = (page, width, height) => page.evaluate(async ([width, height]) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const video = document.querySelector("video");
+      video.srcObject = canvas.captureStream(10);
+      canvas.getContext("2d").fillRect(0, 0, width, height);
+      await video.play();
+    }, [width, height]);
+    const makeVideo = async (width, height) => {
+      const page = await context.newPage();
+      await page.goto("https://www.youtube.com/watch?v=" + width);
+      const tab = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url), page.url());
+      await play(page, width, height);
+      return {page, tab};
+    };
+    const {page, tab} = await makeVideo(320, 180);
+    const portrait = await makeVideo(180, 320);
+    const op = (action, target = tab) => worker.evaluate(([action, id]) =>
+      enqueue(() => perform(action, id)), [action, target.id]);
+    const win = (target = tab) => worker.evaluate(async id =>
+      chrome.windows.get((await chrome.tabs.get(id)).windowId), target.id);
+    const miniLabel = target => worker.evaluate(async tabId => {
+      const [{result}] = await chrome.scripting.executeScript({target: {tabId}, func: () => {
+        const panel = document.querySelector("body > div[popover]:not(#movie_player)");
+        return chrome.dom.openOrClosedShadowRoot(panel).querySelector('[data-action="toggleFullscreen"]').textContent;
+      }});
+      return result;
+    }, target.id);
+    const assertRatio = async (p, target) => {
+      const w = await win(target);
+      const {width, height} = await worker.evaluate(id => chrome.tabs.get(id), target.id);
+      await p.waitForFunction(({width, height}) => {
+        const v = document.querySelector("video");
+        return innerWidth === width && innerHeight === height &&
+          v.videoWidth && innerWidth * v.videoHeight === innerHeight * v.videoWidth;
+      }, {width, height});
+      const {area, frameWidth, frameHeight} = await worker.evaluate(async id => (await player(id, "metrics")).metrics, target.id);
+      assert.ok(w.left >= area.left && w.top >= area.top && w.left + w.width <= area.left + area.width &&
+        w.top + w.height <= area.top + area.height);
+      assert.deepEqual(await p.evaluate(() => [innerWidth, innerHeight]), [w.width - frameWidth, w.height - frameHeight]);
+    };
+    const checkBounds = await worker.evaluate(() => {
+      const win = {width: 960, height: 600, left: 800, top: -3000};
+      const area = {left: -1280, top: -720, width: 1280, height: 720};
+      return [null, 0, 0.24, 4.51, Infinity, 9 / 16].map(ratio =>
+        fitAspectBounds(win, {ratio, frameWidth: 16, frameHeight: 40, area}));
+    });
+    assert.deepEqual(checkBounds, [null, null, null, null, null, {width: 394, height: 712, left: -394, top: -720}]);
+    await assert.rejects(op("toggleFullscreen"), /영상 창에서만/);
+    await assert.rejects(op("fitAspect"), /영상 창에서만/);
+    await op("toggle");
+    await assertRatio(page, tab);
+    await op("toggle", portrait.tab);
+    await assertRatio(portrait.page, portrait.tab);
+    assert.ok((await win(portrait.tab)).height > 850);
+    console.log("PASS native 16:9 and 9:16 viewports fit the work area without bars, invalid ratios leave bounds alone");
+
+    const url = "chrome-extension://" + id + "/popup.html";
+    const manager = await context.newPage();
+    await manager.goto(url + "?page=manage");
+    const fit = manager.getByRole("switch", {name: "열 때 영상 비율에 창 자동 맞춤", exact: true});
+    const hide = manager.getByRole("switch", {name: "상단 호버 안내 바 숨기기", exact: true});
+    await manager.locator("#auto-fit-aspect:enabled").waitFor();
+    assert.equal(await fit.isChecked(), true);
+    assert.equal(await hide.isChecked(), false);
+    for (const width of [400, 800]) {
+      await manager.setViewportSize({width, height: 720});
+      assert.ok(await manager.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await fit.uncheck();
+    await hide.check();
+    const hint = p => p.locator("body > div[popover]:not(#movie_player):popover-open");
+    for (const p of [page, portrait.page]) {
+      await hint(p).waitFor({state: "detached"});
+      await p.mouse.move(30, 12);
+      assert.equal(await hint(p).count(), 0);
+    }
+    await manager.reload();
+    await manager.locator("#hide-top-hint:enabled").waitFor();
+    assert.equal(await fit.isChecked(), false);
+    assert.equal(await hide.isChecked(), true);
+    await op("restore", portrait.tab);
+    await op("restore");
+    await op("toggle");
+    const initial = await win();
+    assert.deepEqual([initial.width, initial.height], [960, 600]);
+    assert.equal(await hint(page).count(), 0);
+    await op("toggleFullscreen");
+    await page.mouse.move(30, 10);
+    assert.equal(await hint(page).count(), 0);
+    await page.reload();
+    await page.locator("#movie_player:popover-open").waitFor();
+    assert.equal(await hint(page).count(), 0);
+    await hide.uncheck();
+    await hint(page).waitFor({state: "attached"});
+    assert.equal(await miniLabel(tab), "전체화면 해제");
+    await op("toggleFullscreen");
+    assert.equal(await miniLabel(tab), "전체화면");
+    console.log("PASS fullscreen and hidden hint preferences survive independent config changes and popup reload");
+    await op("restore");
+    console.log("PASS 400/800px management settings persist, hide both open hints, survive navigation and skip auto-fit");
+
+    await portrait.page.close();
+    const next = await makeVideo(640, 360);
+    const target = next.tab, video = next.page;
+    const act = name => op(name, target);
+    const previousState = () => worker.evaluate(async id => {
+      const saved = await record(id);
+      return Object.hasOwn(saved, "preFullscreenState") ? saved.preFullscreenState : null;
+    }, target.id);
+    await act("toggle");
+    const popup = await win(target);
+    await worker.evaluate(id => chrome.windows.update(id, {width: 812, height: 600}), popup.id);
+    const toolbar = await context.newPage();
+    await toolbar.setViewportSize({width: 288, height: 600});
+    await toolbar.addInitScript(id => {
+      chrome.tabs.getCurrent = async () => undefined;
+      chrome.tabs.query = async () => [{id}];
+    }, target.id);
+    await toolbar.goto(url + "?fixture=toolbar");
+    const button = toolbar.locator("#fullscreen");
+    const click = async selector => {
+      await toolbar.locator(selector).click();
+      await toolbar.locator("#toggle:enabled").waitFor();
+      assert.ok(await toolbar.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    };
+    await click("#fit-aspect");
+    await assertRatio(video, target);
+    await click("#fullscreen");
+    assert.equal(await button.textContent(), "전체화면 해제");
+    assert.equal(await miniLabel(target), "전체화면 해제");
+    assert.equal(await previousState(), "normal");
+    assert.equal((await act("status")).fullscreen, true);
+    await video.waitForFunction(() => outerWidth === innerWidth && outerHeight === innerHeight);
+    await toolbar.reload();
+    await toolbar.locator("#fullscreen:enabled").waitFor();
+    assert.equal(await button.textContent(), "전체화면 해제");
+    await click("#fullscreen");
+    assert.equal((await win(target)).state, "normal");
+    assert.equal(await miniLabel(target), "전체화면");
+    assert.equal(await previousState(), null);
+    await worker.evaluate(id => chrome.windows.update(id, {state: "maximized"}), popup.id);
+    await act("toggleFullscreen");
+    await act("toggleFullscreen");
+    assert.equal((await win(target)).state, "maximized");
+    assert.equal(await previousState(), null);
+    await click("#fullscreen");
+    await video.waitForFunction(() => outerHeight === innerHeight);
+    assert.equal(await previousState(), "maximized");
+    assert.equal(await miniLabel(target), "전체화면 해제");
+    await video.keyboard.press("Escape");
+    await video.waitForFunction(() => outerHeight > innerHeight);
+    assert.equal((await win(target)).state, "maximized");
+    assert.equal((await act("status")).active, true);
+    assert.equal(await previousState(), null);
+    assert.equal(await miniLabel(target), "전체화면");
+    console.log("PASS toolbar and Escape synchronize the mini label, restore maximized state and clear the saved preference");
+    // Reproduce a renderer that still thinks it is borderless after restoration.
+    await worker.evaluate(async id => {
+      const send = chrome.tabs.sendMessage;
+      chrome.tabs.sendMessage = async (...args) => {
+        const response = await send(...args);
+        if (args[1].method === "metrics") Object.assign(response.metrics, {frameWidth: 0, frameHeight: 0});
+        return response;
+      };
+      try { await enqueue(() => perform("fitAspect", id)); }
+      finally { chrome.tabs.sendMessage = send; }
+    }, target.id);
+    await assertRatio(video, target);
+    console.log("PASS 288px toolbar refits a resized video and toggles a zero-frame fullscreen window back to its prior state");
+
+    await worker.evaluate(id => chrome.windows.update(id, {state: "maximized"}), popup.id);
+    await act("toggleFullscreen");
+    assert.equal(await previousState(), "maximized");
+    await click("#fit-aspect");
+    await assertRatio(video, target);
+    assert.equal((await win(target)).state, "normal");
+    assert.equal(await miniLabel(target), "전체화면");
+    assert.equal(await previousState(), null);
+    // Enter fullscreen outside Frameon, as with F11. No previous state applies.
+    await worker.evaluate(id => chrome.windows.update(id, {state: "fullscreen"}), popup.id);
+    await video.waitForFunction(() => outerHeight === innerHeight);
+    await video.keyboard.press("Escape");
+    await video.waitForFunction(() => outerHeight > innerHeight);
+    assert.equal((await win(target)).state, "normal");
+    assert.equal(await previousState(), null);
+    console.log("PASS fitAspect clears the fullscreen label and cannot leak maximization into an external fullscreen cycle");
+
+    await act("toggleFullscreen");
+    await act("tile");
+    assert.equal((await win(target)).state, "normal");
+    assert.equal(await previousState(), null);
+    assert.equal(await miniLabel(target), "전체화면");
+    console.log("PASS successful tiling also clears fullscreen state and label");
+
+    await act("toggleFullscreen");
+    await video.waitForFunction(() => outerHeight === innerHeight);
+    await video.keyboard.press("Escape");
+    await video.waitForFunction(() => outerHeight > innerHeight);
+    assert.equal((await win(target)).state, "normal");
+    assert.equal((await act("status")).active, true);
+    assert.equal(await video.locator("#movie_player:popover-open").count(), 1);
+    await video.keyboard.press("Escape");
+    await video.locator("#movie_player:popover-open").waitFor({state: "detached"});
+    assert.equal((await win(target)).id, target.windowId);
+    for (const exit of ["shortcut", "toolbar", "site"]) {
+      await act("toggle");
+      await act("toggleFullscreen");
+      if (exit === "shortcut") await worker.evaluate(async id => onCommand("toggle", await chrome.tabs.get(id)), target.id);
+      else if (exit === "toolbar") await click("#toggle");
+      else {
+        await video.locator(".ytp-fullscreen-button").click();
+        await video.locator("#movie_player:popover-open").waitFor({state: "detached"});
+      }
+      assert.equal((await win(target)).id, target.windowId);
+      assert.equal((await act("status")).active, false);
+    }
+    console.log("PASS Escape only exits fullscreen first, toolbar, site button and toggle shortcut go straight to the tab");
+
+    await video.evaluate(() => {
+      document.body.innerHTML = '<iframe src="https://www.youtube-nocookie.com/embed/unknown"></iframe>';
+    });
+    await act("toggle");
+    const embedded = await win(target);
+    await assert.rejects(act("fitAspect"), /영상 비율 정보를 읽을 수 없습니다/);
+    assert.equal((await win(target)).width, embedded.width);
+    await act("restore");
+    console.log("PASS unknown cross-origin iframe ratio reports the reason and preserves the window");
+    await fit.check();
+    await video.reload();
+    await play(video, 320, 180);
+    const failed = await worker.evaluate(async id => {
+      const original = chrome.windows.update;
+      let attempts = 0;
+      chrome.windows.update = async (id, options) => {
+        if (options.width) { attempts++; throw new Error("resize denied"); }
+        return original(id, options);
+      };
+      try {
+        const {active} = await enqueue(() => perform("toggle", id));
+        return {active, attempts};
+      } finally { chrome.windows.update = original; }
+    }, target.id);
+    assert.deepEqual(failed, {active: true, attempts: 1});
+    await act("restore");
+    console.log("PASS failed auto-fit never rolls back a successfully opened video");
+  } finally {
+    await context.close();
+  }
+}
+
 async function run() {
+  await exerciseDisplay();
   await exercisePermissions();
   await exerciseSiteSync();
   await exerciseSites();

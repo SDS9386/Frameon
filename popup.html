@@ -11,6 +11,10 @@
   <header><img src="icons/frameon-48.png" width="38" height="38" alt=""><h1>Frameon</h1></header>
   <main id="menu" hidden>
     <button id="toggle" disabled>영상 창 열기</button>
+    <div id="window-actions" hidden>
+      <button id="fit-aspect" disabled>비율 맞춤</button>
+      <button id="fullscreen" disabled>전체화면 (상단 바 숨김)</button>
+    </div>
     <section aria-label="사이트 관리">
       <p id="host">현재 사이트</p>
       <button id="site" disabled>사이트 확인 중…</button>
@@ -32,6 +36,17 @@
     <section aria-labelledby="list-title">
       <h2 id="list-title">등록된 사이트 <span id="manage-count">0개</span></h2>
       <ul id="site-list"></ul>
+    </section>
+    <section aria-labelledby="display-title" id="display-settings">
+      <h2 id="display-title">영상 창 표시 설정</h2>
+      <label>
+        <span><span id="fit-label">열 때 영상 비율에 창 자동 맞춤</span><small id="fit-note">영상의 원본 비율에 맞춰 검은 여백을 줄입니다.</small></span>
+        <input id="auto-fit-aspect" type="checkbox" role="switch" aria-labelledby="fit-label" aria-describedby="fit-note" disabled>
+      </label>
+      <label>
+        <span><span id="hint-label">상단 호버 안내 바 숨기기</span><small id="hint-note">영상 위쪽에 마우스를 올릴 때 뜨는 안내 바를 숨깁니다. Esc와 단축키는 그대로 작동합니다.</small></span>
+        <input id="hide-top-hint" type="checkbox" role="switch" aria-labelledby="hint-label" aria-describedby="hint-note" disabled>
+      </label>
     </section>
     <section aria-labelledby="access-title" class="site-access">
       <h2 id="access-title">Chrome 사이트 액세스 연동</h2>

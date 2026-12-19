@@ -18,6 +18,9 @@
   const dirtyStyles = new Set();
   let url;
   let panel;
+  let panelRoot;
+  let fullscreenButton;
+  let hideHint = false;
   let label;
   const observers = new Map();
   const frameListeners = new Set();
@@ -43,7 +46,7 @@
         event.target?.ownerDocument?.fullscreenElement) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    exitView();
+    if (!event.repeat) windowAction("restore", true);
   }
 
   function detachRoot(root, observer) {
@@ -513,18 +516,36 @@
     }
   }
 
-  const exitHint = "전체화면을 종료하려면 Esc를 누르세요";
-  function ensurePanelOpen() {
-    if (!active || !panel?.isConnected) return;
+  const exitHint = "Esc";
+  function setFullscreenLabel(fullscreen) {
+    const text = fullscreen ? "전체화면 해제" : "전체화면";
+    if (fullscreenButton && fullscreenButton.textContent !== text) fullscreenButton.textContent = text;
+  }
+  function ensurePanelOpen(force = false) {
+    if (!active || !panel?.isConnected || (hideHint && !force)) return;
     try {
       if (panel.getAttribute("popover") !== "manual") panel.setAttribute("popover", "manual");
       if (!panel.matches(":popover-open")) panel.showPopover();
     } catch { /* A blocked hint must not interrupt player observation. */ }
   }
-  function showHint(visible) {
-    if (visible) ensurePanelOpen();
+  function showHint(visible, force = false) {
+    if (!panel || (visible && hideHint && !force)) return;
+    if (visible) ensurePanelOpen(force);
     const opacity = visible ? "1" : "0";
-    if (panel && panel.style.opacity !== opacity) panel.style.setProperty("opacity", opacity, "important");
+    if (panel.style.opacity !== opacity) {
+      panel.style.setProperty("opacity", opacity, "important");
+      panel.inert = !visible;
+      if (!visible && label.textContent !== exitHint) label.textContent = exitHint;
+    }
+    // An error can temporarily open the panel even with the hint disabled.
+    if (!visible && hideHint && panel.matches(":popover-open")) {
+      try { panel.hidePopover(); } catch { /* The site may have removed it. */ }
+    }
+  }
+  function configureHint(hide) {
+    hideHint = hide;
+    if (hide) showHint(false);
+    else ensurePanelOpen();
   }
   function trackPointer(event) {
     let top = event.clientY;
@@ -542,11 +563,39 @@
     if (!panel) {
       panel = document.createElement("div");
       panel.setAttribute("popover", "manual");
-      panel.style.cssText = "all:initial!important;position:fixed!important;inset:12px auto auto 50%!important;transform:translateX(-50%)!important;margin:0!important;padding:0!important;border:0!important;background:transparent!important;pointer-events:none!important;opacity:0!important;";
+      panel.inert = true;
+      panel.style.cssText = "all:initial!important;position:fixed!important;inset:6px auto auto 50%!important;transform:translateX(-50%)!important;width:max-content!important;max-width:calc(100vw - 8px)!important;margin:0!important;padding:0!important;border:0!important;background:transparent!important;pointer-events:none!important;opacity:0!important;";
+      panelRoot = panel.attachShadow({mode: "closed"});
+      const styles = document.createElement("style");
+      styles.textContent = `
+        div { display:flex; align-items:center; gap:2px; background:#191921dc; border-radius:16px;
+          padding:3px 5px; color:#fff7ef; font:12px/1.35 system-ui,sans-serif; }
+        span { padding:0 6px; color:#eaded9; overflow-wrap:anywhere; }
+        button { border:0; border-radius:12px; padding:4px 8px; font:inherit; color:inherit;
+          background:transparent; white-space:nowrap; pointer-events:auto; cursor:pointer; }
+        button:hover, button:focus-visible { background:#ffffff26; color:#ffb599; }
+        @media (max-width:260px) { button { padding:4px 3px; } span { padding:0 2px; } }
+      `;
+      const bar = document.createElement("div");
+      bar.setAttribute("role", "group");
+      bar.setAttribute("aria-label", "영상 창 제어");
       label = document.createElement("span");
-      label.style.cssText = "display:block;border-radius:20px;background:#24232dee;color:#fff7ef;font:13px/1.4 system-ui;padding:8px 14px;text-align:center;";
+      label.setAttribute("role", "status");
       label.textContent = exitHint;
-      panel.attachShadow({mode: "closed"}).append(label);
+      bar.append(label);
+      for (const [action, text] of [["fitAspect", "비율 맞춤"], ["toggleFullscreen", "전체화면"], ["restore", "복구"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.action = action;
+        button.textContent = text;
+        if (action === "restore") button.title = "일반 탭으로 복구";
+        if (action === "toggleFullscreen") {
+          fullscreenButton = button;
+          button.title = "전체화면 전환 또는 해제";
+        }
+        bar.append(button);
+      }
+      panelRoot.append(styles, bar);
     }
     if (!panel.isConnected) document.body?.append(panel);
   }
@@ -938,17 +987,19 @@
     released.clear();
     originals.clear();
     showHint(false);
-    if (label) label.textContent = exitHint;
     panel?.remove();
+    panel = panelRoot = fullscreenButton = label = null;
+    hideHint = false;
   }
-  async function exitView() {
+  async function windowAction(action, fromEscape = false) {
     try {
-      const result = await chrome.runtime.sendMessage({action: "restore"});
+      const result = await chrome.runtime.sendMessage({action, fromEscape});
       if (!result.ok) throw new Error(result.message);
+      if (typeof result.fullscreen === "boolean") setFullscreenLabel(result.fullscreen);
     } catch (error) {
-      if (!active) return;
+      if (!active || !label) return;
       label.textContent = error.message || "확장 메뉴에서 일반 탭으로 복구하세요.";
-      showHint(true);
+      showHint(true, true);
     }
   }
   window.addEventListener("keydown", handleEscape, {capture: true, signal: lifetime.signal});
@@ -964,15 +1015,38 @@
   function handlePopupClick(event) {
     if (!active || !event.isTrusted || event.button !== 0 || document.fullscreenElement ||
         event.target?.ownerDocument?.fullscreenElement) return;
+    // The existing capture listener sees the closed shadow host, not the button.
+    if (event.target === panel && !panel.inert) {
+      const control = event.detail ? panelRoot.elementFromPoint(event.clientX, event.clientY) : panelRoot.activeElement;
+      if (control?.dataset.action) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (event.detail > 0) control.blur();
+        windowAction(control.dataset.action);
+      }
+      return;
+    }
     const button = event.composedPath().find(el => el?.nodeType === Node.ELEMENT_NODE && (
       el.matches(platform.fullscreenButton) ||
       (el.matches('button,[role="button"]') && /^(?:전체\s*화면|(?:(?:enter|exit|toggle)\s+)?full\s*screen)(?:$|\s*[(（]|\s+(?:모드|보기|전환|종료))/i.test(
         el.getAttribute("aria-label") || el.title || ""))
     ));
     if (!button) return;
-    exitView();
+    windowAction("restore");
     event.preventDefault();
     event.stopImmediatePropagation();
+  }
+  function measureWindow() {
+    const media = discovery?.best?.media;
+    let ratio = null;
+    if (media?.localName === "video") {
+      const {videoWidth, videoHeight} = media;
+      const value = videoWidth / videoHeight;
+      if (videoWidth > 0 && videoHeight > 0 && value >= 0.25 && value <= 4.5) ratio = value;
+    }
+    return {ratio, frameWidth: Math.max(0, window.outerWidth - window.innerWidth),
+      frameHeight: Math.max(0, window.outerHeight - window.innerHeight),
+      area: {left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight}};
   }
   function onPlayerMessage(msg, sender, respond) {
     if (msg.action !== "player" || sender.id !== chrome.runtime.id) return;
@@ -981,13 +1055,19 @@
       return;
     }
     try {
+      const result = {ok: true, customOrigin: siteOrigin};
       if (msg.method === "probe") globalThis.broadcastPlayer.probe();
-      else if (msg.method === "open" || msg.method === "start") {
-        if (!active) globalThis.broadcastPlayer.start(msg.method === "open");
-      }
+      else if (msg.method === "open" || msg.method === "start" || msg.method === "config") {
+        if ("hideHint" in msg) configureHint(msg.hideHint === true);
+        if (msg.method !== "config") {
+          if (!active) globalThis.broadcastPlayer.start(msg.method === "open");
+          result.metrics = measureWindow();
+        }
+        if (typeof msg.fullscreen === "boolean") setFullscreenLabel(msg.fullscreen);
+      } else if (msg.method === "metrics") result.metrics = measureWindow();
       else if (msg.method === "stop") stop();
       else if (msg.method !== "ready") throw new Error("알 수 없는 플레이어 작업입니다.");
-      respond({ok: true, active, customOrigin: siteOrigin});
+      respond({...result, active});
     } catch (error) { respond({ok: false, message: error.message}); }
   }
   const siteOrigin = location.protocol + "//" + location.hostname + "/*";

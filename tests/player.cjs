@@ -102,11 +102,17 @@ async function run() {
     const world = [...worlds.values()].find(w => w.origin === "chrome-extension://" + id || w.name === id);
     assert.ok(world, "extension isolated world");
     const evaluate = async expression => {
-      const result = await devtools.send("Runtime.evaluate", {contextId: world.id, expression, returnByValue: true});
+      const result = await devtools.send("Runtime.evaluate", {contextId: world.id, expression, returnByValue: true, awaitPromise: true});
       assert.ok(!result.exceptionDetails);
       return result.result.value;
     };
     await evaluate(`globalThis.fullScans = 0;
+      globalThis.metricReads = 0;
+      const widthGetter = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, "videoWidth");
+      Object.defineProperty(HTMLVideoElement.prototype, "videoWidth", {...widthGetter, get() {
+        globalThis.metricReads++;
+        return widthGetter.get.call(this);
+      }});
       for (const prototype of [Document.prototype, Element.prototype, DocumentFragment.prototype]) {
         const original = prototype.querySelectorAll;
         prototype.querySelectorAll = function(selector) {
@@ -160,6 +166,9 @@ async function run() {
     const reads = await evaluate("widthReads");
     console.log("Width reads for 40 playback style updates:", reads);
     assert.ok(reads > 0 && reads < 20, "style checks should be batched across playback updates");
+    assert.equal(await evaluate("metricReads"), 0);
+    await evaluate('Object.defineProperty(HTMLVideoElement.prototype, "videoWidth", widthGetter); 0');
+    console.log("PASS chat and playback updates never request video dimensions");
     await page.locator("#small").evaluate(el => el.style.setProperty("width", "17px"));
     await page.waitForFunction(() => {
       const style = document.querySelector("#small").style;
@@ -264,6 +273,123 @@ async function run() {
       video.src = clipURL;
       await video.play();
     }, article("source-test", "").replace('data-video-id=""', ""));
+    await toggle();
+    const sendPlayer = (method, hideHint, fullscreen) => worker.evaluate(({id, method, hideHint, fullscreen}) =>
+      player(id, method, undefined, "https://www.youtube.com/*", hideHint, fullscreen),
+      {id: tab.id, method, hideHint, fullscreen});
+    const expectedMetrics = await page.evaluate(() => ({
+      ratio: 16 / 9, frameWidth: Math.max(0, outerWidth - innerWidth), frameHeight: Math.max(0, outerHeight - innerHeight),
+      area: {left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight}
+    }));
+    for (const method of ["metrics", "open", "start"]) {
+      assert.deepEqual((await sendPlayer(method, true)).metrics, expectedMetrics);
+    }
+    await page.mouse.move(20, 10);
+    const hint = page.locator("body > div[popover]:popover-open");
+    const panelRoot = 'chrome.dom.openOrClosedShadowRoot(document.querySelector("body > div[popover]"))';
+    const fullscreenControl = panelRoot + '.querySelector(\'[data-action="toggleFullscreen"]\')';
+    const fullscreenText = () => evaluate(fullscreenControl + ".textContent");
+    assert.equal(await hint.count(), 0);
+    await sendPlayer("config", false);
+    await page.mouse.move(30, 10);
+    assert.equal(await hint.evaluate(el => getComputedStyle(el).opacity), "1");
+    await sendPlayer("config", true);
+    assert.equal(await hint.count(), 0);
+    await sendPlayer("config", undefined, true);
+    await page.mouse.move(40, 10);
+    assert.equal(await hint.count(), 0);
+    assert.equal(await fullscreenText(), "전체화면 해제");
+    await sendPlayer("open", true, false);
+    assert.equal(await fullscreenText(), "전체화면");
+    await sendPlayer("start", true, true);
+    assert.equal(await fullscreenText(), "전체화면 해제");
+    await sendPlayer("config", undefined, false);
+    assert.equal(await fullscreenText(), "전체화면");
+    console.log("PASS open, start and partial config update the fullscreen label without enabling a hidden bar");
+
+    // Reject a real Escape request once. The normally hidden panel may show
+    // the error, but leaving the top edge must also remove it from the top layer.
+    await evaluate(`(() => {
+      const send = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = async msg => {
+        chrome.runtime.sendMessage = send;
+        return {ok: false, message: "복구 실패"};
+      };
+    })()`);
+    await page.keyboard.press("Escape");
+    await hint.waitFor({state: "attached", timeout: 3000});
+    assert.equal(await evaluate(panelRoot + '.querySelector("[role=status]").textContent'), "복구 실패");
+    await page.mouse.move(40, 160);
+    assert.equal(await hint.count(), 0);
+    await page.mouse.move(40, 10);
+    assert.equal(await hint.count(), 0);
+    assert.equal(await page.locator("#source-test:popover-open").count(), 1);
+    console.log("PASS leaving the top edge closes a forced error popover and keeps a disabled hint hidden");
+    await sendPlayer("config", false);
+    console.log("PASS open, start and metrics return real VP8 dimensions and config suppresses or restores the hint");
+
+    // Hit the actual buttons in the closed shadow tree, using trusted clicks.
+    const clickHint = async (action, keyboard = false) => {
+      // A windows.update reply can precede the renderer's next resize and paint.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await page.mouse.move(20, 150);
+      await page.mouse.move(20, 10);
+      const {root} = await devtools.send("DOM.getDocument", {depth: -1, pierce: true});
+      const find = node => {
+        if (node.nodeName === "BUTTON" && node.attributes.includes(action)) return node;
+        for (const child of [...node.children || [], ...node.shadowRoots || []]) {
+          const found = find(child);
+          if (found) return found;
+        }
+      };
+      const {nodeId} = find(root);
+      const {model: {content}} = await devtools.send("DOM.getBoxModel", {nodeId});
+      // Wait for the real message before querying the worker. CDP can reach it
+      // before the click has crossed the renderer/service worker boundary.
+      await worker.evaluate(({id, action}) => {
+        globalThis.hintCommand = new Promise(resolve => {
+          const listener = (msg, sender) => {
+            if (sender.tab?.id !== id || msg.action !== action) return;
+            chrome.runtime.onMessage.removeListener(listener);
+            clearTimeout(timeout);
+            resolve(true);
+          };
+          const timeout = setTimeout(() => {
+            chrome.runtime.onMessage.removeListener(listener);
+            resolve(false);
+          }, 3000);
+          chrome.runtime.onMessage.addListener(listener);
+        });
+      }, {id: tab.id, action});
+      if (keyboard) {
+        await devtools.send("DOM.focus", {nodeId});
+        await page.keyboard.press("Space");
+      } else await page.mouse.click((content[0] + content[4]) / 2, (content[1] + content[5]) / 2);
+      assert.equal(await worker.evaluate(() => hintCommand), true, action);
+      return worker.evaluate(id => enqueue(() => perform("status", id)), tab.id);
+    };
+    assert.equal((await clickHint("toggleFullscreen")).fullscreen, true);
+    assert.equal(await fullscreenText(), "전체화면 해제");
+    assert.equal(await evaluate(panelRoot + ".activeElement === null"), true);
+    await page.keyboard.press("Space");
+    assert.equal(await worker.evaluate(id => enqueue(async () => (await perform("status", id)).fullscreen), tab.id), true);
+    assert.equal(await fullscreenText(), "전체화면 해제");
+    console.log("PASS mouse activation releases mini bar focus and Space does not repeat the fullscreen action");
+    const fitted = await clickHint("fitAspect");
+    assert.deepEqual([fitted.active, fitted.fullscreen], [true, false]);
+    assert.equal(await fullscreenText(), "전체화면");
+    assert.equal(await evaluate(panelRoot + ".activeElement === null"), true);
+    assert.equal((await clickHint("toggleFullscreen", true)).fullscreen, true);
+    assert.equal(await evaluate(panelRoot + ".activeElement === " + fullscreenControl), true);
+    assert.equal((await clickHint("toggleFullscreen", true)).fullscreen, false);
+    assert.equal(await fullscreenText(), "전체화면");
+    console.log("PASS keyboard activation preserves button focus and tracks both fullscreen labels");
+    assert.equal((await clickHint("toggleFullscreen")).fullscreen, true);
+    assert.equal(await fullscreenText(), "전체화면 해제");
+    assert.equal((await clickHint("restore")).active, false);
+    assert.equal(await page.locator(":popover-open").count(), 0);
+    console.log("PASS mini bar toggles fullscreen, fits a playing video and restores a fullscreen popup in one click");
+
     await toggle();
     await page.locator("#slot").evaluate((slot, html) => {
       slot.innerHTML = html;
@@ -431,6 +557,52 @@ async function run() {
     console.log("PASS delayed open shadow root cleans a cloned player during discovery");
 
     await setBody(article("collect", "gc"));
+    // Inspect the instant stop returns, before a task or GC could mask a leak.
+    const cleanup = await evaluate(`(async () => {
+      const observers = new Set(), timers = new Set(), listeners = [], stores = new Set(), reset = [];
+      function trace(object, key, inspect) {
+        const original = object[key];
+        object[key] = function(...args) {
+          const result = original.apply(this, args);
+          inspect(this, args, result);
+          return result;
+        };
+        reset.push(() => { object[key] = original; });
+      }
+      try {
+        for (const type of [MutationObserver, ResizeObserver]) {
+          trace(type.prototype, "observe", target => observers.add(target));
+          trace(type.prototype, "disconnect", target => observers.delete(target));
+        }
+        const timeout = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => {
+          const id = timeout(() => { timers.delete(id); fn(...args); }, ms);
+          timers.add(id);
+          return id;
+        };
+        reset.push(() => { window.setTimeout = timeout; });
+        trace(window, "clearTimeout", (_, [timer]) => timers.delete(timer));
+        trace(EventTarget.prototype, "addEventListener", (target, [key, fn]) => listeners.push({target, key, fn}));
+        trace(EventTarget.prototype, "removeEventListener", (target, [key, fn]) => {
+          const index = listeners.findIndex(v => v.target === target && v.key === key && v.fn === fn);
+          if (index >= 0) listeners.splice(index, 1);
+        });
+        trace(Map.prototype, "set", (store, [key, value]) => {
+          if (typeof key === "string" && /^[0-9]+$/.test(key) && (value instanceof Element || value?.props)) stores.add(store);
+        });
+        broadcastPlayer.start(true);
+        const started = observers.size > 0 && listeners.length > 0;
+        const article = document.querySelector("article");
+        article.replaceWith(article.cloneNode(true));
+        await new Promise(resolve => timeout(resolve, 350));
+        broadcastPlayer.stop();
+        return [started, observers.size, timers.size, listeners.length, stores.size, ...[...stores].map(s => s.size)];
+      } finally {
+        for (const restore of reset) restore();
+      }
+    })()`);
+    assert.deepEqual(cleanup, [true, 0, 0, 0, 2, 0, 0]);
+    console.log("PASS stop synchronously releases observers, timers, dynamic listeners and both style maps");
     await toggle();
     await evaluate('globalThis.refs = [...document.querySelectorAll("article,video")].map(e => new WeakRef(e)); 0');
     await page.evaluate(() => {

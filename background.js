@@ -23,14 +23,24 @@ async function forgetRecord(id) {
 async function floatingFrom(windowId) {
   return Object.values(await windowRecords.get(null)).filter(saved => saved?.origin === windowId);
 }
-async function player(tabId, method, documentId, expectedOrigin) {
+async function player(tabId, method, documentId, expectedOrigin, hideHint, fullscreen) {
   const target = documentId ? {documentId} : {frameId: 0};
   const message = {action: "player", method};
+  if (method === "start" && hideHint === undefined) {
+    hideHint = (await chrome.storage.local.get("hide-top-hint"))["hide-top-hint"] === true;
+  }
+  if (hideHint !== undefined) message.hideHint = hideHint;
+  if (typeof fullscreen === "boolean") message.fullscreen = fullscreen;
   if (expectedOrigin) message.origin = expectedOrigin;
   const result = await chrome.tabs.sendMessage(tabId, message, target);
   if (!result?.ok) throw new Error(result?.message || "플레이어에 접근할 수 없습니다.");
   if (expectedOrigin && result.customOrigin !== expectedOrigin) throw addressChanged();
   return result;
+}
+async function startPlayer(saved, origin, documentId) {
+  if ((await chrome.tabs.get(saved.tabId)).windowId !== saved.popup) return;
+  const win = await chrome.windows.get(saved.popup);
+  await player(saved.tabId, "start", documentId, origin, undefined, win.state === "fullscreen");
 }
 function addressChanged() {
   return new Error("탭 주소가 바뀌었습니다. 다시 시도하세요.");
@@ -218,8 +228,14 @@ async function openPlayer(tab, expectedOrigin) {
     await windowRecords.set({[key(tab.id)]: saved});
     activeTabsCache?.add(tab.id);
     await checkTarget(tab.id, origin);
-    await player(tab.id, "open", undefined, origin);
+    const settings = await chrome.storage.local.get(["auto-fit-aspect", "hide-top-hint"]);
+    const {metrics} = await player(tab.id, "open", undefined, origin, settings["hide-top-hint"] === true,
+      popup.state === "fullscreen");
     await checkTarget(tab.id, origin);
+    if (settings["auto-fit-aspect"] !== false && validRatio(metrics?.ratio)) {
+      // A failed resize must not undo a successful open.
+      await fitWindowToAspect(popup.id, metrics).catch(() => {});
+    }
   } catch (error) {
     await restore(await chrome.tabs.get(tab.id), saved);
     throw error;
@@ -227,6 +243,64 @@ async function openPlayer(tab, expectedOrigin) {
 }
 
 importScripts("layout.js");
+function validRatio(ratio) {
+  return Number.isFinite(ratio) && ratio >= 0.25 && ratio <= 4.5;
+}
+function fitAspectBounds(win, metrics) {
+  if (!validRatio(metrics?.ratio)) return null;
+  const {ratio, frameWidth, frameHeight, area} = metrics;
+  if (!area || ![win.width, win.left, win.top, frameWidth, frameHeight,
+    area.width, area.height, area.left, area.top].every(Number.isFinite) ||
+    frameWidth < 0 || frameHeight < 0) return null;
+  const maxWidth = area.width - frameWidth, maxHeight = area.height - frameHeight;
+  const width = Math.min(win.width - frameWidth, maxWidth, maxHeight * ratio);
+  if (width < 1 || width / ratio < 1) return null;
+  let w = Math.round(width), h = Math.round(width / ratio);
+  // Preserve exact integer pixels for common ratios (including portrait).
+  // For unusual dimensions keep the closest pixel instead of shrinking far.
+  for (let y = 1; y <= 32; y++) {
+    const x = Math.round(y * ratio);
+    if (x / y !== ratio) continue;
+    const scale = Math.min(Math.round(width / x), Math.floor(maxWidth / x), Math.floor(maxHeight / y));
+    if (scale > 0 && Math.abs(scale * x - width) <= 16) {
+      w = scale * x;
+      h = scale * y;
+    }
+    break;
+  }
+  const targetWidth = w + frameWidth, targetHeight = h + frameHeight;
+  return {
+    width: targetWidth, height: targetHeight,
+    left: Math.max(area.left, Math.min(win.left, area.left + area.width - targetWidth)),
+    top: Math.max(area.top, Math.min(win.top, area.top + area.height - targetHeight))
+  };
+}
+async function fitWindowToAspect(id, metrics) {
+  const win = await chrome.windows.get(id, {populate: true});
+  // Right after leaving fullscreen the renderer can still report the old
+  // borderless viewport. Chrome's current window and tab share one snapshot.
+  const tab = win.tabs?.find(t => t.active);
+  if (tab?.width > 0 && tab.height > 0 && tab.width <= win.width && tab.height <= win.height) {
+    metrics = {...metrics, frameWidth: win.width - tab.width, frameHeight: win.height - tab.height};
+  }
+  const bounds = fitAspectBounds(win, metrics);
+  return win.state === "normal" && !!bounds && applyBounds(id, bounds);
+}
+async function fitAspect(tab, win) {
+  const origin = siteOrigin(tab.url);
+  if (!origin) throw new Error("영상 비율 정보를 읽을 수 없습니다.");
+  try {
+    if (win.state !== "normal") await chrome.windows.update(win.id, {state: "normal"});
+    const {metrics} = await player(tab.id, "metrics", undefined, origin);
+    if (!validRatio(metrics?.ratio)) throw new Error("영상 비율 정보를 읽을 수 없습니다.");
+    if ((await chrome.tabs.get(tab.id)).windowId !== win.id || !await fitWindowToAspect(win.id, metrics)) {
+      throw new Error("영상 비율에 맞춰 창 크기를 변경할 수 없습니다.");
+    }
+  } catch (error) {
+    if (win.state !== "normal") await chrome.windows.update(win.id, {state: win.state}).catch(() => {});
+    throw error;
+  }
+}
 async function applyBounds(id, bounds) {
   let placed = await chrome.windows.update(id, bounds);
   // On mixed-DPI Windows desktops, the first cross-display move can scale
@@ -262,6 +336,9 @@ async function tile(tab, area, layout) {
         if (state !== "normal") normal = await chrome.windows.update(id, {state: "normal"});
         if (await applyBounds(id, cells[i])) {
           placed.set(id, saved.tabId);
+          if (state === "fullscreen" || "preFullscreenState" in saved) {
+            await syncFullscreen(saved, false).catch(() => {});
+          }
           continue;
         }
       } catch { /* Placement may fail after normalization. */ }
@@ -281,19 +358,50 @@ async function clearError(tabId) {
   await chrome.action.setBadgeText({tabId, text: ""});
   await chrome.action.setTitle({tabId, title: chrome.runtime.getManifest().name});
 }
-async function perform(action, tabId, area, layout, expectedOrigin) {
+async function syncFullscreen(saved, fullscreen) {
+  if (!fullscreen && "preFullscreenState" in saved) {
+    delete saved.preFullscreenState;
+    await windowRecords.set({[key(saved.tabId)]: saved});
+  }
+  await player(saved.tabId, "config", undefined, undefined, undefined, fullscreen).catch(() => {});
+}
+async function toggleFullscreen(saved, win) {
+  const entering = win.state !== "fullscreen";
+  const previous = saved.preFullscreenState === "maximized" ? "maximized" : "normal";
+  const updated = await chrome.windows.update(saved.popup, {state: entering ? "fullscreen" : previous});
+  const fullscreen = updated.state === "fullscreen";
+  if (entering && fullscreen) {
+    saved.preFullscreenState = win.state === "maximized" ? "maximized" : "normal";
+    await windowRecords.set({[key(saved.tabId)]: saved});
+  }
+  await syncFullscreen(saved, fullscreen);
+  return fullscreen;
+}
+async function perform(action, tabId, area, layout, expectedOrigin, fromEscape = false) {
   const tab = await chrome.tabs.get(tabId);
   const saved = await record(tabId);
+  const inPopup = saved && tab.windowId === saved.popup;
   let message = "";
+  let fullscreen = false;
   if (action === "toggle" || action === "restore") {
-    if (saved) await restore(tab, saved);
+    const win = action === "restore" && fromEscape && inPopup ? await chrome.windows.get(saved.popup) : null;
+    if (win?.state === "fullscreen") fullscreen = await toggleFullscreen(saved, win);
+    else if (saved) await restore(tab, saved);
     else if (action === "toggle") await openPlayer(tab, expectedOrigin);
+  } else if (action === "fitAspect" || action === "toggleFullscreen") {
+    if (!inPopup) throw new Error("영상 창에서만 사용할 수 있습니다.");
+    const win = await chrome.windows.get(saved.popup);
+    if (action === "fitAspect") {
+      await fitAspect(tab, win);
+      await syncFullscreen(saved, false);
+    } else fullscreen = await toggleFullscreen(saved, win);
   } else if (action === "tile") message = await tile(tab, area, layout);
   else if (action === "status") {
+    if (inPopup) fullscreen = (await chrome.windows.get(saved.popup)).state === "fullscreen";
     message = (await chrome.action.getBadgeText({tabId})) === "!" ? await chrome.action.getTitle({tabId}) : "";
   } else throw new Error("알 수 없는 작업입니다.");
   if (action !== "status") await clearError(tabId);
-  return {ok: true, active: Boolean(await record(tabId)), message};
+  return {ok: true, active: Boolean(await record(tabId)), fullscreen, message};
 }
 // Without the tabs permission Chrome hides chrome:// URLs, even for tabs we
 // created. Keep the ID only for this browser session and discard it on navigation.
@@ -331,9 +439,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       const origin = siteOrigin(sender.url);
       if (!origin || !await siteRegistered(origin)) return {ok: true, disabled: true};
       const saved = await record(id);
-      if (saved && (await chrome.tabs.get(id)).windowId === saved.popup) {
-        await player(id, "start", sender.documentId, origin);
-      }
+      if (saved) await startPlayer(saved, origin, sender.documentId);
       return {ok: true};
     }).then(respond, () => respond({ok: false}));
     return true;
@@ -341,7 +447,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   // Both the options page and the standalone confirmation have a sender tab.
   const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL("popup.html");
   const contentTab = fromPopup ? null : sender.tab;
-  if (contentTab && msg.action !== "restore") return;
+  if (contentTab && (sender.frameId !== 0 || !["restore", "fitAspect", "toggleFullscreen"].includes(msg.action))) return;
   if (["siteStatus", "addSite", "removeSite", "editSite", "setSiteEnabled", "grantFailed"].includes(msg.action)) {
     enqueue(() => manageSite(msg)).then(respond, error => respond({ok: false, message: error.message}));
     return true;
@@ -354,7 +460,8 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       if (siteOrigin((await chrome.tabs.get(id)).url) !== msg.origin) throw new Error("탭 주소가 바뀌었습니다.");
       if (await record(id)) return {ok: true, active: true};
     }
-    return perform(msg.action, id, contentTab ? undefined : msg.area, msg.layout, msg.origin);
+    return perform(msg.action, id, contentTab ? undefined : msg.area, msg.layout, msg.origin,
+      !!contentTab && msg.fromEscape === true);
   })
     .then(respond, error => respond({ok: false, message: error.message}));
   return true;
@@ -434,6 +541,18 @@ function onCommand(command, tab) {
   });
 }
 chrome.commands.onCommand.addListener(onCommand);
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== "local" || !changes["hide-top-hint"]) return;
+  const hide = changes["hide-top-hint"].newValue === true;
+  return enqueue(async () => {
+    const records = Object.entries(await windowRecords.get(null)).filter(([name]) => name.startsWith("window-tab-"));
+    await Promise.allSettled(records.map(async ([, saved]) => {
+      if ((await chrome.tabs.get(saved.tabId)).windowId === saved.popup) {
+        await player(saved.tabId, "config", undefined, undefined, hide);
+      }
+    }));
+  });
+});
 chrome.windows?.onRemoved?.addListener(id => {
   if (promptWindowId === id) promptWindowId = null;
   if (pendingPrompt?.windowId === id) pendingPrompt = null;
@@ -472,7 +591,7 @@ chrome.tabs.onUpdated.addListener((id, change) => {
     try {
       const ready = await inject(id);
       if (ready.active) return;
-      if ((await chrome.tabs.get(id)).windowId === saved.popup) await player(id, "start", undefined, ready.customOrigin);
+      await startPlayer(saved, ready.customOrigin);
     } catch (error) {
       try {
         // Even an unregistered document may have a live receiver. Stop it, but
