@@ -196,25 +196,44 @@ async function pendingChat({page, id, worker, toggle}) {
 }
 async function narrowBar({page, id, worker, toggle}) {
   await toggle();
-  await worker.evaluate(tabId => player(tabId, "config", undefined, undefined, false, true, undefined, true), id);
-  for (const width of [250, 195, 133]) {
-    await page.setViewportSize({width, height: 260});
-    for (const direction of ["rtl", "ltr"]) {
-      await page.evaluate(value => { document.documentElement.dir = value; }, direction);
-      await page.mouse.move(20, 10);
-      const hit = await worker.evaluate(async tabId => (await chrome.scripting.executeScript({target: {tabId}, func: () => {
-        const root = chrome.dom.openOrClosedShadowRoot(document.querySelector("body > div[popover]"));
-        return Array.from(root.querySelectorAll("button"), button => {
-          const r = button.getBoundingClientRect();
-          return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
-            root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === button;
-        });
-      }}))[0].result, id);
-      assert.deepEqual(hit, [true, true, true, true]);
+  const layout = () => worker.evaluate(async tabId => (await chrome.scripting.executeScript({target: {tabId}, func: () => {
+    const root = chrome.dom.openOrClosedShadowRoot(document.querySelector("body > div[popover]"));
+    const tile = root.querySelector('[data-action="tile"]');
+    const hit = Array.from(root.querySelectorAll("button"), button => {
+      const r = button.getBoundingClientRect();
+      return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+        root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === button;
+    });
+    const bar = root.querySelector("[role=group]");
+    return {hit, text: tile.innerText, active: tile.dataset.active === "true", aria: tile.getAttribute("aria-label"),
+      fits: bar.scrollWidth <= bar.clientWidth && tile.scrollWidth <= tile.clientWidth,
+      line: [...bar.children].every(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.top < tile.getBoundingClientRect().bottom &&
+          rect.bottom > tile.getBoundingClientRect().top;
+      })};
+  }}))[0].result, id);
+  for (const [helper, active, text] of [[true, true, "프레임리스 해제"], [true, false, "프레임리스"], [false, false, "4분할"]]) {
+    await worker.evaluate(({id, active, helper}) =>
+      player(id, "config", undefined, undefined, false, true, undefined, active, helper), {id, active, helper});
+    for (const width of [260, 250, 195, 133]) {
+      await page.setViewportSize({width, height: 260});
+      for (const direction of ["rtl", "ltr"]) {
+        await page.evaluate(value => { document.documentElement.dir = value; }, direction);
+        await page.mouse.move(20, 10);
+        const result = await layout();
+        assert.deepEqual(result.hit, [true, true, true, true]);
+        assert.equal(result.active, active);
+        assert.equal(result.text, active && width < 260 ? "해제" : text);
+        assert.equal(result.aria, active ? "프레임리스 해제" : null);
+        assert.ok(result.fits, width + " " + direction + " " + text);
+        if (width >= 260) assert.equal(result.line, true);
+      }
     }
   }
   await toggle();
   console.log("PASS D-EXT-15 all controls remain clickable at narrow LTR and RTL widths");
+  console.log("PASS helper labels fit at 260px and collapse only the active release text on narrower bars");
 }
 
 async function run() {
@@ -513,9 +532,10 @@ async function run() {
       await video.play();
     }, article("source-test", "").replace('data-video-id=""', ""));
     await toggle();
-    const sendPlayer = (method, hideHint, fullscreen, borderless) => worker.evaluate(({id, method, hideHint, fullscreen, borderless}) =>
-      player(id, method, undefined, "https://www.youtube.com/*", hideHint, fullscreen, undefined, borderless),
-      {id: tab.id, method, hideHint, fullscreen, borderless});
+    const sendPlayer = (method, hideHint, fullscreen, borderless, helper) =>
+      worker.evaluate(({id, method, hideHint, fullscreen, borderless, helper}) =>
+        player(id, method, undefined, "https://www.youtube.com/*", hideHint, fullscreen, undefined, borderless, helper),
+      {id: tab.id, method, hideHint, fullscreen, borderless, helper});
     const expectedMetrics = await page.evaluate(() => ({
       ratio: 16 / 9, frameWidth: Math.max(0, outerWidth - innerWidth), frameHeight: Math.max(0, outerHeight - innerHeight),
       area: {left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight}
@@ -538,7 +558,7 @@ async function run() {
     await page.mouse.move(40, 10);
     assert.equal(await hint.count(), 0);
     assert.equal(await fullscreenText(), "전체화면 해제");
-    await sendPlayer("open", true, false);
+    await sendPlayer("open", true, false, undefined, false);
     assert.equal(await fullscreenText(), "전체화면");
     await sendPlayer("start", true, true);
     assert.equal(await fullscreenText(), "전체화면 해제");
@@ -547,23 +567,35 @@ async function run() {
     console.log("PASS open, start and partial config update the fullscreen label without enabling a hidden bar");
     const tileControl = panelRoot + '.querySelector(\'[data-action="tile"]\')';
     const tileText = () => evaluate(tileControl + ".textContent");
-    assert.equal(await tileText(), "분할");
-    assert.equal(await evaluate(tileControl + ".title"), "영상 창 분할 배치 또는 보더리스 해제");
+    assert.equal(await tileText(), "4분할");
+    assert.equal(await evaluate(tileControl + ".title"), "영상 창 분할 배치 또는 프레임리스 해제");
     await sendPlayer("open", true, true, true);
-    assert.equal(await tileText(), "분할 해제");
+    assert.equal(await tileText(), "프레임리스 해제");
     await sendPlayer("start", true, true, false);
-    assert.equal(await tileText(), "분할");
+    assert.equal(await tileText(), "4분할");
     await sendPlayer("config", undefined, undefined, true);
     await page.mouse.move(42, 10);
     assert.equal(await hint.count(), 0);
-    assert.equal(await tileText(), "분할 해제");
+    assert.equal(await tileText(), "프레임리스 해제");
     assert.equal(await fullscreenText(), "전체화면 해제");
     await sendPlayer("config", undefined, false);
-    assert.equal(await tileText(), "분할 해제");
+    assert.equal(await tileText(), "프레임리스 해제");
     await sendPlayer("config", undefined, undefined, false);
-    assert.equal(await tileText(), "분할");
+    assert.equal(await tileText(), "4분할");
     assert.equal(await fullscreenText(), "전체화면");
     console.log("PASS tile labels follow open, start and partial config independently of fullscreen and hidden hints");
+    await sendPlayer("start", true, false, false, true);
+    assert.equal(await tileText(), "프레임리스");
+    await sendPlayer("config", undefined, undefined, true);
+    assert.equal(await tileText(), "프레임리스 해제");
+    assert.equal(await evaluate(tileControl + ".dataset.active"), "true");
+    await sendPlayer("config", undefined, undefined, false);
+    assert.equal(await tileText(), "프레임리스");
+    assert.equal(await evaluate(tileControl + ".hasAttribute('data-active')"), false);
+    await sendPlayer("config", undefined, undefined, undefined, false);
+    assert.equal(await tileText(), "4분할");
+    assert.equal(await hint.count(), 0);
+    console.log("PASS helper availability, active styling and hidden hint update independently on partial config");
 
     // Reject a real Escape request once. The normally hidden panel may show
     // the error, but leaving the top edge must also remove it from the top layer.
@@ -589,7 +621,7 @@ async function run() {
     // Check both longest labels together, including the Esc hint and the panel edges.
     const originalViewport = page.viewportSize();
     await sendPlayer("config", undefined, true, true);
-    for (const width of [260, 280, 291, 300, 310, 311, 320, 360, 361]) {
+    for (const width of [260, 279, 280, 291, 300, 310, 311, 320, 329, 330, 360, 361]) {
       await page.setViewportSize({width, height: 450});
       await page.mouse.move(30, 10);
       const layout = await evaluate(`(() => {
@@ -600,7 +632,7 @@ async function run() {
           rects.every((r, i) => r.left >= 0 && r.right <= innerWidth && (!i || r.left >= rects[i - 1].right)),
           rects[0].height <= rects[1].height && rects.slice(1).every(r => r.top === rects[1].top)];
       })()`);
-      assert.deepEqual(layout, [width, "Esc", "비율 맞춤", "분할 해제", "전체화면 해제", "복구", true, true, true]);
+      assert.deepEqual(layout, [width, "Esc", "비율 맞춤", "프레임리스 해제", "전체화면 해제", "복구", true, true, true]);
     }
     await page.setViewportSize(originalViewport);
     console.log("PASS five mini bar items fit on one line from 260px through both responsive breakpoints");
@@ -616,7 +648,7 @@ async function run() {
         return {ok: true, borderless: tileClicks.length === 1};
       }; 0`);
     try {
-      for (const text of ["분할 해제", "분할"]) {
+      for (const text of ["프레임리스 해제", "4분할"]) {
         await page.mouse.move(25, 10);
         const [x, y] = await evaluate(`(() => {
           const r = ${tileControl}.getBoundingClientRect();
@@ -931,7 +963,7 @@ async function run() {
     assert.equal(await evaluate("typeof markReady === 'function'"), true);
     try {
       await sendPlayer("config", undefined, undefined, true);
-      assert.equal(await tileText(), "분할 해제");
+      assert.equal(await tileText(), "프레임리스 해제");
       await evaluate("globalThis.tileRef = new WeakRef(" + tileControl + "); 0");
       await mark(token);
       assert.equal(await page.title(), token + " Cleanup");

@@ -15,7 +15,10 @@
       <button id="fit-aspect" disabled>비율 맞춤</button>
       <button id="fullscreen" disabled>전체화면 (상단 바 숨김)</button>
     </div>
-    <button id="tile-action" hidden disabled></button>
+    <div id="layout-actions" hidden>
+      <button id="tile-grid" disabled>기본 4분할</button>
+      <button id="tile-action" disabled>프레임리스</button>
+    </div>
     <section aria-label="사이트 관리">
       <p id="host">현재 사이트</p>
       <button id="site" disabled>사이트 확인 중…</button>
@@ -23,7 +26,7 @@
     <button id="open-manage">사이트 관리 페이지 열기 (<span id="site-count">0</span>)</button>
     <footer hidden>
       <div id="toggle-keys" hidden><span>창 전환 단축키</span><kbd id="shortcut"></kbd></div>
-      <div id="tile-keys" hidden><span>분할·보더리스 단축키</span><kbd id="tile-shortcut"></kbd></div>
+      <div id="tile-keys" hidden><span>분할·프레임리스 단축키</span><kbd id="tile-shortcut"></kbd></div>
     </footer>
   </main>
   <main id="manage" hidden>
@@ -52,11 +55,11 @@
         <input id="hide-top-hint" type="checkbox" role="switch" aria-labelledby="hint-label" aria-describedby="hint-note" disabled>
       </label>
       <label>
-        <span id="cover-label">작업 표시줄까지 채우기 (보더리스 풀스크린 분할)</span>
+        <span id="cover-label">작업 표시줄까지 채우기 (프레임리스 풀스크린 분할)</span>
         <input id="borderless-cover-taskbar" type="checkbox" role="switch" aria-labelledby="cover-label" disabled>
       </label>
       <div id="helper">
-        <h3>보더리스 분할 도우미 연동</h3>
+        <h3>프레임리스 분할 도우미 연동</h3>
         <p id="helper-status" role="status">연결 확인 중…</p>
         <button id="check-helper">연결 다시 확인</button>
         <small id="extension-id"></small>

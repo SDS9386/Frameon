@@ -856,12 +856,14 @@ async function exerciseSites() {
     const toolbarOff = await popup(youtube.id);
     assert.equal(await toolbarOff.locator("#site").textContent(), "이 사이트 끄기");
     assert.equal(await toolbarOff.locator("#tile-action").isVisible(), true);
-    assert.equal(await toolbarOff.locator("#tile-action").textContent(), "보더리스 분할 해제");
+    assert.equal(await toolbarOff.locator("#tile-action").textContent(), "프레임리스 해제");
     await click(toolbarOff, "#site");
     await idle(toolbarOff);
     assert.deepEqual(await toolbarOff.evaluate(() => requests), []);
     assert.deepEqual(await inspect(youtube.id), off);
     assert.equal(await toolbarOff.locator("#tile-action").isVisible(), false);
+    assert.equal(await toolbarOff.locator("#layout-actions").isVisible(), false);
+    assert.equal(await toolbarOff.locator("#tile-grid").isDisabled(), true);
     assert.equal(await worker.evaluate(() => borderlessIncognito), null);
     console.log("PASS site OFF immediately removes the toolbar layout action after the last popup closes");
     await switches.locator('#site-list [role="switch"]:not(:checked)').waitFor();
@@ -1731,17 +1733,8 @@ async function exerciseNative() {
     await context.route("https://www.youtube.com/**", r => r.fulfill({
       contentType: "text/html", body: '<title>Live</title><div id="movie_player"><video controls></video></div>'
     }));
-    const pages = [], ids = [];
-    for (const name of ["a", "b"]) {
-      const page = await context.newPage();
-      await page.goto("https://www.youtube.com/watch?v=" + name);
-      const tabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, page.url());
-      await worker.evaluate(id => enqueue(() => perform("toggle", id)), tabId);
-      pages.push(page);
-      ids.push(tabId);
-    }
     await worker.evaluate(() => {
-      const h = globalThis.helper = {calls: [], configs: [], closed: 0, mode: "normal"};
+      const h = globalThis.helper = {calls: [], configs: [], closed: 0, mode: "slow"};
       const send = chrome.tabs.sendMessage;
       chrome.tabs.sendMessage = async (tabId, msg, ...args) => {
         if (msg.method === "mark") await h.beforeMark?.(tabId);
@@ -1777,6 +1770,15 @@ async function exerciseNative() {
         return port;
       };
     });
+    const pages = [], ids = [];
+    for (const name of ["a", "b"]) {
+      const page = await context.newPage();
+      await page.goto("https://www.youtube.com/watch?v=" + name);
+      const tabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, page.url());
+      await worker.evaluate(id => enqueue(() => perform("toggle", id)), tabId);
+      pages.push(page);
+      ids.push(tabId);
+    }
     const shortcut = () => worker.evaluate(async id => onCommand("tile", await chrome.tabs.get(id)), ids[0]);
     const checkLabels = async (text, targets = ids) => {
       const labels = await worker.evaluate(async targets => {
@@ -1800,6 +1802,23 @@ async function exerciseNative() {
       const s = await state();
       assert.deepEqual([s.connected, s.active, s.count, s.requests], [false, false, 0, 0]);
     };
+    // Both windows must open before the single, deliberately stalled ping replies.
+    await checkLabels("분할");
+    const probing = await state();
+    assert.deepEqual(probing.calls.map(m => m.type), ["ping"]);
+    assert.equal(probing.requests, 1);
+    const cachedHelper = () => worker.evaluate(async () => (await chrome.storage.session.get("helperAvailable")).helperAvailable);
+    await worker.evaluate(async () => {
+      helper.mode = "normal";
+      helper.receive({id: helper.calls[0].id, ok: true, version: "1.9.0", active: false});
+      await helperProbe;
+    });
+    await checkLabels("프레임리스");
+    await clean();
+    assert.equal(await cachedHelper(), true);
+    assert.equal((await state()).closed, 1);
+    await worker.evaluate(() => { helper.calls = []; helper.configs = []; helper.closed = 0; });
+    console.log("PASS two windows open without waiting for one shared ping and both receive the cached helper label");
     await shortcut();
     let result = await state();
     assert.equal(result.name, "com.frameon.borderless");
@@ -1811,17 +1830,17 @@ async function exerciseNative() {
     assert.equal(new Set(apply.tokens).size, 2);
     for (const token of apply.tokens) assert.match(token, /^FrameonMark-[0-9a-f]{16}$/);
     assert.deepEqual([result.connected, result.active, result.count], [true, true, 2]);
-    await checkLabels("분할 해제");
+    await checkLabels("프레임리스 해제");
     assert.deepEqual(await Promise.all(pages.map(page => page.title())), ["Live", "Live"]);
     await worker.evaluate(() => onCommand("tile", undefined));
     await clean();
     assert.equal((await state()).calls.at(-1).type, "restore");
     assert.equal((await state()).closed, 1);
     console.log("PASS native shortcut marks two popups, applies distinct tokens, unmarks and releases without a tab");
-    await checkLabels("분할");
+    await checkLabels("프레임리스");
     const configs = await worker.evaluate(() => helper.configs);
     assert.deepEqual(configs, [true, false].flatMap(borderless => ids.map(tabId => ({
-      tabId, msg: {action: "player", method: "config", borderless}
+      tabId, msg: {action: "player", method: "config", borderless, helper: true}
     }))));
     console.log("PASS shortcut ON and OFF send only the split label to both live video popups once");
 
@@ -1844,7 +1863,7 @@ async function exerciseNative() {
       try {
         const frames = await chrome.scripting.executeScript({target: {tabId, allFrames: true}, args: [child], func: async child => {
           if ((self !== top) !== child) return;
-          const response = await chrome.runtime.sendMessage({action: "tile", tabId: -1,
+          const response = await chrome.runtime.sendMessage({action: "tile", mode: "grid", tabId: -1,
             area: {left: 1, top: 1, width: 100, height: 200}, layout: {mode: "column"}, origin: "https://other.test/*"})
             .catch(() => null);
           return response?.borderless ?? null;
@@ -1859,25 +1878,25 @@ async function exerciseNative() {
     assert.equal(denied.received, null);
     await clean();
     assert.deepEqual(await contentTile(false), {frame: 0, value: true, received: [ids[0], true, true, true]});
-    await checkLabels("분할 해제");
+    await checkLabels("프레임리스 해제");
     console.log("PASS only top-frame tile is accepted and sender-supplied tab, area, layout and origin are ignored");
     await pages[1].reload();
     await pages[1].locator("#movie_player:popover-open").waitFor();
-    await checkLabels("분할 해제");
+    await checkLabels("프레임리스 해제");
     const extra = await context.newPage();
     await extra.goto("https://www.youtube.com/watch?v=new");
     const extraId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, extra.url());
     await worker.evaluate(id => enqueue(() => perform("toggle", id)), extraId);
-    await checkLabels("분할 해제", [...ids, extraId]);
+    await checkLabels("프레임리스 해제", [...ids, extraId]);
     console.log("PASS reload and newly opened players inherit the active split label");
     await worker.evaluate(() => helper.drop());
-    await checkLabels("분할", [...ids, extraId]);
+    await checkLabels("프레임리스", [...ids, extraId]);
     await clean();
     await worker.evaluate(id => enqueue(() => perform("restore", id)), extraId);
     await extra.close();
     console.log("PASS unexpected native disconnection resets every open mini bar");
     // Use the real capture listener and message route for both directions.
-    for (const [index, text] of [[0, "분할 해제"], [1, "분할"]]) {
+    for (const [index, text] of [[0, "프레임리스 해제"], [1, "프레임리스"]]) {
       const page = pages[index];
       await page.bringToFront();
       await page.mouse.move(25, 10);
@@ -1909,6 +1928,8 @@ async function exerciseNative() {
     await worker.evaluate(() => { helper.mode = "missing"; });
     await shortcut();
     await clean();
+    await checkLabels("4분할");
+    assert.equal(await cachedHelper(), false);
     const fallback = await worker.evaluate(async ids => Promise.all(ids.map(async id => {
       const w = await chrome.windows.get((await record(id)).popup);
       return [w.left, w.top, w.width, w.height];
@@ -1922,12 +1943,17 @@ async function exerciseNative() {
     const url = "chrome-extension://" + id + "/popup.html";
     await manager.goto(url + "?page=manage");
     await manager.locator("#check-helper:enabled").waitFor();
+    assert.equal(await manager.locator("#helper h3").textContent(), "프레임리스 분할 도우미 연동");
+    assert.equal(await manager.locator("#cover-label").textContent(), "작업 표시줄까지 채우기 (프레임리스 풀스크린 분할)");
     assert.equal(await manager.locator("#helper-status").textContent(), "미설치 — 기본 4분할로 동작");
     assert.equal(await manager.locator("#extension-id").textContent(), "확장 ID: " + id);
     await worker.evaluate(() => { helper.mode = "normal"; });
     await manager.locator("#check-helper").click();
     await manager.getByText("연결됨 (v1.9.0)").waitFor();
     await clean();
+    await checkLabels("프레임리스");
+    assert.equal(await cachedHelper(), true);
+    console.log("PASS shortcut fallback and management recheck synchronize missing and installed helper labels");
     const cover = manager.locator("#borderless-cover-taskbar");
     assert.equal(await cover.isChecked(), true);
     await shortcut();
@@ -1950,10 +1976,10 @@ async function exerciseNative() {
     await worker.evaluate(() => helper.receive({event: "state", active: true, count: 1}));
     assert.equal((await state()).count, 1);
     assert.equal((await state()).connected, true);
-    await checkLabels("분할 해제");
+    await checkLabels("프레임리스 해제");
     await worker.evaluate(() => helper.receive({event: "state", active: false, count: 0}));
     await clean();
-    await checkLabels("분할");
+    await checkLabels("프레임리스");
     console.log("PASS host state changes leave split labels active until the last popup is released");
     console.log("PASS unsolicited zero-count state releases the last native connection");
     const toolbar = await context.newPage();
@@ -1965,23 +1991,80 @@ async function exerciseNative() {
     await toolbar.goto(url + "?toolbar");
     const tile = toolbar.locator("#tile-action:enabled");
     await tile.waitFor();
-    assert.equal(await tile.textContent(), "영상 창 분할 배치");
+    assert.equal(await tile.textContent(), "프레임리스");
     assert.equal(await toolbar.locator("#shortcut").textContent(), "Alt + Shift + V");
+    assert.equal(await toolbar.locator("#tile-keys span").textContent(), "분할·프레임리스 단축키");
     assert.equal(await toolbar.locator("#tile-shortcut").textContent(), "Alt + Shift + G");
+    const grid = toolbar.locator("#tile-grid");
+    const checkRow = async active => {
+      assert.equal(await grid.textContent(), "기본 4분할");
+      assert.equal(await grid.isDisabled(), active);
+      assert.equal(await tile.evaluate(el => el.classList.contains("active")), active);
+      const row = await toolbar.locator("#layout-actions").evaluate(el => {
+        const [a, b] = Array.from(el.children, button => button.getBoundingClientRect());
+        return [innerWidth, document.documentElement.scrollWidth - innerWidth, a.top === b.top,
+          a.width === b.width, b.left - a.right, el.scrollWidth - el.clientWidth,
+          [...el.children].every(button => button.scrollWidth <= button.clientWidth)];
+      });
+      assert.deepEqual(row, [288, 0, true, true, 6, 0, true]);
+    };
+    const bounds = () => worker.evaluate(async ids => Promise.all(ids.map(async id => {
+      const {left, top, width, height} = await chrome.windows.get((await record(id)).popup);
+      return [left, top, width, height];
+    })), ids);
+    const offsetFirst = () => worker.evaluate(async id => {
+      await chrome.windows.update((await record(id)).popup, {left: 120, top: 80, width: 650, height: 420});
+    }, ids[0]);
+    await checkRow(false);
+    await offsetFirst();
+    const beforeGrid = (await state()).calls.length;
+    await grid.click();
+    await toolbar.locator("#status").filter({hasText: "2개 중 2개 창을 배치했습니다."}).waitFor();
+    assert.deepEqual(await bounds(), fallback);
+    assert.equal((await state()).calls.length, beforeGrid);
+    await checkLabels("프레임리스");
+    console.log("PASS explicit toolbar grid uses four cells without touching an installed native host");
     await tile.click();
-    await toolbar.getByText("보더리스 분할 해제", {exact: true}).waitFor();
-    await checkLabels("분할 해제");
+    await toolbar.getByText("프레임리스 해제", {exact: true}).waitFor();
+    await checkLabels("프레임리스 해제");
+    await checkRow(true);
+    const blocked = await toolbar.evaluate(tabId =>
+      chrome.runtime.sendMessage({action: "tile", mode: "grid", tabId}), ids[0]);
+    assert.deepEqual(blocked, {ok: false, message: "먼저 프레임리스 분할을 해제하세요."});
+    assert.equal((await state()).active, true);
+    console.log("PASS borderless ownership highlights its button, disables grid and rejects a stale grid request");
     assert.equal((await state()).calls.findLast(m => m.type === "apply").coverTaskbar, false);
     assert.ok(await toolbar.evaluate(() => innerWidth === 288 && document.documentElement.scrollWidth <= innerWidth));
     await tile.click();
-    await toolbar.getByText("영상 창 분할 배치", {exact: true}).waitFor();
-    await checkLabels("분할");
+    await toolbar.getByText("프레임리스", {exact: true}).waitFor();
+    await checkLabels("프레임리스");
+    await checkRow(false);
     await clean();
     console.log("PASS 288px toolbar shows both shortcuts and toggles borderless layout without overflow");
+    await worker.evaluate(() => { helper.mode = "missing"; });
+    await offsetFirst();
+    const originalBounds = await bounds();
+    assert.notDeepEqual(originalBounds, fallback);
+    await tile.click();
+    await toolbar.locator("#status").filter({hasText: "배포 폴더에서 보더리스 도우미 설치.bat를 실행하세요."}).waitFor();
+    assert.deepEqual(await bounds(), originalBounds);
+    await checkRow(false);
+    await checkLabels("4분할");
+    await clean();
+    await worker.evaluate(() => { helper.mode = "normal"; });
+    await tile.click();
+    await toolbar.getByText("프레임리스 해제", {exact: true}).waitFor();
+    await checkLabels("프레임리스 해제");
+    await tile.click();
+    await toolbar.getByText("프레임리스", {exact: true}).waitFor();
+    await checkLabels("프레임리스");
+    console.log("PASS a missing explicit helper shows installation guidance without moving windows and retries after installation");
     for (const target of ids) await worker.evaluate(id => enqueue(() => perform("restore", id)), target);
     await toolbar.reload();
     await toolbar.locator("#toggle:enabled").waitFor();
     assert.equal(await toolbar.locator("#tile-action").isVisible(), false);
+    assert.equal(await toolbar.locator("#layout-actions").isVisible(), false);
+    assert.equal(await grid.isVisible(), false);
     await assert.rejects(worker.evaluate(id => enqueue(() => perform("tile", id)), ids[0]), /먼저 방송을 영상 창으로 여세요/);
     await clean();
     console.log("PASS zero open windows hide the toolbar action and reject native layout without opening a port");
@@ -2005,8 +2088,8 @@ async function exerciseNative() {
       const owner = ids[i], other = ids[1 - i];
       const start = await act("tile", owner);
       assert.deepEqual([start.openCount, start.borderless], [1, true]);
-      await checkLabels("분할 해제", [owner]);
-      await checkLabels("분할", [other]);
+      await checkLabels("프레임리스 해제", [owner]);
+      await checkLabels("프레임리스", [other]);
       assert.equal((await act("status", other)).borderless, false);
       const beforeProbe = (await state()).calls.length;
       const info = await act("helperStatus", other);
@@ -2016,7 +2099,7 @@ async function exerciseNative() {
       if (i) await worker.evaluate(() => onCommand("tile", undefined));
       assert.equal((await act("status", owner)).borderless, true);
       await act("tile", owner);
-      await checkLabels("분할");
+      await checkLabels("프레임리스");
       await clean();
     }
     await worker.evaluate(() => helper.resetModes());
@@ -2039,7 +2122,7 @@ async function exerciseNative() {
       await worker.evaluate(() => { helper.configs = []; });
       await assert.rejects(act("tile"), /실패|배치할 수 없습니다|연결이 종료/);
       await clean();
-      await checkLabels("분할");
+      await checkLabels("프레임리스");
       assert.deepEqual(await states(), original);
       assert.equal(await worker.evaluate(() => helper.configs.length), 0);
     }
@@ -2080,21 +2163,21 @@ async function exerciseNative() {
     await shortcut();
     const calls = (await state()).calls.length;
     await tile.click();
-    await toolbar.getByText("보더리스 분할 해제", {exact: true}).waitFor();
+    await toolbar.getByText("프레임리스 해제", {exact: true}).waitFor();
     assert.equal((await state()).calls.length, calls);
     await mode("missing");
     await tile.click();
-    await toolbar.getByText("영상 창 분할 배치", {exact: true}).waitFor();
+    await toolbar.getByText("프레임리스", {exact: true}).waitFor();
     assert.match(await toolbar.locator("#status").textContent(), /연결이 종료/);
     await clean();
     await mode("normal");
     await shortcut();
     await toolbar.reload();
-    await toolbar.getByText("보더리스 분할 해제", {exact: true}).waitFor();
+    await toolbar.getByText("프레임리스 해제", {exact: true}).waitFor();
     await worker.evaluate(() => helper.drop());
     const dropped = (await state()).calls.length;
     await tile.click();
-    await toolbar.getByText("영상 창 분할 배치", {exact: true}).waitFor();
+    await toolbar.getByText("프레임리스", {exact: true}).waitFor();
     assert.equal((await state()).calls.length, dropped);
     await clean();
     console.log("PASS stale toolbar actions refresh instead of reversing intent and preserve disconnection errors");
@@ -2153,7 +2236,7 @@ async function exerciseNative() {
 
 // Deterministic event delivery for interleavings that real Chrome cannot
 // guarantee (in particular onReplaced and the native retry deadline).
-async function withWorkerFixture(test, {popup = true} = {}) {
+async function withWorkerFixture(test, {popup = true, session = {}, connectNative} = {}) {
   const fs = require("node:fs"), vm = require("node:vm");
   const read = file => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
   const events = {}, timers = new Map(), messages = [], removed = [], scripts = new Map();
@@ -2175,9 +2258,9 @@ async function withWorkerFixture(test, {popup = true} = {}) {
     async remove(keys) { for (const k of [keys].flat()) delete data[k]; }
   });
   const chrome = {
-    runtime: {id: "fixture", getManifest: () => JSON.parse(read("manifest.json")), getURL: f => "extension://" + f,
+    runtime: {id: "fixture", connectNative, getManifest: () => JSON.parse(read("manifest.json")), getURL: f => "extension://" + f,
       onMessage: event("receive"), onStartup: event("startup"), onInstalled: event("install")},
-    storage: {local: store(local), session: store({}), onChanged: event("storage")},
+    storage: {local: store(local), session: store(session), onChanged: event("storage")},
     commands: {onCommand: event("shortcut"), async getAll() { return []; }},
     action: {async openPopup() {}, async getBadgeText() { return ""; }, async setBadgeText() {}, async setTitle() {}},
     windows: {onBoundsChanged: event("bounds"), async getAll() {
@@ -2347,6 +2430,34 @@ async function failedFit({chrome, api, win, tab, events, messages, local}) {
   assert.ok(!("preFullscreenState" in local["window-tab-7"]));
   console.log("PASS D-EXT-14 external fullscreen exit synchronizes the player and previous state");
 }
+async function exerciseHelperCache() {
+  for (const [cached, apiPresent] of [[true, true], [false, true], [true, false]]) {
+    let connections = 0;
+    const connectNative = apiPresent ? () => { connections++; throw Error("unexpected native probe"); } : undefined;
+    const session = {helperAvailable: cached};
+    await withWorkerFixture(async ({api, events, tab, origin, messages}) => {
+      const expected = apiPresent && cached;
+      const initial = messages.filter(m => m.method === "config");
+      assert.deepEqual(initial.map(m => [m.helper, m.borderless]), [[expected, false]]);
+      await api.registerSite(origin);
+      const reply = await new Promise(resolve => events.receive({action: "resume"},
+        {tab, frameId: 0, url: tab.url, documentId: "restored"}, resolve));
+      assert.equal(reply.ok, true);
+      await api.waitNative();
+      assert.equal(messages.at(-1).method, "start");
+      assert.equal(messages.at(-1).helper, expected);
+      assert.equal(connections, 0);
+      assert.equal(session.helperAvailable, expected);
+      if (!apiPresent) {
+        const response = await new Promise(resolve => events.receive(
+          {action: "tile", mode: "borderless", tabId: tab.id}, {}, resolve));
+        assert.equal(response.ok, false);
+        assert.equal(response.message, "배포 폴더에서 보더리스 도우미 설치.bat를 실행하세요.");
+      }
+    }, {session, connectNative});
+  }
+  console.log("PASS worker restart and document resume reuse session availability unless the native API is missing");
+}
 async function pendingNative({chrome, api, events, tab, advance}) {
   const calls = [];
   let receive, disconnected = 0;
@@ -2433,6 +2544,7 @@ async function failedNativeRestore({chrome, api, tab, events, advance}) {
 async function run() {
   for (const test of [earlyGrant, grantGeneration, promptWindows]) await withWorkerFixture(test, {popup: false});
   for (const test of [coldReplacement, failedFit, pendingNative, failedNativeRestore]) await withWorkerFixture(test);
+  await exerciseHelperCache();
   await exerciseNative();
   await exerciseDisplay();
   await exercisePermissions();

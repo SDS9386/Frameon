@@ -16,6 +16,7 @@ let refreshVersion = 0;
 let refreshAfterChange = false;
 let targetGone = false;
 let tileActive = false;
+let tileOpenCount = 0;
 
 const grantChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("frameon-grants") : null;
 let requesting;
@@ -81,13 +82,17 @@ function normalizeAddress(input) {
   return url.protocol + "//" + url.hostname + "/*";
 }
 
+function updateLayoutButtons() {
+  $("#tile-grid").disabled = busy || !tileOpenCount || tileActive;
+  $("#tile-action").disabled = busy || (!tileOpenCount && !tileActive);
+}
 function setBusy(value) {
   busy = value;
   if (managing() && value) refreshVersion++;
   $("#open-manage").disabled = value;
   $("#add-site").disabled = addInput.disabled = value;
   toggle.disabled = value;
-  $("#tile-action").disabled = value;
+  updateLayoutButtons();
   $("#fit-aspect").disabled = $("#fullscreen").disabled = value;
   siteButton.disabled = value || !site?.origin;
   $("#confirm").disabled = $("#cancel").disabled = value;
@@ -355,9 +360,12 @@ document.addEventListener("keydown", event => {
 function showWindowActions(active, fullscreen, openCount, borderless) {
   if (openCount !== undefined) {
     const tile = $("#tile-action");
+    tileOpenCount = openCount;
     tileActive = borderless === true;
-    tile.hidden = !openCount && !tileActive;
-    tile.textContent = tileActive ? "보더리스 분할 해제" : "영상 창 분할 배치";
+    $("#layout-actions").hidden = !openCount && !tileActive;
+    tile.textContent = tileActive ? "프레임리스 해제" : "프레임리스";
+    tile.classList.toggle("active", tileActive);
+    updateLayoutButtons();
   }
   toggle.textContent = active ? "일반 탭으로 복구" : "영상 창 열기";
   $("#window-actions").hidden = !active;
@@ -368,12 +376,15 @@ function showToggle(result) {
   showWindowActions(result.active, result.fullscreen, result.openCount, result.borderless);
   status.textContent = result.message || "";
 }
-async function windowAction(action) {
+async function windowAction(action, layoutMode) {
   if (busy) return;
   setBusy(true);
   try {
     const message = {action, tabId};
-    if (action === "tile") message.expectedBorderless = tileActive;
+    if (action === "tile") {
+      message.mode = layoutMode;
+      if (layoutMode === "borderless") message.expectedBorderless = tileActive;
+    }
     showToggle(await chrome.runtime.sendMessage(message));
   } catch (error) {
     try { showToggle(await chrome.runtime.sendMessage({action: "status", tabId})); }
@@ -386,7 +397,8 @@ async function windowAction(action) {
 toggle.addEventListener("click", () => windowAction("toggle"));
 $("#fit-aspect").addEventListener("click", () => windowAction("fitAspect"));
 $("#fullscreen").addEventListener("click", () => windowAction("toggleFullscreen"));
-$("#tile-action").addEventListener("click", () => windowAction("tile"));
+$("#tile-grid").addEventListener("click", () => windowAction("tile", "grid"));
+$("#tile-action").addEventListener("click", () => windowAction("tile", "borderless"));
 
 $("#open-manage").addEventListener("click", async () => {
   if (busy) return;

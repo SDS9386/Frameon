@@ -22,6 +22,7 @@
   let panelRoot;
   let tileButton;
   let tileActive = false;
+  let helperAvailable = null;
   let fullscreenButton;
   let hideHint = false;
   let label;
@@ -596,10 +597,23 @@
   }
 
   const exitHint = "Esc";
-  function setBorderlessLabel(borderless) {
-    tileActive = borderless;
-    const text = borderless ? "분할 해제" : "분할";
-    if (tileButton && tileButton.textContent !== text) tileButton.textContent = text;
+  function setBorderlessLabel(borderless, helper) {
+    if (typeof borderless === "boolean") tileActive = borderless;
+    if (typeof helper === "boolean") helperAvailable = helper;
+    if (!tileButton) return;
+    if (tileActive) {
+      if (tileButton.dataset.active === "true") return;
+      tileButton.dataset.active = "true";
+      tileButton.setAttribute("aria-label", "프레임리스 해제");
+      const prefix = document.createElement("span");
+      prefix.textContent = "프레임리스 ";
+      tileButton.replaceChildren(prefix, "해제");
+    } else {
+      delete tileButton.dataset.active;
+      tileButton.removeAttribute("aria-label");
+      const text = helperAvailable === null ? "분할" : helperAvailable ? "프레임리스" : "4분할";
+      if (tileButton.textContent !== text) tileButton.textContent = text;
+    }
   }
   function setFullscreenLabel(fullscreen) {
     const text = fullscreen ? "전체화면 해제" : "전체화면";
@@ -658,20 +672,27 @@
       styles.textContent = `
         div { display:flex; align-items:center; gap:2px; background:#191921dc; border-radius:16px;
           padding:3px 5px; color:#fff7ef; font:12px/1.35 system-ui,sans-serif; }
-        span { padding:0 6px; color:#eaded9; overflow-wrap:anywhere; }
+        div > span { padding:0 6px; color:#eaded9; overflow-wrap:anywhere; }
+        div > span:not([data-error]) { white-space:nowrap; }
         button { border:0; border-radius:12px; padding:4px 8px; font:inherit; color:inherit;
           background:transparent; white-space:nowrap; pointer-events:auto; cursor:pointer; }
         button:hover, button:focus-visible { background:#ffffff26; color:#ffb599; }
-        @media (max-width:360px) { button { padding:4px 5px; } span { padding:0 3px; } }
-        @media (max-width:310px) {
+        button > span { pointer-events:none; }
+        button[data-active="true"] { color:#ffbea8; background:#593a36; box-shadow:inset 0 0 0 1px #ff9474; }
+        @media (max-width:360px) { button { padding:4px 5px; } div > span { padding:0 3px; } }
+        @media (max-width:329px) {
           div { padding:3px; gap:1px; font-size:11px; }
-          button { padding:5px 3px; } span { padding:0 2px; }
+          button { padding:5px 3px; } div > span { padding:0 2px; }
+        }
+        @media (max-width:279px) {
+          div { font-size:10px; }
+          button { padding:5px 2px; }
         }
         @media (max-width:259px) {
           div { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); box-sizing:border-box;
             width:calc(100vw - 8px); font-size:clamp(8px,7vw,11px); border-radius:10px; }
-          span { grid-column:1/-1; }
-          span:not([data-error]) { display:none; }
+          div > span { grid-column:1/-1; }
+          div > span:not([data-error]), button > span { display:none; }
           button { min-width:0; padding:3px 1px; white-space:normal; overflow-wrap:anywhere; }
         }
       `;
@@ -690,7 +711,7 @@
         if (action === "restore") button.title = "일반 탭으로 복구";
         if (action === "tile") {
           tileButton = button;
-          button.title = "영상 창 분할 배치 또는 보더리스 해제";
+          button.title = "영상 창 분할 배치 또는 프레임리스 해제";
         }
         if (action === "toggleFullscreen") {
           fullscreenButton = button;
@@ -1201,6 +1222,7 @@
     panel?.remove();
     panel = panelRoot = tileButton = fullscreenButton = label = null;
     tileActive = false;
+    helperAvailable = null;
     hideHint = false;
   }
   async function windowAction(action, fromEscape = false) {
@@ -1281,7 +1303,9 @@
           result.metrics = measureWindow();
         }
         if (typeof msg.fullscreen === "boolean") setFullscreenLabel(msg.fullscreen);
-        if (typeof msg.borderless === "boolean") setBorderlessLabel(msg.borderless);
+        if (typeof msg.borderless === "boolean" || typeof msg.helper === "boolean") {
+          setBorderlessLabel(msg.borderless, msg.helper);
+        }
       } else if (msg.method === "metrics") result.metrics = measureWindow();
       else if (msg.method === "mark") {
         if (typeof msg.token !== "string" || !/^FrameonMark-[0-9a-f]{16}$/.test(msg.token)) {
