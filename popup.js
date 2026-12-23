@@ -14,6 +14,7 @@ let shortcut;
 let refreshVersion = 0;
 let refreshAfterChange = false;
 let targetGone = false;
+let tileActive = false;
 
 const grantChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("frameon-grants") : null;
 let requesting;
@@ -81,7 +82,7 @@ function showSite(result, refresh = false) {
     renderList(refresh);
     return;
   }
-  if (site.active !== undefined) showWindowActions(site.active);
+  if (site.active !== undefined) showWindowActions(site.active, site.fullscreen, site.openCount, site.borderless);
   $("#host").textContent = site.origin?.slice(0, -2) || site.host || "현재 페이지";
   siteButton.textContent = !site.origin ? "이 페이지는 등록할 수 없어요" : site.registered ? "이 사이트 끄기"
     : site.sites.some(s => s.origin === site.origin) ? "이 사이트 켜기" : "이 사이트 추가";
@@ -341,8 +342,9 @@ document.addEventListener("keydown", event => {
 function showWindowActions(active, fullscreen, openCount, borderless) {
   if (openCount !== undefined) {
     const tile = $("#tile-action");
-    tile.hidden = !openCount && !borderless;
-    tile.textContent = borderless ? "보더리스 분할 해제" : "영상 창 분할 배치";
+    tileActive = borderless === true;
+    tile.hidden = !openCount && !tileActive;
+    tile.textContent = tileActive ? "보더리스 분할 해제" : "영상 창 분할 배치";
   }
   toggle.textContent = active ? "일반 탭으로 복구" : "영상 창 열기";
   $("#window-actions").hidden = !active;
@@ -357,8 +359,12 @@ async function windowAction(action) {
   if (busy) return;
   setBusy(true);
   try {
-    showToggle(await chrome.runtime.sendMessage({action, tabId}));
+    const message = {action, tabId};
+    if (action === "tile") message.expectedBorderless = tileActive;
+    showToggle(await chrome.runtime.sendMessage(message));
   } catch (error) {
+    try { showToggle(await chrome.runtime.sendMessage({action: "status", tabId})); }
+    catch { /* Keep the original action error if its tab also disappeared. */ }
     status.textContent = error.message;
   } finally {
     setBusy(false);
@@ -415,7 +421,9 @@ async function checkHelper() {
   $("#extension-id").textContent = "확장 ID: " + chrome.runtime.id;
   try {
     const result = await chrome.runtime.sendMessage({action: "helperStatus"});
-    message.textContent = result.installed ? "연결됨 (v" + result.version + ")" : "미설치 — 기본 4분할로 동작";
+    message.textContent = result.installed === true ? "연결됨 (v" + result.version + ")"
+      : result.installed === false ? "미설치 — 기본 4분할로 동작"
+      : result.error || "연결을 확인할 수 없습니다. 다시 시도하세요.";
   } catch {
     message.textContent = "연결을 확인할 수 없습니다. 다시 시도하세요.";
   } finally { button.disabled = false; }
@@ -481,7 +489,12 @@ async function loadManagement() {
     if (!document.hidden) refreshManagement();
   });
   const changes = new BroadcastChannel("frameon-sites");
-  changes.onmessage = refreshManagement;
+  changes.onmessage = async ({data}) => {
+    if (data?.type !== "coverError") return refreshManagement();
+    const current = await chrome.tabs.getCurrent?.().catch(() => null);
+    if (data.incognito !== !!current?.incognito) return;
+    $("#helper-status").textContent = "분할 설정을 적용하지 못했습니다. " + data.message;
+  };
   await refreshManagement();
 }
 

@@ -108,6 +108,7 @@ async function run() {
     };
     await evaluate(`globalThis.fullScans = 0;
       globalThis.metricReads = 0;
+      globalThis.stampQueries = 0;
       const widthGetter = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, "videoWidth");
       Object.defineProperty(HTMLVideoElement.prototype, "videoWidth", {...widthGetter, get() {
         globalThis.metricReads++;
@@ -117,6 +118,7 @@ async function run() {
         const original = prototype.querySelectorAll;
         prototype.querySelectorAll = function(selector) {
           if (selector === "*") globalThis.fullScans++;
+          if (selector.startsWith("[data-broadcast-layout-")) globalThis.stampQueries++;
           return original.call(this, selector);
         };
       }`);
@@ -144,6 +146,33 @@ async function run() {
     await unmark();
     assert.equal(await page.title(), "");
     console.log("PASS unmark preserves a new SPA title and restores empty titles");
+    for (const raw of ["", " \t ", "  live   one \n two "]) {
+      await page.evaluate(raw => { document.head.querySelector("title").textContent = raw; }, raw);
+      await mark(token);
+      await mark(token);
+      assert.equal((await page.title()).split(token).length, 2);
+      await unmark();
+      assert.equal(await page.locator("head title").textContent(), raw);
+    }
+    await page.evaluate(() => { document.title = "Live"; });
+    await mark(token);
+    await page.evaluate(() => { document.title = "(2) " + document.title + " updated"; });
+    await unmark();
+    assert.equal(await page.title(), "(2) Live updated");
+    await page.locator("head title").evaluate(el => el.remove());
+    await mark(token);
+    await unmark();
+    assert.equal(await page.locator("head title").count(), 0);
+    console.log("PASS shifted title marks, empty duplicates, original whitespace and absent title nodes restore exactly");
+    await evaluate("stampQueries = 0");
+    await page.evaluate(() => {
+      for (let row = 0; row < 20; row++) {
+        let el = document.querySelector("#chat").appendChild(document.createElement("div"));
+        for (let i = 0; i < 20; i++) el = el.appendChild(document.createElement("span"));
+      }
+    });
+    assert.equal(await evaluate("stampQueries"), 20);
+    console.log("PASS 400 nested live chat additions inspect only 20 outer branches for copied layout stamps");
     await page.evaluate(async () => {
       const chat = document.querySelector("#chat");
       for (let i = 0; i < 20; i++) {
@@ -562,8 +591,24 @@ async function run() {
     await toggle();
     await page.evaluate(() => history.pushState({}, "", "/watch?v=two"));
     await settle();
+    await evaluate("fullScans = widthReads = 0");
+    await page.evaluate(async () => {
+      const chat = document.body.appendChild(document.createElement("aside"));
+      for (let i = 0; i < 5; ++i) {
+        const video = chat.appendChild(document.createElement("video"));
+        video.width = 45;
+        video.height = 20;
+        video.appendChild(document.createElement("source"));
+        await new Promise(resolve => setTimeout(resolve, 160));
+        video.remove();
+      }
+      chat.remove();
+    });
+    await settle();
+    assert.deepEqual(await evaluate("[fullScans, widthReads]"), [0, 0]);
     await page.locator("#first").evaluate((el, html) => { el.outerHTML = html; }, article("second", "two"));
     await opened("#second");
+    console.log("PASS pending SPA navigation skips ineligible chat media but still finds the delayed main player");
     await page.evaluate(() => {
       document.querySelector("#second").remove();
       history.replaceState({}, "", "/watch?v=two&t=3");
@@ -778,6 +823,19 @@ async function run() {
     await page.locator("article:popover-open").waitFor({state:"detached",timeout:3000});
     await exitPopup();
     console.log("PASS active visibility changes hand off hidden video and release a hidden ancestor");
+    await setBody('<style>video[hidden], main[aria-hidden=true] video, video[data-state=true] {display:block!important;visibility:hidden!important}</style>' +
+      '<main>' + article("visible", "v") + '</main>');
+    await toggle();
+    for (const [selector, attr] of [["video", "hidden"], ["main", "aria-hidden"], ["video", "data-state"]]) {
+      const node = page.locator(selector);
+      await node.evaluate((el, name) => el.setAttribute(name, "true"), attr);
+      await page.locator("#visible:popover-open").waitFor({state: "detached", timeout: 2500});
+      assert.equal(await page.evaluate(() => document.documentElement.style.overflow), "");
+      await node.evaluate((el, name) => el.removeAttribute(name), attr);
+      await opened("#visible");
+    }
+    await exitPopup();
+    console.log("PASS hidden and aria-hidden release and reselect a video that never collapses");
 
     for (const mode of ["replace", "late", "nested", "wrapped"]) {
       await setBody("<main>" + article("copy", "shadow") + "</main>");
@@ -830,6 +888,19 @@ async function run() {
     await exitPopup();
     assert.deepEqual(await declarations(), originals);
     console.log("PASS variable shorthands and their priorities survive important inline layout");
+    for (const before of ["12px", "var(--gap)"]) {
+      await styled.evaluate((el, value) => { el.style.padding = value; }, before);
+      await toggle();
+      await styled.evaluate(el => {
+        el.style.setProperty("--next", "34px");
+        el.style.setProperty("padding", "var(--next)", "important");
+      });
+      await page.waitForFunction(() => document.querySelector("#styled").style.paddingTop === "0px");
+      await exitPopup();
+      assert.deepEqual(await styled.evaluate(el => [el.style.padding, el.style.getPropertyPriority("padding"),
+        getComputedStyle(el).paddingTop]), ["var(--next)", "important", "34px"]);
+    }
+    console.log("PASS later var() padding and priority replace both constant and variable originals after repair");
 
     for (const names of [["border-top", "border-right", "border-bottom", "border-left"],
                          ["border-width", "border-style", "border-color"]]) {
@@ -1113,6 +1184,25 @@ async function run() {
     console.log("PASS SOOP VOD subpath keeps its quality identity and only broadcast frames expand");
 
     await context.route("https://**/*", r => r.fulfill({contentType: "text/html", body: "<main></main>"}));
+    for (const [host, good, bad] of [
+      ["m.youtube.com/watch?v=x", ["www.youtube.com/embed/v1", "www.youtube.com/embed/?list=PL123",
+        "www.youtube.com/embed/videoseries?list=PL123"], ["www.youtube.com/embed/"]],
+      ["www.twitch.tv/channel", ["player.twitch.tv/?video=123", "clips.twitch.tv/embed?clip=x"],
+        ["player.twitch.tv/settings", "clips.twitch.tv/embedded-chat"]],
+      ["chzzk.naver.com/live/a", ["tv.naver.com/embed/123", "chzzk.naver.com/embed/live/abc?autoplay=1"],
+        ["tv.naver.com/embed/"]]
+    ]) {
+      await page.goto("https://" + host);
+      await setBody(bad.map(src => '<iframe src="https://' + src + '"></iframe>').join(""));
+      await assert.rejects(toggle, /플레이어를 찾지 못했습니다/);
+      for (const src of good) {
+        await setBody('<iframe src="https://' + src + '"></iframe>');
+        await toggle();
+        await opened("iframe");
+        await exitPopup();
+      }
+    }
+    console.log("PASS dedicated Twitch, YouTube and CHZZK frames enforce player paths and retain query playlists");
     await page.goto("https://m.youtube.com/shorts/active");
     await setBody('<ytm-reel-video-renderer is-active="false">' + article("inactive", "other", 720) +
       '</ytm-reel-video-renderer><ytm-reel-video-renderer is-active>' + article("mobile", "active", 180) +
@@ -1142,6 +1232,29 @@ async function run() {
     console.log("PASS Twitch VOD replacement without DOM IDs remains eligible");
 
     await page.goto("https://custom.example/lesson");
+    for (const label of ["전체화면", "전체 화면 모드", "Full screen (f)", "Exit full screen"]) {
+      await setBody('<section><video></video><button style="position:absolute;top:80px;left:40px" ' +
+        'onclick="this.dataset.clicked=1">Settings</button></section>');
+      const button = page.locator("button");
+      const setLabel = text => button.evaluate((el, text) => {
+        el.setAttribute("aria-label", text);
+        delete el.dataset.clicked;
+      }, text);
+      await setLabel("전체화면 시 채팅 보이기");
+      await toggle();
+      await opened("section");
+      for (const pref of ["전체화면 시 채팅 보이기", "Full screen chat preferences"]) {
+        await setLabel(pref);
+        await button.click();
+        assert.equal(await button.getAttribute("data-clicked"), "1");
+        assert.equal(await page.locator("section:popover-open").count(), 1);
+      }
+      await setLabel(label);
+      await button.click();
+      await page.locator("body > div[popover]").waitFor({state: "detached", timeout: 3000});
+      assert.equal(await button.getAttribute("data-clicked"), null);
+    }
+    console.log("PASS custom fullscreen chat settings pass through while exact localized fullscreen actions restore");
     for (const attr of ['aria-label="Enter full screen"', 'role="button" title="Full screen"',
                         'role="button" aria-label="전체화면"', 'role="button" title="전체 화면"']) {
       const tag = attr.startsWith("role") ? "span" : "button";

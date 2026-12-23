@@ -25,7 +25,8 @@
   let label;
   const observers = new Map();
   const frameListeners = new Set();
-  const attributeFilter = ["controls", "src", "hidden", "id", "class", "style", "popover", "data-video-id", "data-content-id", "video-id", "is-active"];
+  const visibilityAttributes = new Set(["class", "style", "hidden", "aria-hidden", "data-state"]);
+  const attributeFilter = ["controls", "src", "id", ...visibilityAttributes, "popover", "data-video-id", "data-content-id", "video-id", "is-active"];
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
   const playerAttributes = new MutationObserver(onChanges);
@@ -87,6 +88,15 @@
     return true;
   }
 
+  function playerForVideo(media) {
+    for (const selector of platform.players) {
+      for (let node = media; node; node = parent(node)) {
+        if (node.matches(selector)) return node;
+      }
+    }
+    return platform.findPlayer?.(media) || (media.controls ? media : null);
+  }
+
   function scan() {
     const roots = new Set();
     const frames = new Set();
@@ -109,15 +119,7 @@
           if (matchesPlatformFrame(el)) add(el, el, enclosing, 0);
         }
         if (el.localName !== "video") continue;
-        let player;
-        for (const selector of platform.players) {
-          for (let node = el; node; node = parent(node)) {
-            if (node.matches(selector)) { player = node; break; }
-          }
-          if (player) break;
-        }
-        if (!player) player = platform.findPlayer?.(el);
-        if (!player && el.controls) player = el;
+        const player = playerForVideo(el);
         if (player) add(el, player, enclosing, !el.paused ? 3 : 2);
       }
     }
@@ -231,7 +233,7 @@
 
   function onMetadata(event) {
     if (!active) return;
-    if (pendingNavigation && event.target.localName === "video") return discoverSoon();
+    if (pendingNavigation && event.target.localName === "video" && playerForVideo(event.target)) return discoverSoon();
     if (!selection) return;
     if (selection.best.media === event.target) {
       const next = identity(selection.best);
@@ -379,14 +381,15 @@
     }
   }
   // CSSOM reports empty longhand values for a shorthand awaiting var() substitution.
-  function variableShorthands(style, values) {
-    const saved = [];
+  function variableShorthands(style, values, saved = []) {
     for (const name of ["margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left",
       "border-width", "border-style", "border-color", "inset", "background", "overflow"]) {
       const value = style.getPropertyValue(name);
       if (!/var\(/i.test(value)) continue;
       const parts = Object.keys(longhands({[name]: "initial"}));
-      if (parts.some(part => part in values)) {
+      if (parts.some(part => values instanceof Map ? values.has(part) : part in values)) {
+        const old = saved.findIndex(item => item.name === name);
+        if (old !== -1) saved.splice(old, 1);
         saved.push({name, value, priority: style.getPropertyPriority(name), parts});
       }
     }
@@ -475,6 +478,9 @@
     const now = performance.now();
     for (const [token, snapshot] of released) if (now >= snapshot.expires) released.delete(token);
     for (const [el, {props, shorthands}] of applied) {
+      // Capture new site declarations before repair or release overwrites a
+      // pending var() shorthand. Our own longhands never contain variables.
+      if (el.style.cssText.includes("var(")) variableShorthands(el.style, props, shorthands);
       if (active && !desired.has(el)) {
         released.set(tokens.get(el), {props: new Map(props), shorthands, wasPromoted: previousTargets.has(el), expires: now + 2000});
       }
@@ -816,7 +822,13 @@
           if (observeFrameContents(el)) return true;
         } else if (frameListeners.has(el)) pruneFrameScope();
       }
-      if ((!discovery.best || pendingNavigation) && (el.localName === "video" || el.localName === "source")) return true;
+      if (el.localName === "video" || el.localName === "source") {
+        if (!discovery.best) return true;
+        const media = el.localName === "source" ? el.parentElement : el;
+        // While a route is settling, ignore chat media that scan() itself
+        // would reject. A later controls/container change can make it eligible.
+        if (pendingNavigation && media?.localName === "video" && playerForVideo(media)) return true;
+      }
       const root = el.shadowRoot;
       if (!root) {
         if (added && !discovery.best) waitForShadow(el);
@@ -845,19 +857,24 @@
   function onChanges(changes) {
     const best = discovery?.best;
     const detached = best && !targetConnected(best);
+    const added = new Set();
     for (const change of changes) {
       if (change.type !== "childList") continue;
-      for (const node of change.addedNodes) {
-        if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        if (detached) waitForShadowTree(node);
-        if (node.hasAttribute(stamp)) cleanCopy(node);
-        if (node.childElementCount) for (const child of node.querySelectorAll("[" + stamp + "]")) cleanCopy(child);
+      for (const node of change.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) added.add(node);
+    }
+    // Walk only outermost light-DOM branches in their final positions. A
+    // moved copy or a copy inside a shadow root still gets its own check.
+    branches: for (const node of added) {
+      if (added.size > 1) {
+        for (let p = node.parentElement; p; p = p.parentElement) if (added.has(p)) continue branches;
       }
+      if (detached) waitForShadowTree(node);
+      if (node.hasAttribute(stamp)) cleanCopy(node);
+      if (node.childElementCount) for (const child of node.querySelectorAll("[" + stamp + "]")) cleanCopy(child);
     }
     if (detached) return discoverSoon();
     for (const change of changes) {
-      if (best && attributeTargets.has(change.target) &&
-          (change.attributeName === "class" || change.attributeName === "style")) {
+      if (best && attributeTargets.has(change.target) && visibilityAttributes.has(change.attributeName)) {
         visibilityDirty = true;
         armTimer();
       }
@@ -871,10 +888,13 @@
         if (best && !pendingNavigation && !withinPlayer(change.target, best.player)) continue;
         for (const node of change.removedNodes) if (inspectBranch(node, false)) return discoverSoon();
         for (const node of change.addedNodes) if (node.isConnected && inspectBranch(node, true)) return discoverSoon();
-      } else if (pendingNavigation && ["is-active", "video-id", "data-video-id", "data-content-id"].includes(change.attributeName)) {
+      } else if (pendingNavigation && (["is-active", "video-id", "data-video-id", "data-content-id"].includes(change.attributeName) ||
+                 (change.attributeName === "controls" && change.target.localName === "video" && change.target.controls) ||
+                 (["class", "id"].includes(change.attributeName) && !attributeTargets.has(change.target) &&
+                   change.target.matches(platform.players.join(",")) && change.target.querySelector("video")))) {
         return discoverSoon();
       } else if (!best && discovery?.hiddenVisibility?.has(change.target) &&
-                 ["style", "class", "hidden"].includes(change.attributeName)) {
+                 visibilityAttributes.has(change.attributeName)) {
         return discoverSoon();
       } else if (change.attributeName === "style") {
         if (applied.has(change.target)) {
@@ -890,7 +910,7 @@
         if (change.attributeName === "data-video-id" || change.attributeName === "data-content-id") return discoverSoon();
         // UI state classes on the selected player/video don't affect their
         // fixed inline layout. Geometry writes are handled by the style branch.
-        if (change.attributeName !== "class") schedule();
+        if (!visibilityAttributes.has(change.attributeName)) schedule();
       } else if (!best && (change.target.matches("video,source") ||
                  (["class", "id"].includes(change.attributeName) && matchesPlayerContainer(change.target)) ||
                  (change.target.localName === "iframe" && frameNeedsDiscovery(change.target)) ||
@@ -974,11 +994,26 @@
   }
   let titleMark = null;
   function unmark() {
-    // document.title trims the trailing separator when the original title was empty.
-    if (titleMark && (document.title.startsWith(titleMark) || document.title === titleMark.trimEnd())) {
-      document.title = document.title.slice(titleMark.length);
-    }
+    if (!titleMark) return;
+    const {token, created} = titleMark;
     titleMark = null;
+    const node = document.head?.querySelector("title");
+    if (!node) return;
+    const raw = node.textContent;
+    const start = raw.indexOf(token);
+    if (start < 0) return; // The site has replaced the whole title.
+    const end = start + token.length;
+    const title = raw.slice(0, start) + raw.slice(end + (raw[end] === " " ? 1 : 0));
+    if (node === created && !title) node.remove();
+    else node.textContent = title;
+  }
+  function mark(token) {
+    if (titleMark?.token === token && document.title.includes(token)) return;
+    unmark();
+    const node = document.head?.querySelector("title");
+    // The document.title getter collapses whitespace and trims an empty suffix.
+    document.title = token + " " + (node?.textContent ?? document.title);
+    titleMark = {token, created: node ? null : document.head?.querySelector("title")};
   }
   function stop() {
     unmark();
@@ -1051,8 +1086,9 @@
     }
     const button = event.composedPath().find(el => el?.nodeType === Node.ELEMENT_NODE && (
       el.matches(platform.fullscreenButton) ||
-      (el.matches('button,[role="button"]') && /^(?:전체\s*화면|(?:(?:enter|exit|toggle)\s+)?full\s*screen)(?:$|\s*[(（]|\s+(?:모드|보기|전환|종료))/i.test(
-        el.getAttribute("aria-label") || el.title || ""))
+      (el.matches('button,[role="button"]') &&
+        /^(?:전체\s*화면(?:\s*(?:모드|보기|전환|종료))?|(?:(?:enter|exit|toggle)\s+)?full\s*screen)(?:\s*[(（][^()（）]+[)）])?$/i.test(
+          (el.getAttribute("aria-label") || el.title || "").trim()))
     ));
     if (!button) return;
     windowAction("restore");
@@ -1094,10 +1130,7 @@
           throw new Error("영상 창 식별자가 올바르지 않습니다.");
         }
         if (!active) throw new Error("영상 창에서만 사용할 수 있습니다.");
-        const prefix = msg.token + " ";
-        if (titleMark !== prefix) unmark();
-        titleMark = prefix;
-        if (!document.title.startsWith(prefix)) document.title = prefix + document.title;
+        mark(msg.token);
       } else if (msg.method === "unmark") unmark();
       else if (msg.method === "stop") stop();
       else if (msg.method !== "ready") throw new Error("알 수 없는 플레이어 작업입니다.");

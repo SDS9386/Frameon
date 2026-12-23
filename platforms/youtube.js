@@ -16,7 +16,8 @@
     },
     matchFrame(url) {
       return ["www.youtube.com", "youtube.com", "m.youtube.com", "www.youtube-nocookie.com", "youtube-nocookie.com"]
-        .includes(url.hostname) && url.pathname.startsWith("/embed/");
+        .includes(url.hostname) && (/^\/embed\/[\w-]+\/?$/.test(url.pathname) ||
+          (/^\/embed\/?$/.test(url.pathname) && ["list", "playlist", "v"].some(k => url.searchParams.get(k)?.trim())));
     },
     surfaces: [".html5-video-container"],
     isActiveReel(player) {

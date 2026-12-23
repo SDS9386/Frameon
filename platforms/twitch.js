@@ -19,7 +19,8 @@
       return url.pathname.match(/^\/videos\/(\d+)/)?.[1];
     },
     matchFrame(url) {
-      return url.hostname === "player.twitch.tv" || (url.hostname === "clips.twitch.tv" && url.pathname.startsWith("/embed"));
+      return (url.hostname === "player.twitch.tv" && url.pathname === "/") ||
+        (url.hostname === "clips.twitch.tv" && /^\/embed\/?$/.test(url.pathname));
     },
     surfaces: [".video-player__container", ".video-ref", '[data-a-target="video-ref"]']
   };

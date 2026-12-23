@@ -2,17 +2,19 @@
   if (globalThis.broadcastPlayer) return;
   const platforms = globalThis.broadcastPlatforms ??= {};
   const landmarks = "header, nav, aside, footer";
+  const controls = [
+    ".vjs-fullscreen-control", '[data-plyr="fullscreen"]', ".jw-icon-fullscreen",
+    ".shaka-fullscreen-button", ".mejs__fullscreen-button", ".dplayer-full-icon"
+  ];
+  // A loose label can identify a player without authorizing click interception.
+  const playerHint = [...controls, ...["fullscreen", "full screen", "전체화면", "전체 화면"].map(label =>
+    ':is(button,[role="button"]):is([aria-label*="' + label + '" i],[title*="' + label + '" i])')].join(",");
   platforms.custom = {
     id: "custom",
     hosts: [location.hostname],
     route: /^\//,
     players: [".video-js", ".plyr", ".jwplayer", ".shaka-video-container", ".mejs__container", ".dplayer"],
-    fullscreenButton: [
-      ".vjs-fullscreen-control", '[data-plyr="fullscreen"]', ".jw-icon-fullscreen",
-      ".shaka-fullscreen-button", ".mejs__fullscreen-button", ".dplayer-full-icon",
-      ...["fullscreen", "full screen", "전체화면", "전체 화면"].map(label =>
-        ':is(button,[role="button"]):is([aria-label*="' + label + '" i],[title*="' + label + '" i])')
-    ].join(","),
+    fullscreenButton: controls.join(","),
     navigationKey(url) {
       const params = new URLSearchParams(url.search);
       for (const key of [...params.keys()]) if (/^(?:t|time|start|utm_.*)$/i.test(key)) params.delete(key);
@@ -49,7 +51,7 @@
         const videos = node.querySelectorAll("video");
         if (videos.length > 1 || (videos.length && videos[0] !== video)) break;
         if (node === root && player.querySelectorAll("video").length > 1) break;
-        if (node.querySelector(this.fullscreenButton)) return player;
+        if (node.querySelector(playerHint)) return player;
       }
     }
   };

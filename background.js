@@ -20,8 +20,11 @@ async function forgetRecord(id) {
   await windowRecords.remove(key(id));
   activeTabsCache?.delete(id);
 }
+function popupRecords() {
+  return windowRecords.get(activeTabsCache ? Array.from(activeTabsCache, key) : null);
+}
 async function floatingFrom(windowId) {
-  return Object.values(await windowRecords.get(null)).filter(saved => saved?.origin === windowId);
+  return Object.values(await popupRecords()).filter(saved => saved?.origin === windowId);
 }
 async function player(tabId, method, documentId, expectedOrigin, hideHint, fullscreen, token, borderless) {
   const target = documentId ? {documentId} : {frameId: 0};
@@ -42,7 +45,7 @@ async function player(tabId, method, documentId, expectedOrigin, hideHint, fulls
 async function startPlayer(saved, origin, documentId) {
   if ((await chrome.tabs.get(saved.tabId)).windowId !== saved.popup) return;
   const win = await chrome.windows.get(saved.popup);
-  await player(saved.tabId, "start", documentId, origin, undefined, win.state === "fullscreen", undefined, borderlessActive);
+  await player(saved.tabId, "start", documentId, origin, undefined, win.state === "fullscreen", undefined, borderlessFor(win.incognito));
 }
 function addressChanged() {
   return new Error("탭 주소가 바뀌었습니다. 다시 시도하세요.");
@@ -232,7 +235,7 @@ async function openPlayer(tab, expectedOrigin) {
     await checkTarget(tab.id, origin);
     const settings = await chrome.storage.local.get(["auto-fit-aspect", "hide-top-hint"]);
     const {metrics} = await player(tab.id, "open", undefined, origin, settings["hide-top-hint"] === true,
-      popup.state === "fullscreen", undefined, borderlessActive);
+      popup.state === "fullscreen", undefined, borderlessFor(tab.incognito));
     await checkTarget(tab.id, origin);
     if (settings["auto-fit-aspect"] !== false && validRatio(metrics?.ratio)) {
       // A failed resize must not undo a successful open.
@@ -321,9 +324,7 @@ async function tile(tab, area, layout) {
       area = frame.result;
     } catch { throw new Error("배치할 모니터의 영상 창에서 배치 단축키를 다시 누르세요."); }
   }
-  const records = Object.entries(await windowRecords.get(null)).filter(([k]) => k.startsWith("window-tab-")).map(([,v]) => v);
-  const windows = await chrome.windows.getAll({windowTypes: ["popup"]});
-  const available = records.filter(r => windows.some(w => w.id === r.popup && w.incognito === tab.incognito));
+  const available = (await openPopups(tab.incognito)).map(({saved}) => saved);
   available.sort((a,b) => Number(b.tabId === tab.id) - Number(a.tabId === tab.id) || a.created - b.created);
   if (!available.length) throw new Error("먼저 방송을 영상 창으로 여세요.");
   const cells = gridCells(area, layout, available.length);
@@ -386,22 +387,39 @@ let nextHostId = 0;
 let borderlessActive = false;
 let borderlessCount = 0;
 
-async function syncBorderless() {
-  // The one host can be released from any live video popup, including a newly opened one.
-  const popups = await openPopups();
-  await Promise.allSettled(popups.map(({saved}) =>
-    player(saved.tabId, "config", undefined, undefined, undefined, undefined, undefined, borderlessActive)));
+let borderlessIncognito = null;
+let applyingTabs = null;
+let helperProbe = null;
+let hostVersion = null;
+let nativePending = Promise.resolve();
+
+// A slow settings probe must never hold up ordinary tab restoration.
+function runNative(task) {
+  const result = nativePending.then(task);
+  nativePending = result.catch(() => {});
+  return result;
 }
-function setBorderlessState(active, count) {
+function borderlessFor(incognito = false) {
+  return borderlessActive && borderlessIncognito === incognito;
+}
+async function syncBorderless(incognito) {
+  const popups = await openPopups(incognito);
+  await Promise.allSettled(popups.map(({saved}) =>
+    player(saved.tabId, "config", undefined, undefined, undefined, undefined, undefined, borderlessFor(incognito))));
+}
+function setBorderlessState(active, count, incognito = borderlessIncognito) {
   const changed = active !== borderlessActive;
   borderlessActive = active;
+  borderlessIncognito = active ? incognito : null;
   borderlessCount = active ? count : 0;
-  // Serialize with open/start so a late response cannot overwrite the latest state.
-  if (changed) enqueue(syncBorderless).catch(() => {});
+  // Capture the outgoing session's owner before clearing it. Serialize labels
+  // with open/start so a late response cannot overwrite the latest state.
+  if (changed) enqueue(() => syncBorderless(incognito)).catch(() => {});
 }
 function disconnectHost(error = new Error("보더리스 도우미 연결이 종료되었습니다.")) {
   const port = nativePort;
   nativePort = null;
+  hostVersion = null;
   setBorderlessState(false, 0);
   for (const request of hostRequests.values()) {
     clearTimeout(request.timer);
@@ -414,22 +432,24 @@ function connectHost() {
   const port = chrome.runtime.connectNative(hostName);
   nativePort = port;
   port.onDisconnect.addListener(() => {
-    const error = chrome.runtime.lastError;
-    if (port === nativePort) disconnectHost(error ? new Error(error.message) : undefined);
+    const reason = chrome.runtime.lastError?.message;
+    if (port !== nativePort) return;
+    const error = new Error(reason || "보더리스 도우미 연결이 종료되었습니다.");
+    error.missing = reason ? /native messaging host not found/i.test(reason) : !borderlessActive;
+    disconnectHost(error);
   });
   port.onMessage.addListener(result => {
     if (port !== nativePort) return;
     const request = hostRequests.get(result.id);
-    if (!request && result.event !== "state") return;
-    if (result.ok || result.event === "state") {
-      setBorderlessState(result.active === true, result.count);
-    }
     if (request) {
       clearTimeout(request.timer);
       hostRequests.delete(result.id);
       if (result.ok) request.resolve(result);
       else request.reject(new Error(result.message || "보더리스 분할에 실패했습니다."));
-    } else if (!borderlessActive) disconnectHost();
+    } else if (result.event === "state") {
+      if (!result.active) disconnectHost();
+      else if (borderlessActive) setBorderlessState(true, result.count);
+    }
   });
   return port;
 }
@@ -443,22 +463,33 @@ async function sendHost(payload, timeoutMs = 3000) {
     catch (error) { disconnectHost(error); }
   });
 }
-async function probeHelper() {
-  const extensionId = chrome.runtime.id;
+async function checkHost(incognito) {
+  if (!chrome.runtime.connectNative) return {installed: false, version: null};
+  // Never ping (or time out and close) the other mode's live port.
+  if (borderlessActive && !borderlessFor(incognito)) return {installed: true, version: hostVersion};
   try {
     const result = await sendHost({type: "ping"});
-    return {installed: true, version: result.version, active: borderlessActive, count: borderlessCount, extensionId};
-  } catch {
-    disconnectHost();
-    return {installed: false, version: null, active: false, count: 0, extensionId};
+    if (borderlessActive) setBorderlessState(result.active === true, result.count);
+    return {installed: true, version: result.version};
+  } catch (error) {
+    if (error.missing) return {installed: false, version: null};
+    const reason = /forbidden/i.test(error.message)
+      ? "도우미가 이 확장 ID를 허용하지 않습니다. 설치 파일을 다시 실행하세요." : error.message;
+    return {installed: null, version: null, error: reason};
   } finally {
     if (!borderlessActive && nativePort) disconnectHost();
   }
 }
+async function probeHelper(incognito = false) {
+  helperProbe ??= runNative(() => checkHost(incognito)).finally(() => { helperProbe = null; });
+  const result = await helperProbe;
+  const active = borderlessFor(incognito);
+  return {...result, active, count: active ? borderlessCount : 0, extensionId: chrome.runtime.id};
+}
 async function openPopups(incognito) {
-  if (!chrome.windows?.getAll) return [];
+  if (!chrome.windows?.getAll || activeTabsCache?.size === 0) return [];
   const [records, windows] = await Promise.all([
-    windowRecords.get(null), chrome.windows.getAll({windowTypes: ["popup"], populate: true})
+    popupRecords(), chrome.windows.getAll({windowTypes: ["popup"], populate: true})
   ]);
   const available = [];
   for (const [name, saved] of Object.entries(records)) {
@@ -469,56 +500,100 @@ async function openPopups(incognito) {
   }
   return available.sort((a, b) => a.saved.created - b.saved.created);
 }
-async function toggleBorderless(tab, requireHelper = false) {
+async function restoreSplitWindows(targets) {
+  await Promise.allSettled(targets.map(async ({saved, win, origState, origPreFullscreen}) => {
+    if (origState === "normal" && origPreFullscreen === undefined) return;
+    const tab = await chrome.tabs.get(saved.tabId);
+    if (tab.windowId !== win.id) return;
+    const current = await chrome.windows.get(win.id);
+    // Never undo a manual change made while the native request was pending.
+    if (current.state !== "normal" && current.state !== origState) return;
+    if (current.state !== origState) await chrome.windows.update(win.id, {state: origState});
+    if (origPreFullscreen !== undefined) {
+      saved.preFullscreenState = origPreFullscreen;
+      await windowRecords.set({[key(tab.id)]: saved});
+    }
+    await player(tab.id, "config", undefined, undefined, undefined, origState === "fullscreen");
+  }));
+}
+async function toggleBorderless(tab, requireHelper = false, expectedBorderless) {
+  const incognito = tab?.incognito ?? false;
+  if (typeof expectedBorderless === "boolean" && expectedBorderless !== borderlessFor(incognito)) return "";
   if (borderlessActive) {
+    if (!borderlessFor(incognito)) throw new Error("다른 창 모드에서 보더리스 분할이 사용 중입니다.");
     try { await sendHost({type: "restore"}); }
     finally { disconnectHost(); }
     return "보더리스 분할을 해제했습니다.";
   }
-  const available = await openPopups(tab?.incognito ?? false);
+  const available = await openPopups(incognito);
   if (!available.length) throw new Error("먼저 방송을 영상 창으로 여세요.");
-  try { await sendHost({type: "ping"}); }
-  catch {
-    disconnectHost();
-    if (requireHelper) throw new Error("배포 폴더에서 보더리스 도우미 설치.bat를 실행하세요.");
-    return null;
-  }
+  const targets = available.map(({saved, win}) => ({
+    saved, win, origState: win.state, origPreFullscreen: saved.preFullscreenState
+  }));
+  applyingTabs = new Set(targets.map(({saved}) => saved.tabId));
   const marked = [];
+  const changed = [];
+  let applied = false;
   try {
-    for (const {saved, win} of available) {
+    try { hostVersion = (await sendHost({type: "ping"})).version; }
+    catch {
+      if (requireHelper) throw new Error("배포 폴더에서 보더리스 도우미 설치.bat를 실행하세요.");
+      return null; // The helper may be missing or not authorized for this extension ID.
+    }
+    for (const target of targets) {
+      const {saved, win} = target;
+      if (applyingTabs.size !== targets.length) throw addressChanged();
       if (win.state !== "normal") await chrome.windows.update(win.id, {state: "normal"});
+      changed.push(target);
       if (win.state === "fullscreen" || "preFullscreenState" in saved) await syncFullscreen(saved, false);
     }
     const coverTaskbar = (await chrome.storage.local.get("borderless-cover-taskbar"))["borderless-cover-taskbar"] !== false;
-    const tokens = available.map(() => "FrameonMark-" + Array.from(crypto.getRandomValues(new Uint8Array(8)),
+    const tokens = targets.map(() => "FrameonMark-" + Array.from(crypto.getRandomValues(new Uint8Array(8)),
       byte => byte.toString(16).padStart(2, "0")).join(""));
-    for (const [i, {saved, win}] of available.entries()) {
+    for (const [i, {saved, win}] of targets.entries()) {
       const tabId = saved.tabId;
-      if ((await chrome.tabs.get(tabId)).windowId !== win.id) throw addressChanged();
+      if (applyingTabs.size !== targets.length || (await chrome.tabs.get(tabId)).windowId !== win.id) throw addressChanged();
       marked.push(tabId);
       await player(tabId, "mark", undefined, undefined, undefined, undefined, tokens[i]);
     }
+    // An earlier marked tab could now be the active tab of an ordinary window.
+    const tabs = await Promise.all(marked.map(id => chrome.tabs.get(id)));
+    if (!nativePort || applyingTabs.size !== targets.length || tabs.some((t, i) =>
+      t.windowId !== targets[i].win.id || t.incognito !== incognito)) throw addressChanged();
     const result = await sendHost({type: "apply", coverTaskbar, tokens});
-    if (!borderlessActive || result.count !== tokens.length) throw new Error("모든 영상 창을 배치할 수 없습니다.");
+    applied = result.active === true;
+    if (!nativePort || !applied || result.count !== tokens.length || applyingTabs.size !== targets.length) {
+      throw new Error("모든 영상 창을 배치할 수 없습니다.");
+    }
+    setBorderlessState(true, result.count, incognito);
     return "보더리스 분할을 적용했습니다. (" + result.count + "개 창)";
-  } catch (error) {
-    disconnectHost();
-    throw error;
   } finally {
-    await Promise.all(marked.map(id => player(id, "unmark").catch(() => {})));
+    applyingTabs = null;
+    await Promise.allSettled(marked.map(id => player(id, "unmark")));
+    if (!borderlessActive) {
+      if (applied && nativePort) await sendHost({type: "restore"}).catch(() => {});
+      disconnectHost();
+      await restoreSplitWindows(changed);
+    }
   }
 }
 
-async function perform(action, tabId, area, layout, expectedOrigin, fromEscape = false) {
-  if (action === "helperStatus") return probeHelper();
-  const tab = tabId == null && action === "tile" && borderlessActive ? null : await chrome.tabs.get(tabId);
-  const saved = tab && await record(tabId);
+async function windowStatus(tab) {
+  const incognito = tab?.incognito ?? false;
+  const popups = await openPopups(incognito);
+  const current = popups.find(({saved}) => saved.tabId === tab?.id);
+  return {active: !!current, fullscreen: current?.win.state === "fullscreen",
+    openCount: popups.length, borderless: borderlessFor(incognito)};
+}
+async function perform(action, tabId, area, layout, expectedOrigin, fromEscape = false, expectedBorderless) {
+  if (action === "helperStatus") return probeHelper(tabId != null && (await chrome.tabs.get(tabId)).incognito);
+  const tab = tabId == null && action === "tile" && borderlessFor(false) ? null : await chrome.tabs.get(tabId);
+  const saved = tab && action !== "status" && action !== "tile" && await record(tabId);
   const inPopup = saved && tab.windowId === saved.popup;
   let message = "";
-  let fullscreen = false;
   if (action === "toggle" || action === "restore") {
     const win = action === "restore" && fromEscape && inPopup ? await chrome.windows.get(saved.popup) : null;
-    if (win?.state === "fullscreen") fullscreen = await toggleFullscreen(saved, win);
+    if (win?.state === "fullscreen") await toggleFullscreen(saved, win);
     else if (saved) await restore(tab, saved);
     else if (action === "toggle") await openPlayer(tab, expectedOrigin);
   } else if (action === "fitAspect" || action === "toggleFullscreen") {
@@ -527,17 +602,16 @@ async function perform(action, tabId, area, layout, expectedOrigin, fromEscape =
     if (action === "fitAspect") {
       await fitAspect(tab, win);
       await syncFullscreen(saved, false);
-    } else fullscreen = await toggleFullscreen(saved, win);
+    } else await toggleFullscreen(saved, win);
   } else if (action === "tile") {
-    const native = !area && !layout && chrome.runtime.connectNative ? await toggleBorderless(tab) : null;
+    const native = !area && !layout && chrome.runtime.connectNative
+      ? await runNative(() => toggleBorderless(tab, false, expectedBorderless)) : null;
     message = native ?? await tile(tab, area, layout);
   } else if (action === "status") {
-    if (inPopup) fullscreen = (await chrome.windows.get(saved.popup)).state === "fullscreen";
     message = (await chrome.action.getBadgeText({tabId})) === "!" ? await chrome.action.getTitle({tabId}) : "";
   } else throw new Error("알 수 없는 작업입니다.");
   if (action !== "status" && tab) await clearError(tabId);
-  const openCount = (await openPopups(tab?.incognito ?? false)).length;
-  return {ok: true, active: Boolean(tab && await record(tabId)), fullscreen, message, openCount, borderless: borderlessActive};
+  return {ok: true, message, ...await windowStatus(tab)};
 }
 // Without the tabs permission Chrome hides chrome:// URLs, even for tabs we
 // created. Keep the ID only for this browser session and discard it on navigation.
@@ -584,8 +658,12 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL("popup.html");
   const contentTab = fromPopup ? null : sender.tab;
   if (contentTab && (sender.frameId !== 0 || !["restore", "fitAspect", "toggleFullscreen", "tile"].includes(msg.action))) return;
+  if (msg.action === "helperStatus") {
+    probeHelper(sender.tab?.incognito === true).then(respond, error => respond({installed: null, error: error.message}));
+    return true;
+  }
   if (["siteStatus", "addSite", "removeSite", "editSite", "setSiteEnabled", "grantFailed"].includes(msg.action)) {
-    enqueue(() => manageSite(msg)).then(respond, error => respond({ok: false, message: error.message}));
+    enqueue(() => manageSite(msg, sender.tab?.incognito)).then(respond, error => respond({ok: false, message: error.message}));
     return true;
   }
   enqueue(async () => {
@@ -597,7 +675,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       if (siteOrigin((await chrome.tabs.get(id)).url) !== msg.origin) throw new Error("탭 주소가 바뀌었습니다.");
       if (await record(id)) return perform("status", id);
     }
-    return perform(msg.action, id, msg.area, msg.layout, msg.origin);
+    return perform(msg.action, id, msg.area, msg.layout, msg.origin, false, msg.expectedBorderless);
   })
     .then(respond, error => respond({ok: false, message: error.message}));
   return true;
@@ -635,10 +713,10 @@ async function openConfirmation(tab, origin) {
   promptWindowId = win.id;
 }
 function onCommand(command, tab) {
-  if (command === "tile" && borderlessActive && tab?.id == null) {
-    return enqueue(() => perform("tile", undefined)).catch(error => console.warn(error.message));
+  if (command === "tile" && borderlessFor(false) && tab?.id == null) {
+    return enqueue(() => borderlessFor(false) && perform("tile", undefined)).catch(error => console.warn(error.message));
   }
-  if (tab?.id === undefined) return;
+  if (tab?.id == null) return;
   const origin = command === "toggle" && siteOrigin(tab.url);
   let prompt, opened;
   if (origin && registeredCache && activeTabsCache && !registeredCache.has(origin) && !activeTabsCache.has(tab.id)) {
@@ -684,16 +762,23 @@ chrome.storage.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes["borderless-cover-taskbar"]) {
     const coverTaskbar = changes["borderless-cover-taskbar"].newValue !== false;
-    enqueue(async () => {
+    runNative(async () => {
       if (!borderlessActive) return;
-      try { await sendHost({type: "setCoverTaskbar", coverTaskbar}); }
-      catch (error) { disconnectHost(); console.warn(error.message); }
+      const incognito = borderlessIncognito;
+      try {
+        const result = await sendHost({type: "setCoverTaskbar", coverTaskbar});
+        if (!result.active) disconnectHost();
+        else if (nativePort) setBorderlessState(true, result.count);
+      } catch (error) {
+        disconnectHost();
+        siteChanges?.postMessage({type: "coverError", incognito, message: error.message});
+      }
     });
   }
   if (!changes["hide-top-hint"]) return;
   const hide = changes["hide-top-hint"].newValue === true;
   return enqueue(async () => {
-    const records = Object.entries(await windowRecords.get(null)).filter(([name]) => name.startsWith("window-tab-"));
+    const records = Object.entries(await popupRecords()).filter(([name]) => name.startsWith("window-tab-"));
     await Promise.allSettled(records.map(async ([, saved]) => {
       if ((await chrome.tabs.get(saved.tabId)).windowId === saved.popup) {
         await player(saved.tabId, "config", undefined, undefined, hide);
@@ -706,6 +791,7 @@ chrome.windows?.onRemoved?.addListener(id => {
   if (pendingPrompt?.windowId === id) pendingPrompt = null;
 });
 chrome.tabs.onRemoved.addListener(id => {
+  applyingTabs?.delete(id);
   if (pendingPrompt?.tabId === id) pendingPrompt = null;
   return enqueue(async () => {
     if (accessTab?.id === id) await rememberAccessTab(null);
@@ -713,6 +799,7 @@ chrome.tabs.onRemoved.addListener(id => {
   });
 });
 chrome.tabs.onAttached.addListener((id, info) => {
+  applyingTabs?.delete(id);
   opening.get(id)?.push(info);
   return enqueue(() => handleAttachment(id, info));
 });
@@ -1208,7 +1295,7 @@ async function disableSite({action, origin, tabId, fromList, fromManage}) {
   const notice = registered ? await dropSite(origin) : "";
   return notice ? "영상 창 기능을 껐습니다." + notice : "사이트를 껐습니다.";
 }
-async function manageSite(msg) {
+async function manageSite(msg, incognito = false) {
   const {action, tabId, fromManage} = msg;
   if ((action === "editSite" && msg.enabled !== false) || action === "addSite" || (action === "setSiteEnabled" && msg.enabled) || action === "grantFailed") {
     // The explicit transaction now owns registration and any rollback.
@@ -1233,10 +1320,18 @@ async function manageSite(msg) {
   else if (action === "addSite" || (action === "setSiteEnabled" && msg.enabled === true)) message = await addSite(msg);
   else if (action === "removeSite" || (action === "setSiteEnabled" && msg.enabled === false)) message = await disableSite(msg);
   if (message) siteChanges?.postMessage("changed");
-  if (fromManage === true) return siteStatus({}, message);
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const tab = fromManage ? {incognito} : await chrome.tabs.get(tabId).catch(() => null);
   if (!tab && action === "siteStatus") throw new Error("대상 탭이 닫혔습니다.");
-  return siteStatus(tab || {id: tabId}, message);
+  const result = await siteStatus(tab || {id: tabId, incognito}, message);
+  if (action === "removeSite" || action === "setSiteEnabled") {
+    Object.assign(result, await windowStatus(tab || {incognito}));
+    // The host's next state event may lag behind removal of the last window.
+    if (!result.openCount && result.borderless) {
+      disconnectHost();
+      result.borderless = false;
+    }
+  }
+  return result;
 }
 chrome.permissions.onRemoved.addListener(() => enqueue(removeRevokedSites));
 

@@ -13,7 +13,8 @@
       return vod ? "chzzk-vod-" + vod[1] : null;
     },
     matchFrame(url) {
-      return ["chzzk.naver.com", "tv.naver.com"].includes(url.hostname) && url.pathname.startsWith("/embed/");
+      return ["chzzk.naver.com", "tv.naver.com"].includes(url.hostname) &&
+        /^\/embed\/(?:[\w-]+\/)*[\w-]+\/?$/.test(url.pathname);
     },
     surfaces: [".pzp-pc__video", ".webplayer-internal-video"],
     contentIdFromURL: true,

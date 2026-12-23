@@ -849,12 +849,19 @@ async function exerciseSites() {
     await confirmShortcut(youtube.id);
     await switches.locator('#site-list [role="switch"]:checked').waitFor();
     assert.deepEqual(await inspect(youtube.id), ["popup", true, ["youtube"], yt]);
+    // Simulate the interval before the host detects that its last popup closed.
+    await worker.evaluate(() => setBorderlessState(true, 1, false));
     const toolbarOff = await popup(youtube.id);
     assert.equal(await toolbarOff.locator("#site").textContent(), "이 사이트 끄기");
+    assert.equal(await toolbarOff.locator("#tile-action").isVisible(), true);
+    assert.equal(await toolbarOff.locator("#tile-action").textContent(), "보더리스 분할 해제");
     await click(toolbarOff, "#site");
     await idle(toolbarOff);
     assert.deepEqual(await toolbarOff.evaluate(() => requests), []);
     assert.deepEqual(await inspect(youtube.id), off);
+    assert.equal(await toolbarOff.locator("#tile-action").isVisible(), false);
+    assert.equal(await worker.evaluate(() => borderlessIncognito), null);
+    console.log("PASS site OFF immediately removes the toolbar layout action after the last popup closes");
     await switches.locator('#site-list [role="switch"]:not(:checked)').waitFor();
     await toolbarOff.close();
     console.log("PASS shortcut enables new and OFF YouTube, both switches restore the video and clear the isolated world");
@@ -1734,7 +1741,8 @@ async function exerciseNative() {
     await worker.evaluate(() => {
       const h = globalThis.helper = {calls: [], configs: [], closed: 0, mode: "normal"};
       const send = chrome.tabs.sendMessage;
-      chrome.tabs.sendMessage = (tabId, msg, ...args) => {
+      chrome.tabs.sendMessage = async (tabId, msg, ...args) => {
+        if (msg.method === "mark") await h.beforeMark?.(tabId);
         if (["mark", "unmark"].includes(msg.method)) h.calls.push({type: msg.method, tabId, token: msg.token});
         if (msg.method === "config" && "borderless" in msg) h.configs.push({tabId, msg});
         return send(tabId, msg, ...args);
@@ -1749,12 +1757,19 @@ async function exerciseNative() {
           postMessage(msg) {
             h.calls.push(msg);
             if (h.mode === "missing") { closed(); return; }
+            if (h.mode === "slow" && msg.type === "ping") return;
+            if (h.mode === "drop" && msg.type === "apply") { closed(); return; }
+            if (h.mode === "rejectCover" && msg.type === "setCoverTaskbar") {
+              receive({id: msg.id, ok: false, message: "영역 변경 실패"});
+              return;
+            }
             if (h.mode === "fail" && msg.type === "apply") {
               receive({id: msg.id, ok: false, message: "배치 실패"});
               return;
             }
             const active = msg.type === "apply" || (msg.type !== "restore" && borderlessActive);
-            receive({id: msg.id, ok: true, version: "1.9.0", active, count: active ? 2 : 0});
+            const count = ["partial", "isolated"].includes(h.mode) ? 1 : 2;
+            receive({id: msg.id, ok: true, version: "1.9.0", active, count: active ? count : 0});
           }
         };
         return port;
@@ -1968,6 +1983,167 @@ async function exerciseNative() {
     await assert.rejects(worker.evaluate(id => enqueue(() => perform("tile", id)), ids[0]), /먼저 방송을 영상 창으로 여세요/);
     await clean();
     console.log("PASS zero open windows hide the toolbar action and reject native layout without opening a port");
+
+    const act = (action, tabId = ids[0]) => worker.evaluate(({action, tabId}) =>
+      enqueue(() => perform(action, tabId)), {action, tabId});
+    const mode = value => worker.evaluate(m => { helper.mode = m; }, value);
+    for (const target of ids) await act("toggle", target);
+    const windows = await worker.evaluate(async ids => Promise.all(ids.map(async id => (await record(id)).popup)), ids);
+    const resize = (index, state) => worker.evaluate(([id, state]) => chrome.windows.update(id, {state}), [windows[index], state]);
+
+    // Use Chrome's actual tabs and message receivers; vary only the API's incognito bit.
+    await worker.evaluate(([tabId, winId]) => {
+      const get = chrome.tabs.get, all = chrome.windows.getAll;
+      chrome.tabs.get = async id => ({...await get(id), incognito: id === tabId});
+      chrome.windows.getAll = async args => (await all(args)).map(win => ({...win, incognito: win.id === winId}));
+      helper.resetModes = () => { chrome.tabs.get = get; chrome.windows.getAll = all; };
+    }, [ids[1], windows[1]]);
+    await mode("isolated");
+    for (const i of [1, 0]) {
+      const owner = ids[i], other = ids[1 - i];
+      const start = await act("tile", owner);
+      assert.deepEqual([start.openCount, start.borderless], [1, true]);
+      await checkLabels("분할 해제", [owner]);
+      await checkLabels("분할", [other]);
+      assert.equal((await act("status", other)).borderless, false);
+      const beforeProbe = (await state()).calls.length;
+      const info = await act("helperStatus", other);
+      assert.deepEqual([info.active, info.count], [false, 0]);
+      assert.equal((await state()).calls.length, beforeProbe, "other mode must not touch the live port");
+      await assert.rejects(act("tile", other), /다른 창 모드/);
+      if (i) await worker.evaluate(() => onCommand("tile", undefined));
+      assert.equal((await act("status", owner)).borderless, true);
+      await act("tile", owner);
+      await checkLabels("분할");
+      await clean();
+    }
+    await worker.evaluate(() => helper.resetModes());
+    console.log("PASS split ownership isolates regular and private status, probes, releases and tabless commands");
+
+    await resize(0, "maximized");
+    await act("toggleFullscreen");
+    await resize(1, "minimized");
+    const states = () => worker.evaluate(async ids => Promise.all(ids.map(async id => {
+      const saved = await record(id);
+      const [{result}] = await chrome.scripting.executeScript({target: {tabId: id}, func: () =>
+        chrome.dom.openOrClosedShadowRoot(document.querySelector("body > div[popover]:not(#movie_player)"))
+          .querySelector('[data-action="toggleFullscreen"]').textContent});
+      return [(await chrome.windows.get(saved.popup)).state, saved.preFullscreenState || null, result];
+    })), ids);
+    const original = [["fullscreen", "maximized", "전체화면 해제"], ["minimized", null, "전체화면"]];
+    assert.deepEqual(await states(), original);
+    for (const failure of ["fail", "partial", "drop"]) {
+      await mode(failure);
+      await worker.evaluate(() => { helper.configs = []; });
+      await assert.rejects(act("tile"), /실패|배치할 수 없습니다|연결이 종료/);
+      await clean();
+      await checkLabels("분할");
+      assert.deepEqual(await states(), original);
+      assert.equal(await worker.evaluate(() => helper.configs.length), 0);
+    }
+    console.log("PASS apply rejection, partial reply and disconnection roll back states without transient split labels");
+    await act("toggleFullscreen");
+    assert.equal((await states())[0][0], "maximized");
+    await resize(1, "normal");
+    await mode("normal");
+    await act("tile");
+    await act("toggleFullscreen");
+    await worker.evaluate(() => helper.receive({event: "state", active: true, count: 1}));
+    assert.equal((await act("tile")).fullscreen, true);
+    assert.equal((await states())[0][2], "전체화면 해제");
+    await act("toggleFullscreen");
+    await clean();
+    console.log("PASS releasing the remaining split reports the caller's actual fullscreen state");
+
+    const reads = await worker.evaluate(async id => {
+      const storage = chrome.storage.local;
+      const get = storage.get;
+      const keys = [];
+      storage.get = async k => { keys.push(k); return get.call(storage, k); };
+      try {
+        for (const action of ["status", "tile", "tile"]) {
+          await enqueue(() => perform(action, id));
+          await pending;
+        }
+        return keys;
+      } finally { storage.get = get; }
+    }, ids[0]);
+    assert.deepEqual(reads[0].sort(), ids.map(id => "window-tab-" + id).sort());
+    assert.ok(reads.every(k => k === "borderless-cover-taskbar" || (Array.isArray(k) &&
+      k.length === 2 && k.every(name => name.startsWith("window-tab-")))));
+    console.log("PASS status and native layout read only cached window keys and the taskbar preference");
+
+    await toolbar.reload();
+    await tile.waitFor();
+    await shortcut();
+    const calls = (await state()).calls.length;
+    await tile.click();
+    await toolbar.getByText("보더리스 분할 해제", {exact: true}).waitFor();
+    assert.equal((await state()).calls.length, calls);
+    await mode("missing");
+    await tile.click();
+    await toolbar.getByText("영상 창 분할 배치", {exact: true}).waitFor();
+    assert.match(await toolbar.locator("#status").textContent(), /연결이 종료/);
+    await clean();
+    await mode("normal");
+    await shortcut();
+    await toolbar.reload();
+    await toolbar.getByText("보더리스 분할 해제", {exact: true}).waitFor();
+    await worker.evaluate(() => helper.drop());
+    const dropped = (await state()).calls.length;
+    await tile.click();
+    await toolbar.getByText("영상 창 분할 배치", {exact: true}).waitFor();
+    assert.equal((await state()).calls.length, dropped);
+    await clean();
+    console.log("PASS stale toolbar actions refresh instead of reversing intent and preserve disconnection errors");
+
+    await shortcut();
+    await mode("rejectCover");
+    await cover.check();
+    await manager.locator("#helper-status").filter({hasText: "분할 설정을 적용하지 못했습니다"}).waitFor();
+    await clean();
+    await mode("slow");
+    const pings = async () => (await state()).calls.filter(c => c.type === "ping").length;
+    const initialPings = await pings();
+    await manager.locator("#check-helper").click();
+    await manager.getByText("연결 확인 중…").waitFor();
+    const duplicate = manager.evaluate(() => chrome.runtime.sendMessage({action: "helperStatus"}));
+    await act("restore", ids[1]);
+    assert.equal(await manager.locator("#check-helper").isDisabled(), true);
+    const timeout = await duplicate;
+    assert.equal(timeout.installed, null);
+    assert.match(timeout.error, /응답하지 않습니다/);
+    assert.equal(await pings(), initialPings + 1);
+    await manager.locator("#helper-status").filter({hasText: "응답하지 않습니다"}).waitFor();
+    await clean();
+    console.log("PASS cover errors are visible, concurrent probes share one timeout and ordinary restore stays responsive");
+
+    await mode("normal");
+    await act("toggle", ids[1]);
+    for (const kind of ["move", "close"]) {
+      await worker.evaluate(([first, second, kind]) => {
+        helper.calls = [];
+        helper.beforeMark = async id => {
+          if (id !== second) return;
+          helper.beforeMark = null;
+          if (kind === "close") return chrome.tabs.remove(first);
+          await chrome.tabs.move(first, {windowId: (await record(first)).origin, index: -1});
+        };
+      }, [ids[0], ids[1], kind]);
+      await assert.rejects(act("tile", ids[1]));
+      await worker.evaluate(() => pending);
+      assert.equal((await state()).calls.some(m => m.type === "apply"), false);
+      assert.equal((await state()).connected, false);
+      assert.equal(await pages[1].title(), "Live");
+      if (kind === "move") {
+        assert.equal(await pages[0].title(), "Live");
+        assert.equal((await act("status")).active, false);
+        // Reopen in the same order so the moved tab is marked first again.
+        await act("restore", ids[1]);
+        for (const id of ids) await act("toggle", id);
+      }
+    }
+    console.log("PASS moving or closing an earlier marked tab cancels apply and removes surviving tokens");
   } finally {
     await context.close();
   }
