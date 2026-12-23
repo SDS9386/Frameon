@@ -120,6 +120,30 @@ async function run() {
           return original.call(this, selector);
         };
       }`);
+    const mark = token => worker.evaluate(({id, token}) =>
+      player(id, "mark", undefined, undefined, undefined, undefined, token), {id: tab.id, token});
+    const unmark = () => worker.evaluate(id => player(id, "unmark"), tab.id);
+    const token = "FrameonMark-0123456789abcdef";
+    await page.evaluate(() => { document.title = "Frameon test"; });
+    await mark(token);
+    await mark(token);
+    assert.equal(await page.title(), token + " Frameon test");
+    for (const bad of [null, 42, token + "x", token.toUpperCase(), token.slice(0, -1)]) {
+      await assert.rejects(mark(bad), /식별자/);
+    }
+    assert.equal(await page.title(), token + " Frameon test");
+    await unmark();
+    assert.equal(await page.title(), "Frameon test");
+    console.log("PASS marking is idempotent, rejects malformed tokens and restores the original title");
+    await mark(token);
+    await page.evaluate(() => { document.title = "New SPA title"; });
+    await unmark();
+    assert.equal(await page.title(), "New SPA title");
+    await page.evaluate(() => { document.title = ""; });
+    await mark(token);
+    await unmark();
+    assert.equal(await page.title(), "");
+    console.log("PASS unmark preserves a new SPA title and restores empty titles");
     await page.evaluate(async () => {
       const chat = document.querySelector("#chat");
       for (let i = 0; i < 20; i++) {
@@ -274,9 +298,9 @@ async function run() {
       await video.play();
     }, article("source-test", "").replace('data-video-id=""', ""));
     await toggle();
-    const sendPlayer = (method, hideHint, fullscreen) => worker.evaluate(({id, method, hideHint, fullscreen}) =>
-      player(id, method, undefined, "https://www.youtube.com/*", hideHint, fullscreen),
-      {id: tab.id, method, hideHint, fullscreen});
+    const sendPlayer = (method, hideHint, fullscreen, borderless) => worker.evaluate(({id, method, hideHint, fullscreen, borderless}) =>
+      player(id, method, undefined, "https://www.youtube.com/*", hideHint, fullscreen, undefined, borderless),
+      {id: tab.id, method, hideHint, fullscreen, borderless});
     const expectedMetrics = await page.evaluate(() => ({
       ratio: 16 / 9, frameWidth: Math.max(0, outerWidth - innerWidth), frameHeight: Math.max(0, outerHeight - innerHeight),
       area: {left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight}
@@ -306,6 +330,25 @@ async function run() {
     await sendPlayer("config", undefined, false);
     assert.equal(await fullscreenText(), "전체화면");
     console.log("PASS open, start and partial config update the fullscreen label without enabling a hidden bar");
+    const tileControl = panelRoot + '.querySelector(\'[data-action="tile"]\')';
+    const tileText = () => evaluate(tileControl + ".textContent");
+    assert.equal(await tileText(), "분할");
+    assert.equal(await evaluate(tileControl + ".title"), "영상 창 분할 배치 또는 보더리스 해제");
+    await sendPlayer("open", true, true, true);
+    assert.equal(await tileText(), "분할 해제");
+    await sendPlayer("start", true, true, false);
+    assert.equal(await tileText(), "분할");
+    await sendPlayer("config", undefined, undefined, true);
+    await page.mouse.move(42, 10);
+    assert.equal(await hint.count(), 0);
+    assert.equal(await tileText(), "분할 해제");
+    assert.equal(await fullscreenText(), "전체화면 해제");
+    await sendPlayer("config", undefined, false);
+    assert.equal(await tileText(), "분할 해제");
+    await sendPlayer("config", undefined, undefined, false);
+    assert.equal(await tileText(), "분할");
+    assert.equal(await fullscreenText(), "전체화면");
+    console.log("PASS tile labels follow open, start and partial config independently of fullscreen and hidden hints");
 
     // Reject a real Escape request once. The normally hidden panel may show
     // the error, but leaving the top edge must also remove it from the top layer.
@@ -327,6 +370,54 @@ async function run() {
     console.log("PASS leaving the top edge closes a forced error popover and keeps a disabled hint hidden");
     await sendPlayer("config", false);
     console.log("PASS open, start and metrics return real VP8 dimensions and config suppresses or restores the hint");
+
+    // Check both longest labels together, including the Esc hint and the panel edges.
+    const originalViewport = page.viewportSize();
+    await sendPlayer("config", undefined, true, true);
+    for (const width of [260, 280, 291, 300, 310, 311, 320, 360, 361]) {
+      await page.setViewportSize({width, height: 450});
+      await page.mouse.move(30, 10);
+      const layout = await evaluate(`(() => {
+        const bar = ${panelRoot}.querySelector("[role=group]");
+        const items = [...bar.children];
+        const rects = items.map(el => el.getBoundingClientRect());
+        return [innerWidth, ...items.map(el => el.textContent), bar.scrollWidth <= bar.clientWidth,
+          rects.every((r, i) => r.left >= 0 && r.right <= innerWidth && (!i || r.left >= rects[i - 1].right)),
+          rects[0].height <= rects[1].height && rects.slice(1).every(r => r.top === rects[1].top)];
+      })()`);
+      assert.deepEqual(layout, [width, "Esc", "비율 맞춤", "분할 해제", "전체화면 해제", "복구", true, true, true]);
+    }
+    await page.setViewportSize(originalViewport);
+    console.log("PASS five mini bar items fit on one line from 260px through both responsive breakpoints");
+
+    // Isolate the button's own response from broadcast config messages.
+    await sendPlayer("config", undefined, undefined, false);
+    await evaluate(`globalThis.tileClicks = [];
+      globalThis.originalSend = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = async msg => {
+        tileClicks.push(msg.action);
+        return {ok: true, borderless: tileClicks.length === 1};
+      }; 0`);
+    try {
+      for (const text of ["분할 해제", "분할"]) {
+        await page.mouse.move(25, 10);
+        const [x, y] = await evaluate(`(() => {
+          const r = ${tileControl}.getBoundingClientRect();
+          return [r.x + r.width / 2, r.y + r.height / 2];
+        })()`);
+        await page.mouse.click(x, y);
+        assert.equal(await tileText(), text);
+        assert.equal(await fullscreenText(), "전체화면 해제");
+        assert.equal(await evaluate(panelRoot + ".activeElement === null"), true);
+        await page.keyboard.press("Space");
+        assert.equal(await tileText(), text);
+      }
+      assert.deepEqual(await evaluate("tileClicks"), ["tile", "tile"]);
+    } finally {
+      await evaluate("chrome.runtime.sendMessage = originalSend; delete globalThis.originalSend; delete globalThis.tileClicks");
+    }
+    await sendPlayer("config", undefined, false);
+    console.log("PASS tile mouse clicks blur, Space does not repeat and the action response updates the label");
 
     // Hit the actual buttons in the closed shadow tree, using trusted clicks.
     const clickHint = async (action, keyboard = false) => {
@@ -558,7 +649,8 @@ async function run() {
 
     await setBody(article("collect", "gc"));
     // Inspect the instant stop returns, before a task or GC could mask a leak.
-    const cleanup = await evaluate(`(async () => {
+    await page.evaluate(() => { document.title = "Cleanup"; });
+    const cleanup = evaluate(`(async () => {
       const observers = new Set(), timers = new Set(), listeners = [], stores = new Set(), reset = [];
       function trace(object, key, inspect) {
         const original = object[key];
@@ -591,6 +683,7 @@ async function run() {
           if (typeof key === "string" && /^[0-9]+$/.test(key) && (value instanceof Element || value?.props)) stores.add(store);
         });
         broadcastPlayer.start(true);
+        await new Promise(resolve => { globalThis.markReady = resolve; });
         const started = observers.size > 0 && listeners.length > 0;
         const article = document.querySelector("article");
         article.replaceWith(article.cloneNode(true));
@@ -601,7 +694,21 @@ async function run() {
         for (const restore of reset) restore();
       }
     })()`);
-    assert.deepEqual(cleanup, [true, 0, 0, 0, 2, 0, 0]);
+    assert.equal(await evaluate("typeof markReady === 'function'"), true);
+    try {
+      await sendPlayer("config", undefined, undefined, true);
+      assert.equal(await tileText(), "분할 해제");
+      await evaluate("globalThis.tileRef = new WeakRef(" + tileControl + "); 0");
+      await mark(token);
+      assert.equal(await page.title(), token + " Cleanup");
+    } finally { await evaluate("markReady(); delete globalThis.markReady"); }
+    assert.deepEqual(await cleanup, [true, 0, 0, 0, 2, 0, 0]);
+    assert.equal(await page.locator("body > div[popover]").count(), 0);
+    await devtools.send("HeapProfiler.collectGarbage");
+    assert.equal(await evaluate("tileRef.deref() === undefined"), true);
+    console.log("PASS stop releases the split button and its closed shadow tree");
+    assert.equal(await page.title(), "Cleanup");
+    console.log("PASS stop removes a pending mark before returning");
     console.log("PASS stop synchronously releases observers, timers, dynamic listeners and both style maps");
     await toggle();
     await evaluate('globalThis.refs = [...document.querySelectorAll("article,video")].map(e => new WeakRef(e)); 0');

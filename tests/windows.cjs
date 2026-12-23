@@ -693,7 +693,8 @@ async function exerciseSites() {
       assert.equal(await manager.locator("#platforms").count(), 0);
       assert.match(await manager.locator(".site-access").innerText(), /YouTube·치지직·Twitch·숲TV.*전용 최적화/);
       assert.equal(await manager.locator("#site-list").getByRole("switch").count(), 0);
-      assert.equal(await manager.locator("#display-settings").getByRole("switch").count(), 2);
+      assert.equal(await manager.locator("#display-settings").getByRole("switch").count(), 3);
+      assert.equal(await manager.locator('#display-settings [role="switch"]:not(#borderless-cover-taskbar)').count(), 2);
       assert.equal(await manager.locator("#manage-count").textContent(), "0개");
       assert.match(await manager.locator("#site-list").textContent(), /아직 등록한 사이트/);
       assert.equal(await manager.locator("#site-list kbd").textContent(),
@@ -1710,7 +1711,270 @@ async function exerciseDisplay() {
   }
 }
 
+async function exerciseNative() {
+  const context = await chromium.launchPersistentContext("", {
+    channel: "chrome", headless: true, viewport: null, ignoreDefaultArgs: ["--disable-extensions"],
+    args: ["--enable-unsafe-extension-debugging", "--screen-info={1600x900}"]
+  });
+  try {
+    context.setDefaultTimeout(5000);
+    const {worker, id} = await require("./player.cjs")(context, ["www.youtube.com"]);
+    await context.route("https://www.youtube.com/**", r => r.fulfill({
+      contentType: "text/html", body: '<title>Live</title><div id="movie_player"><video controls></video></div>'
+    }));
+    const pages = [], ids = [];
+    for (const name of ["a", "b"]) {
+      const page = await context.newPage();
+      await page.goto("https://www.youtube.com/watch?v=" + name);
+      const tabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, page.url());
+      await worker.evaluate(id => enqueue(() => perform("toggle", id)), tabId);
+      pages.push(page);
+      ids.push(tabId);
+    }
+    await worker.evaluate(() => {
+      const h = globalThis.helper = {calls: [], configs: [], closed: 0, mode: "normal"};
+      const send = chrome.tabs.sendMessage;
+      chrome.tabs.sendMessage = (tabId, msg, ...args) => {
+        if (["mark", "unmark"].includes(msg.method)) h.calls.push({type: msg.method, tabId, token: msg.token});
+        if (msg.method === "config" && "borderless" in msg) h.configs.push({tabId, msg});
+        return send(tabId, msg, ...args);
+      };
+      chrome.runtime.connectNative = name => {
+        h.name = name;
+        let receive, closed;
+        const port = {
+          onDisconnect: {addListener(fn) { h.drop = closed = fn; }},
+          onMessage: {addListener(fn) { h.receive = receive = fn; }},
+          disconnect() { h.closed++; },
+          postMessage(msg) {
+            h.calls.push(msg);
+            if (h.mode === "missing") { closed(); return; }
+            if (h.mode === "fail" && msg.type === "apply") {
+              receive({id: msg.id, ok: false, message: "배치 실패"});
+              return;
+            }
+            const active = msg.type === "apply" || (msg.type !== "restore" && borderlessActive);
+            receive({id: msg.id, ok: true, version: "1.9.0", active, count: active ? 2 : 0});
+          }
+        };
+        return port;
+      };
+    });
+    const shortcut = () => worker.evaluate(async id => onCommand("tile", await chrome.tabs.get(id)), ids[0]);
+    const checkLabels = async (text, targets = ids) => {
+      const labels = await worker.evaluate(async targets => {
+        await pending;
+        return Promise.all(targets.map(async tabId => {
+          const [{result}] = await chrome.scripting.executeScript({target: {tabId}, func: () => {
+            const panel = document.querySelector("body > div[popover]:not(#movie_player)");
+            return chrome.dom.openOrClosedShadowRoot(panel).querySelector('[data-action="tile"]').textContent;
+          }});
+          return result;
+        }));
+      }, targets);
+      assert.deepEqual(labels, targets.map(() => text));
+    };
+    const state = () => worker.evaluate(() => ({
+      active: borderlessActive, count: borderlessCount, connected: !!nativePort, closed: helper.closed,
+      name: helper.name, calls: helper.calls, requests: hostRequests.size
+    }));
+    const clean = async () => {
+      assert.deepEqual(await Promise.all(pages.map(page => page.title())), ["Live", "Live"]);
+      const s = await state();
+      assert.deepEqual([s.connected, s.active, s.count, s.requests], [false, false, 0, 0]);
+    };
+    await shortcut();
+    let result = await state();
+    assert.equal(result.name, "com.frameon.borderless");
+    assert.deepEqual(result.calls.map(m => m.type), ["ping", "mark", "mark", "apply", "unmark", "unmark"]);
+    assert.deepEqual(result.calls.slice(1, 3).map(m => m.tabId), ids);
+    const apply = result.calls[3];
+    assert.equal(apply.coverTaskbar, true);
+    assert.deepEqual(apply.tokens, result.calls.slice(1, 3).map(m => m.token));
+    assert.equal(new Set(apply.tokens).size, 2);
+    for (const token of apply.tokens) assert.match(token, /^FrameonMark-[0-9a-f]{16}$/);
+    assert.deepEqual([result.connected, result.active, result.count], [true, true, 2]);
+    await checkLabels("분할 해제");
+    assert.deepEqual(await Promise.all(pages.map(page => page.title())), ["Live", "Live"]);
+    await worker.evaluate(() => onCommand("tile", undefined));
+    await clean();
+    assert.equal((await state()).calls.at(-1).type, "restore");
+    assert.equal((await state()).closed, 1);
+    console.log("PASS native shortcut marks two popups, applies distinct tokens, unmarks and releases without a tab");
+    await checkLabels("분할");
+    const configs = await worker.evaluate(() => helper.configs);
+    assert.deepEqual(configs, [true, false].flatMap(borderless => ids.map(tabId => ({
+      tabId, msg: {action: "player", method: "config", borderless}
+    }))));
+    console.log("PASS shortcut ON and OFF send only the split label to both live video popups once");
+
+    // Dispatch from both real Chrome frames. Observe the inputs at the action boundary,
+    // since the native host does not itself consume expectedOrigin.
+    await pages[0].evaluate(() => new Promise(resolve => {
+      const frame = document.createElement("iframe");
+      frame.hidden = true;
+      frame.onload = () => resolve();
+      frame.src = "/embed/child";
+      document.body.append(frame);
+    }));
+    const contentTile = child => worker.evaluate(async ({tabId, child}) => {
+      const original = perform;
+      let received = null;
+      perform = (...args) => {
+        if (args[0] === "tile") received = [args[1], ...args.slice(2, 5).map(value => value === undefined)];
+        return original(...args);
+      };
+      try {
+        const frames = await chrome.scripting.executeScript({target: {tabId, allFrames: true}, args: [child], func: async child => {
+          if ((self !== top) !== child) return;
+          const response = await chrome.runtime.sendMessage({action: "tile", tabId: -1,
+            area: {left: 1, top: 1, width: 100, height: 200}, layout: {mode: "column"}, origin: "https://other.test/*"})
+            .catch(() => null);
+          return response?.borderless ?? null;
+        }});
+        const frame = frames.find(f => (f.frameId !== 0) === child);
+        return {frame: frame.frameId, value: frame.result, received};
+      } finally { perform = original; }
+    }, {tabId: ids[0], child});
+    const denied = await contentTile(true);
+    assert.ok(denied.frame > 0);
+    assert.equal(denied.value, null);
+    assert.equal(denied.received, null);
+    await clean();
+    assert.deepEqual(await contentTile(false), {frame: 0, value: true, received: [ids[0], true, true, true]});
+    await checkLabels("분할 해제");
+    console.log("PASS only top-frame tile is accepted and sender-supplied tab, area, layout and origin are ignored");
+    await pages[1].reload();
+    await pages[1].locator("#movie_player:popover-open").waitFor();
+    await checkLabels("분할 해제");
+    const extra = await context.newPage();
+    await extra.goto("https://www.youtube.com/watch?v=new");
+    const extraId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, extra.url());
+    await worker.evaluate(id => enqueue(() => perform("toggle", id)), extraId);
+    await checkLabels("분할 해제", [...ids, extraId]);
+    console.log("PASS reload and newly opened players inherit the active split label");
+    await worker.evaluate(() => helper.drop());
+    await checkLabels("분할", [...ids, extraId]);
+    await clean();
+    await worker.evaluate(id => enqueue(() => perform("restore", id)), extraId);
+    await extra.close();
+    console.log("PASS unexpected native disconnection resets every open mini bar");
+    // Use the real capture listener and message route for both directions.
+    for (const [index, text] of [[0, "분할 해제"], [1, "분할"]]) {
+      const page = pages[index];
+      await page.bringToFront();
+      await page.mouse.move(25, 10);
+      const [x, y] = await worker.evaluate(async tabId => {
+        const [{result}] = await chrome.scripting.executeScript({target: {tabId}, func: () => {
+          const panel = document.querySelector("body > div[popover]:not(#movie_player)");
+          const r = chrome.dom.openOrClosedShadowRoot(panel).querySelector('[data-action="tile"]').getBoundingClientRect();
+          return [r.x + r.width / 2, r.y + r.height / 2];
+        }});
+        return result;
+      }, ids[index]);
+      await page.mouse.click(x, y);
+      await worker.evaluate(async active => {
+        const limit = Date.now() + 3000;
+        while (borderlessActive !== active) {
+          if (Date.now() > limit) throw new Error("mini bar did not toggle");
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }, index === 0);
+      await checkLabels(text);
+    }
+    await clean();
+    console.log("PASS clicking split in one actual mini bar and releasing from another updates both players");
+    await worker.evaluate(() => { helper.mode = "fail"; });
+    await assert.rejects(worker.evaluate(id => enqueue(() => perform("tile", id)), ids[0]), /배치 실패/);
+    await clean();
+    assert.deepEqual((await state()).calls.slice(-2).map(m => m.type), ["unmark", "unmark"]);
+    console.log("PASS native layout failure clears every title and closes the port");
+    await worker.evaluate(() => { helper.mode = "missing"; });
+    await shortcut();
+    await clean();
+    const fallback = await worker.evaluate(async ids => Promise.all(ids.map(async id => {
+      const w = await chrome.windows.get((await record(id)).popup);
+      return [w.left, w.top, w.width, w.height];
+    })), ids);
+    assert.equal(fallback[0][0], 0);
+    assert.equal(fallback[1][0], 800);
+    assert.equal(fallback[0][2], 800);
+    assert.equal(fallback[1][2], 800);
+    console.log("PASS a missing native host falls back to the existing four-cell layout");
+    const manager = await context.newPage();
+    const url = "chrome-extension://" + id + "/popup.html";
+    await manager.goto(url + "?page=manage");
+    await manager.locator("#check-helper:enabled").waitFor();
+    assert.equal(await manager.locator("#helper-status").textContent(), "미설치 — 기본 4분할로 동작");
+    assert.equal(await manager.locator("#extension-id").textContent(), "확장 ID: " + id);
+    await worker.evaluate(() => { helper.mode = "normal"; });
+    await manager.locator("#check-helper").click();
+    await manager.getByText("연결됨 (v1.9.0)").waitFor();
+    await clean();
+    const cover = manager.locator("#borderless-cover-taskbar");
+    assert.equal(await cover.isChecked(), true);
+    await shortcut();
+    await cover.uncheck();
+    await worker.evaluate(async () => {
+      const limit = Date.now() + 3000;
+      while (helper.calls.at(-1)?.type !== "setCoverTaskbar") {
+        if (Date.now() > limit) throw new Error("missing cover change");
+        if (!borderlessActive) throw new Error("lost native connection");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    });
+    assert.equal((await state()).calls.at(-1).coverTaskbar, false);
+    await manager.reload();
+    await manager.locator("#borderless-cover-taskbar:enabled").waitFor();
+    await manager.getByText("연결됨 (v1.9.0)").waitFor();
+    assert.equal(await cover.isChecked(), false);
+    assert.equal((await state()).connected, true);
+    console.log("PASS helper probes close idle ports, preserve active ports, and synchronize taskbar settings live");
+    await worker.evaluate(() => helper.receive({event: "state", active: true, count: 1}));
+    assert.equal((await state()).count, 1);
+    assert.equal((await state()).connected, true);
+    await checkLabels("분할 해제");
+    await worker.evaluate(() => helper.receive({event: "state", active: false, count: 0}));
+    await clean();
+    await checkLabels("분할");
+    console.log("PASS host state changes leave split labels active until the last popup is released");
+    console.log("PASS unsolicited zero-count state releases the last native connection");
+    const toolbar = await context.newPage();
+    await toolbar.setViewportSize({width: 288, height: 580});
+    await toolbar.addInitScript(id => {
+      chrome.tabs.getCurrent = async () => undefined;
+      chrome.tabs.query = async () => [{id}];
+    }, ids[0]);
+    await toolbar.goto(url + "?toolbar");
+    const tile = toolbar.locator("#tile-action:enabled");
+    await tile.waitFor();
+    assert.equal(await tile.textContent(), "영상 창 분할 배치");
+    assert.equal(await toolbar.locator("#shortcut").textContent(), "Alt + Shift + V");
+    assert.equal(await toolbar.locator("#tile-shortcut").textContent(), "Alt + Shift + G");
+    await tile.click();
+    await toolbar.getByText("보더리스 분할 해제", {exact: true}).waitFor();
+    await checkLabels("분할 해제");
+    assert.equal((await state()).calls.findLast(m => m.type === "apply").coverTaskbar, false);
+    assert.ok(await toolbar.evaluate(() => innerWidth === 288 && document.documentElement.scrollWidth <= innerWidth));
+    await tile.click();
+    await toolbar.getByText("영상 창 분할 배치", {exact: true}).waitFor();
+    await checkLabels("분할");
+    await clean();
+    console.log("PASS 288px toolbar shows both shortcuts and toggles borderless layout without overflow");
+    for (const target of ids) await worker.evaluate(id => enqueue(() => perform("restore", id)), target);
+    await toolbar.reload();
+    await toolbar.locator("#toggle:enabled").waitFor();
+    assert.equal(await toolbar.locator("#tile-action").isVisible(), false);
+    await assert.rejects(worker.evaluate(id => enqueue(() => perform("tile", id)), ids[0]), /먼저 방송을 영상 창으로 여세요/);
+    await clean();
+    console.log("PASS zero open windows hide the toolbar action and reject native layout without opening a port");
+  } finally {
+    await context.close();
+  }
+}
+
 async function run() {
+  await exerciseNative();
   await exerciseDisplay();
   await exercisePermissions();
   await exerciseSiteSync();

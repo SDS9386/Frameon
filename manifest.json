@@ -3,7 +3,7 @@
   "minimum_chrome_version": "114",
   "name": "프레임온 · Frameon",
   "short_name": "프레임온",
-  "version": "1.8.2",
+  "version": "1.9.0",
   "options_page": "popup.html",
   "icons": {
     "16": "icons/frameon-16.png",
@@ -14,6 +14,7 @@
   "description": "단축키로 독립 영상 창을 열고 여러 영상 창을 자유롭게 배치합니다.",
   "permissions": [
     "activeTab",
+    "nativeMessaging",
     "scripting",
     "storage"
   ],
@@ -35,7 +36,7 @@
       "suggested_key": {
         "default": "Alt+Shift+G"
       },
-      "description": "방송 창을 현재 모니터에 4분할 배치"
+      "description": "영상 창 분할 배치 (보더리스 도우미 설치 시 상단 바 ON/OFF)"
     }
   },
   "optional_host_permissions": [

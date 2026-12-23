@@ -19,6 +19,7 @@
   let url;
   let panel;
   let panelRoot;
+  let tileButton;
   let fullscreenButton;
   let hideHint = false;
   let label;
@@ -517,6 +518,10 @@
   }
 
   const exitHint = "Esc";
+  function setBorderlessLabel(borderless) {
+    const text = borderless ? "분할 해제" : "분할";
+    if (tileButton && tileButton.textContent !== text) tileButton.textContent = text;
+  }
   function setFullscreenLabel(fullscreen) {
     const text = fullscreen ? "전체화면 해제" : "전체화면";
     if (fullscreenButton && fullscreenButton.textContent !== text) fullscreenButton.textContent = text;
@@ -574,7 +579,11 @@
         button { border:0; border-radius:12px; padding:4px 8px; font:inherit; color:inherit;
           background:transparent; white-space:nowrap; pointer-events:auto; cursor:pointer; }
         button:hover, button:focus-visible { background:#ffffff26; color:#ffb599; }
-        @media (max-width:260px) { button { padding:4px 3px; } span { padding:0 2px; } }
+        @media (max-width:360px) { button { padding:4px 5px; } span { padding:0 3px; } }
+        @media (max-width:310px) {
+          div { padding:3px; gap:1px; font-size:11px; }
+          button { padding:5px 3px; } span { padding:0 2px; }
+        }
       `;
       const bar = document.createElement("div");
       bar.setAttribute("role", "group");
@@ -583,12 +592,16 @@
       label.setAttribute("role", "status");
       label.textContent = exitHint;
       bar.append(label);
-      for (const [action, text] of [["fitAspect", "비율 맞춤"], ["toggleFullscreen", "전체화면"], ["restore", "복구"]]) {
+      for (const [action, text] of [["fitAspect", "비율 맞춤"], ["tile", "분할"], ["toggleFullscreen", "전체화면"], ["restore", "복구"]]) {
         const button = document.createElement("button");
         button.type = "button";
         button.dataset.action = action;
         button.textContent = text;
         if (action === "restore") button.title = "일반 탭으로 복구";
+        if (action === "tile") {
+          tileButton = button;
+          button.title = "영상 창 분할 배치 또는 보더리스 해제";
+        }
         if (action === "toggleFullscreen") {
           fullscreenButton = button;
           button.title = "전체화면 전환 또는 해제";
@@ -959,7 +972,16 @@
       observeFrame(frame);
     }
   }
+  let titleMark = null;
+  function unmark() {
+    // document.title trims the trailing separator when the original title was empty.
+    if (titleMark && (document.title.startsWith(titleMark) || document.title === titleMark.trimEnd())) {
+      document.title = document.title.slice(titleMark.length);
+    }
+    titleMark = null;
+  }
   function stop() {
+    unmark();
     active = false;
     window.removeEventListener("pagehide", stop);
     window.removeEventListener("click", handlePopupClick, true);
@@ -988,7 +1010,7 @@
     originals.clear();
     showHint(false);
     panel?.remove();
-    panel = panelRoot = fullscreenButton = label = null;
+    panel = panelRoot = tileButton = fullscreenButton = label = null;
     hideHint = false;
   }
   async function windowAction(action, fromEscape = false) {
@@ -996,6 +1018,7 @@
       const result = await chrome.runtime.sendMessage({action, fromEscape});
       if (!result.ok) throw new Error(result.message);
       if (typeof result.fullscreen === "boolean") setFullscreenLabel(result.fullscreen);
+      if (typeof result.borderless === "boolean") setBorderlessLabel(result.borderless);
     } catch (error) {
       if (!active || !label) return;
       label.textContent = error.message || "확장 메뉴에서 일반 탭으로 복구하세요.";
@@ -1064,7 +1087,18 @@
           result.metrics = measureWindow();
         }
         if (typeof msg.fullscreen === "boolean") setFullscreenLabel(msg.fullscreen);
+        if (typeof msg.borderless === "boolean") setBorderlessLabel(msg.borderless);
       } else if (msg.method === "metrics") result.metrics = measureWindow();
+      else if (msg.method === "mark") {
+        if (typeof msg.token !== "string" || !/^FrameonMark-[0-9a-f]{16}$/.test(msg.token)) {
+          throw new Error("영상 창 식별자가 올바르지 않습니다.");
+        }
+        if (!active) throw new Error("영상 창에서만 사용할 수 있습니다.");
+        const prefix = msg.token + " ";
+        if (titleMark !== prefix) unmark();
+        titleMark = prefix;
+        if (!document.title.startsWith(prefix)) document.title = prefix + document.title;
+      } else if (msg.method === "unmark") unmark();
       else if (msg.method === "stop") stop();
       else if (msg.method !== "ready") throw new Error("알 수 없는 플레이어 작업입니다.");
       respond({...result, active});

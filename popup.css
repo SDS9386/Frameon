@@ -1,6 +1,6 @@
 * { box-sizing: border-box; }
 body { width: 288px; max-width: 100%; margin: 0 auto; overflow-wrap: anywhere; padding: 20px; background: #202028; color: #fff7ef; font: 14px/1.5 "Malgun Gothic", system-ui, sans-serif; }
-header, footer { display: flex; align-items: center; }
+header, footer div:not([hidden]) { display: flex; align-items: center; }
 header { gap: 10px; margin-bottom: 17px; }
 h1 { margin: 0; font: 700 27px/1 Arial, sans-serif; letter-spacing: -1.3px; }
 button { width: 100%; min-width: 0; background: #31313c; color: #fff7ef; border: 1px solid transparent; border-radius: 9px; padding: 10px; font: inherit; font-weight: 700; cursor: pointer; }
@@ -19,7 +19,14 @@ section { margin: 16px 0; }
 #site:disabled { background: transparent; color: #c6c1c8; }
 button:disabled { cursor: default; }
 button:focus-visible, input:focus-visible { outline: 2px solid #ffbea8; outline-offset: 3px; }
-footer { justify-content: space-between; gap: 8px; border-top: 1px solid #42404a; padding-top: 12px; }
+footer { border-top: 1px solid #42404a; padding-top: 8px; }
+footer div { justify-content: space-between; gap: 6px; padding-top: 4px; }
+#tile-action { margin-top: 8px; border-color: #54515e; }
+#tile-action:hover:enabled { border-color: #ff9474; }
+#helper { border-top: 1px solid #42404a; margin-top: 18px; padding-top: 16px; }
+#helper h3 { margin: 0; font-size: 15px; }
+#manage #helper-status { color: #ffbea8; margin: 6px 0 12px; }
+#helper #extension-id { margin-top: 12px; overflow-wrap: anywhere; }
 [hidden], #status:empty { display: none; }
 kbd { color: #eee2d8; font: 12px/1.4 Consolas, monospace; }
 #status { margin: 12px 0 0; font-size: 13px; overflow-wrap: anywhere; }
