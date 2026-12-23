@@ -6,6 +6,7 @@
   let active = false;
   let selection = null;
   let pendingNavigation = null;
+  let navigationTimer;
   const pendingShadowHosts = new Map();
   const maxShadowHosts = 200;
   let shadowTimer;
@@ -20,6 +21,7 @@
   let panel;
   let panelRoot;
   let tileButton;
+  let tileActive = false;
   let fullscreenButton;
   let hideHint = false;
   let label;
@@ -30,6 +32,27 @@
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
   const playerAttributes = new MutationObserver(onChanges);
+  const sheetObserver = new MutationObserver(onSheetChange);
+  const sheetSelector = 'style,link[rel~="stylesheet" i]';
+  function onSheetChange() {
+    if (!active) return;
+    if (discovery?.best) {
+      visibilityDirty = true;
+      armTimer();
+    } else if (discovery?.hiddenVisibility?.size) discoverSoon();
+  }
+  function onSheetLoad(event) {
+    if (event.target?.matches?.(sheetSelector)) onSheetChange();
+  }
+  function observeSheets() {
+    sheetObserver.disconnect();
+    for (const root of observers.keys()) {
+      for (const sheet of root.querySelectorAll(sheetSelector)) {
+        sheetObserver.observe(sheet, {subtree: true, characterData: true, childList: true,
+          attributes: true, attributeFilter: ["rel", "href", "disabled", "media", "type"]});
+      }
+    }
+  }
   const waitingSizes = new ResizeObserver(entries => {
     if (!active) return;
     const best = discovery?.best;
@@ -57,6 +80,7 @@
     root.removeEventListener("pointermove", trackPointer, true);
     root.removeEventListener("pointerout", leaveDocument, true);
     root.removeEventListener("loadedmetadata", onMetadata, true);
+    root.removeEventListener("load", onSheetLoad, true);
     if (root.nodeType === Node.DOCUMENT_NODE && root !== document) {
       root.removeEventListener("keydown", handleEscape, true);
       root.removeEventListener("click", handlePopupClick, true);
@@ -97,6 +121,12 @@
     return platform.findPlayer?.(media) || (media.controls ? media : null);
   }
 
+  function audioOnly(media) {
+    const stream = media.srcObject;
+    return media.readyState >= 1 && stream?.getAudioTracks?.().length > 0 &&
+      stream.getVideoTracks?.().length === 0 && media.videoWidth === 0;
+  }
+
   function scan() {
     const roots = new Set();
     const frames = new Set();
@@ -120,7 +150,7 @@
         }
         if (el.localName !== "video") continue;
         const player = playerForVideo(el);
-        if (player) add(el, player, enclosing, !el.paused ? 3 : 2);
+        if (player) add(el, player, enclosing, audioOnly(el) ? -1 : !el.paused ? 3 : 2);
       }
     }
     function add(media, player, enclosing, priority) {
@@ -362,11 +392,15 @@
     for (const [name, value] of Object.entries(values)) css.setProperty(name, value);
     return Object.fromEntries(Array.from(css, name => [name, css.getPropertyValue(name)]));
   }
-  const stage = longhands({...fill, position: "fixed", inset: "0", "z-index": "2147483646",
-    background: "black", display: "block", overflow: "hidden", transform: "none"});
-  const wrapper = longhands(fill);
-  const surface = longhands({...fill, inset: "0"});
-  const video = longhands({...fill, inset: "0", "object-fit": "contain", transform: "none"});
+  const resetTransform = {transform: "none", scale: "none", translate: "none", rotate: "none"};
+  const stage = longhands({...fill, ...resetTransform, position: "fixed", inset: "0", "z-index": "2147483646",
+    background: "black", display: "block", overflow: "hidden"});
+  // Only wrappers on the selected media path are adjusted. Never move a
+  // sibling controls layer or a stacking ancestor outside the player.
+  const wrapper = longhands({...fill, ...resetTransform});
+  const surface = longhands({...fill, ...resetTransform, inset: "0"});
+  const surfaceSelector = platform.surfaces.join(",");
+  const video = longhands({...fill, ...resetTransform, inset: "0", "object-fit": "contain"});
   const rootStyle = longhands({overflow: "hidden"});
   // Sites sometimes clone a styled player while replacing it. A stamp lets us
   // remove only this view's copied attributes/styles before testing visibility.
@@ -375,32 +409,75 @@
   const tokens = new WeakMap();
   const released = new Map();
   let nextStamp = 0;
-  function restoreProperty(el, name, old) {
-    if (el.style.getPropertyValue(name) === old.written && el.style.getPropertyPriority(name) === "important") {
-      el.style.setProperty(name, old.value, old.priority);
+  // Keep source order (including logical/physical aliases) and pending
+  // substitutions. CSSOM alone cannot serialize a partially overridden var()
+  // shorthand. If CSSOM already discarded its source, preserve computed sides.
+  function originalStyle(el) {
+    let raw = el.getAttribute("style");
+    if (!raw || !/:\s*(?:!important\s*)?;/.test(raw)) return raw;
+    const computed = el.ownerDocument.defaultView.getComputedStyle(el);
+    for (const name of el.style) {
+      if (name.startsWith("--") || el.style.getPropertyValue(name) ||
+          !raw.includes(name + ":")) continue;
+      const value = computed.getPropertyValue(name);
+      const priority = el.style.getPropertyPriority(name) ? " !important" : "";
+      if (value) raw += ";" + name + ":" + value + priority;
     }
+    return raw;
   }
-  // CSSOM reports empty longhand values for a shorthand awaiting var() substitution.
-  function variableShorthands(style, values, saved = []) {
-    for (const name of ["margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left",
-      "border-width", "border-style", "border-color", "inset", "background", "overflow"]) {
-      const value = style.getPropertyValue(name);
-      if (!/var\(/i.test(value)) continue;
-      const parts = Object.keys(longhands({[name]: "initial"}));
-      if (parts.some(part => values instanceof Map ? values.has(part) : part in values)) {
-        const old = saved.findIndex(item => item.name === name);
-        if (old !== -1) saved.splice(old, 1);
-        saved.push({name, value, priority: style.getPropertyPriority(name), parts});
+  function declarations(style) {
+    return new Map(Array.from(style, name => [name, {
+      value: style.getPropertyValue(name), priority: style.getPropertyPriority(name)
+    }]));
+  }
+  function rememberSiteChanges(el, snapshot) {
+    // Only compare declarations when a site actually changed inline style.
+    if (snapshot.written === el.style.cssText) return;
+    const current = declarations(el.style);
+    const updates = new Map();
+    for (const name of snapshot.expected.keys()) if (!current.has(name)) updates.set(name, null);
+    for (const [name, next] of current) {
+      const prev = snapshot.expected.get(name);
+      if (prev?.value !== next.value || prev?.priority !== next.priority) updates.set(name, next);
+    }
+    if (/(?:var|env)\(/i.test(el.style.cssText)) {
+      // Capture the shorthand before the next repair expands its longhands.
+      for (const name of ["margin", "padding", "border", "border-top", "border-right", "border-bottom",
+        "border-left", "border-width", "border-style", "border-color", "inset", "background", "overflow"]) {
+        const value = el.style.getPropertyValue(name);
+        if (!/(?:var|env)\(/i.test(value)) continue;
+        const parts = Object.keys(longhands({[name]: "initial"}));
+        if (!parts.some(part => snapshot.props.has(part))) continue;
+        for (const part of parts) updates.delete(part);
+        updates.set(name, {value, priority: el.style.getPropertyPriority(name)});
       }
     }
-    return saved;
+    for (const [name, next] of updates) {
+      snapshot.edits.delete(name);
+      snapshot.edits.set(name, next);
+    }
   }
-  function restoreShorthands(style, saved) {
-    for (const {name, value, priority, parts} of saved) {
-      // Retain any explicit per-side changes made while the player was open.
-      const overrides = parts.map(p => [p, style.getPropertyValue(p), style.getPropertyPriority(p)]);
-      style.setProperty(name, value, priority);
-      for (const [p, v, important] of overrides) if (v) style.setProperty(p, v, important);
+  function restoreStyle(el, snapshot) {
+    // Common case: leave every non-owned property exactly where the site
+    // put it. Rebuilding the source is only needed for ordered declarations.
+    if (snapshot.raw == null && snapshot.edits.size &&
+        ![...snapshot.edits.values()].some(edit => /(?:var|env)\(/i.test(edit?.value))) {
+      for (const name of snapshot.props.keys()) {
+        const edit = snapshot.edits.get(name);
+        if (edit) el.style.setProperty(name, edit.value, edit.priority);
+        else el.style.removeProperty(name);
+      }
+      if (!el.style.length) el.removeAttribute("style");
+      return;
+    }
+    // Reconstruct the site's declaration order, then merge only site edits.
+    // Replaying edits on the live declaration preserves unresolved shorthand
+    // sides which would otherwise disappear in another cssText round-trip.
+    if (snapshot.raw == null) el.removeAttribute("style");
+    else el.setAttribute("style", snapshot.raw);
+    for (const [name, next] of snapshot.edits) {
+      if (next) el.style.setProperty(name, next.value, next.priority);
+      else el.style.removeProperty(name);
     }
   }
   function cleanCopy(el) {
@@ -409,8 +486,9 @@
     if (el === original) return;
     const snapshot = applied.get(original) || released.get(token);
     if (!snapshot) return;
-    for (const [name, old] of snapshot.props) restoreProperty(el, name, old);
-    restoreShorthands(el.style, snapshot.shorthands);
+    const copy = {...snapshot, edits: new Map(snapshot.edits)};
+    rememberSiteChanges(el, copy);
+    restoreStyle(el, copy);
     if ((promoted.has(original) || snapshot.wasPromoted) && el.getAttribute("popover") === "manual") el.removeAttribute("popover");
     el.removeAttribute(stamp);
   }
@@ -469,7 +547,9 @@
     if (best) {
       if (best.media.localName === "video") {
         for (let node = parent(best.media); node && best.player !== best.media && node !== best.player; node = parent(node)) {
-          style(node, node.matches(platform.surfaces.join(",")) ? surface : wrapper);
+          const positioned = node.matches(surfaceSelector) ||
+            node.ownerDocument.defaultView.getComputedStyle(node).position !== "static";
+          style(node, positioned ? surface : wrapper);
         }
         style(best.media, video);
       }
@@ -477,54 +557,47 @@
     // Preserve property priorities and any later inline changes made by the site.
     const now = performance.now();
     for (const [token, snapshot] of released) if (now >= snapshot.expires) released.delete(token);
-    for (const [el, {props, shorthands}] of applied) {
-      // Capture new site declarations before repair or release overwrites a
-      // pending var() shorthand. Our own longhands never contain variables.
-      if (el.style.cssText.includes("var(")) variableShorthands(el.style, props, shorthands);
-      if (active && !desired.has(el)) {
-        released.set(tokens.get(el), {props: new Map(props), shorthands, wasPromoted: previousTargets.has(el), expires: now + 2000});
+    for (const [el, snapshot] of applied) {
+      rememberSiteChanges(el, snapshot);
+      const values = desired.get(el);
+      if (values && [...snapshot.props.keys()].every(name => name in values)) continue;
+      if (active && !values) {
+        released.set(tokens.get(el), {...snapshot, wasPromoted: previousTargets.has(el), expires: now + 2000});
       }
-      for (const [name, old] of props) {
-        if (desired.get(el)?.[name] !== undefined) continue;
-        restoreProperty(el, name, old);
-        props.delete(name);
-      }
-      if (!props.size) {
-        restoreShorthands(el.style, shorthands);
-        originals.delete(tokens.get(el));
-        tokens.delete(el);
-        el.removeAttribute(stamp);
-        applied.delete(el);
-      }
+      restoreStyle(el, snapshot);
+      originals.delete(tokens.get(el));
+      tokens.delete(el);
+      el.removeAttribute(stamp);
+      applied.delete(el);
     }
-    for (const [el, values] of desired) {
-      if (!el.style) continue;
-      let props = applied.get(el)?.props;
-      if (!props) {
-        props = new Map();
-        applied.set(el, {props, shorthands: variableShorthands(el.style, values)});
-        const value = String(++nextStamp);
-        tokens.set(el, value);
-        originals.set(value, el);
-        el.setAttribute(stamp, value);
-      }
-      for (const [name, value] of Object.entries(values)) {
-        const current = el.style.getPropertyValue(name);
-        const priority = el.style.getPropertyPriority(name);
-        const old = props.get(name);
-        if (old && old.requested === value && old.written === current && priority === "important") continue;
-        if (!old || old.written !== current || priority !== "important") {
-          props.set(name, {value: current, priority});
-        }
-        if (current !== value || priority !== "important") el.style.setProperty(name, value, "important");
-        props.get(name).requested = value;
-        props.get(name).written = el.style.getPropertyValue(name);
-      }
+    for (const [el, values] of desired) applyStyle(el, values);
+  }
+  function applyStyle(el, values) {
+    if (!el.style) return;
+    let snapshot = applied.get(el);
+    if (!snapshot) {
+      snapshot = {raw: originalStyle(el), props: new Map(), edits: new Map()};
+      applied.set(el, snapshot);
+      const value = String(++nextStamp);
+      tokens.set(el, value);
+      originals.set(value, el);
+      el.setAttribute(stamp, value);
     }
+    for (const [name, value] of Object.entries(values)) {
+      const current = el.style.getPropertyValue(name);
+      const priority = el.style.getPropertyPriority(name);
+      const old = snapshot.props.get(name);
+      if (old && old.requested === value && old.written === current && priority === "important") continue;
+      if (current !== value || priority !== "important") el.style.setProperty(name, value, "important");
+      snapshot.props.set(name, {requested: value, written: el.style.getPropertyValue(name)});
+    }
+    snapshot.written = el.style.cssText;
+    snapshot.expected = declarations(el.style);
   }
 
   const exitHint = "Esc";
   function setBorderlessLabel(borderless) {
+    tileActive = borderless;
     const text = borderless ? "분할 해제" : "분할";
     if (tileButton && tileButton.textContent !== text) tileButton.textContent = text;
   }
@@ -546,7 +619,10 @@
     if (panel.style.opacity !== opacity) {
       panel.style.setProperty("opacity", opacity, "important");
       panel.inert = !visible;
-      if (!visible && label.textContent !== exitHint) label.textContent = exitHint;
+      if (!visible && label.textContent !== exitHint) {
+        label.textContent = exitHint;
+        label.removeAttribute("data-error");
+      }
     }
     // An error can temporarily open the panel even with the hint disabled.
     if (!visible && hideHint && panel.matches(":popover-open")) {
@@ -565,7 +641,8 @@
       if (!frame) return;
       top += frame.getBoundingClientRect().top + frame.clientTop;
     }
-    showHint(event.pointerType !== "touch" && top >= 0 && top <= 64);
+    const edge = window.innerWidth < 260 && panel && !panel.inert ? Math.max(64, panel.offsetHeight + 8) : 64;
+    showHint(event.pointerType !== "touch" && top >= 0 && top <= edge);
   }
   function leaveDocument(event) {
     if (!event.relatedTarget) showHint(false);
@@ -589,6 +666,13 @@
         @media (max-width:310px) {
           div { padding:3px; gap:1px; font-size:11px; }
           button { padding:5px 3px; } span { padding:0 2px; }
+        }
+        @media (max-width:259px) {
+          div { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); box-sizing:border-box;
+            width:calc(100vw - 8px); font-size:clamp(8px,7vw,11px); border-radius:10px; }
+          span { grid-column:1/-1; }
+          span:not([data-error]) { display:none; }
+          button { min-width:0; padding:3px 1px; white-space:normal; overflow-wrap:anywhere; }
         }
       `;
       const bar = document.createElement("div");
@@ -656,7 +740,35 @@
     needsDiscovery = true;
     schedule();
   }
+  // One deadline per navigation, no polling. An unchanged visible player
+  // can return to path-only observation without scanning the page again.
+  function watchNavigation() {
+    clearTimeout(navigationTimer);
+    if (!pendingNavigation) return;
+    const transition = pendingNavigation;
+    navigationTimer = setTimeout(() => {
+      if (!active || transition !== pendingNavigation) return;
+      const previous = transition.previous;
+      const best = discovery?.best;
+      if (best && best.media === previous.best.media && best.player === previous.best.player &&
+          targetConnected(best) && [best.media, best.player, ...best.enclosing].every(isVisible)) {
+        selection = previous;
+        pendingNavigation = null;
+        syncObservers(discovery);
+      } else {
+        refresh();
+      }
+    }, Math.max(0, Math.ceil(transition.expiresAt - performance.now())));
+  }
+  function selectMedia() {
+    const result = scan();
+    const best = chooseTarget(result);
+    if (best && !pendingNavigation) selection = remember(best, result.candidates);
+    discovery = watchScope(result, best);
+    needsDiscovery = false;
+  }
   function refresh(requirePlayer = false) {
+    const transition = pendingNavigation;
     const currentURL = new URL(location.href);
     const pageURL = navigationKey(currentURL);
     const now = performance.now();
@@ -683,12 +795,9 @@
       url = pageURL;
     }
     if (needsDiscovery || !discovery || (discovery.best && !targetConnected(discovery.best))) {
-      const result = scan();
-      const best = chooseTarget(result);
-      if (best && !pendingNavigation) selection = remember(best, result.candidates);
-      discovery = watchScope(result, best);
-      needsDiscovery = false;
+      selectMedia();
     }
+    if (transition !== pendingNavigation) watchNavigation();
     const result = discovery;
     if (requirePlayer && !result.best) throw new Error("영상 창을 여는 동안 플레이어가 사라졌습니다. 다시 시도하세요.");
     const previous = [...promoted].filter(el => el.matches(":popover-open"));
@@ -854,12 +963,37 @@
       (platform.id === "custom" && !!el.querySelector("video"));
   }
 
+  function navigationIdentity(el) {
+    return attributeTargets.has(el) || el.matches("video, iframe") ||
+      el.matches(platform.players.join(",")) ||
+      (platform.identityContainer && el.matches(platform.identityContainer));
+  }
+  // Added light-DOM branches can carry copies inside nested open shadows,
+  // even outside the observer scope chosen for the active player.
+  function cleanBranch(node) {
+    let sheets = node.matches(sheetSelector);
+    if (node.hasAttribute(stamp)) cleanCopy(node);
+    if (node.childElementCount) for (const child of node.querySelectorAll("[" + stamp + "]")) cleanCopy(child);
+    if (!node.childElementCount && !node.shadowRoot) return sheets;
+    const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+    for (let el = node; el; el = walker.nextNode()) {
+      if (el.localName === "style" || el.localName === "link") sheets = true;
+      if (!el.shadowRoot) continue;
+      for (const child of el.shadowRoot.children) if (cleanBranch(child)) sheets = true;
+    }
+    return sheets;
+  }
   function onChanges(changes) {
     const best = discovery?.best;
     const detached = best && !targetConnected(best);
     const added = new Set();
+    let sheets = false;
     for (const change of changes) {
       if (change.type !== "childList") continue;
+      for (const node of change.removedNodes) {
+        if (node.nodeType === Node.ELEMENT_NODE &&
+            (node.matches(sheetSelector) || node.querySelector(sheetSelector))) sheets = true;
+      }
       for (const node of change.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) added.add(node);
     }
     // Walk only outermost light-DOM branches in their final positions. A
@@ -869,12 +1003,15 @@
         for (let p = node.parentElement; p; p = p.parentElement) if (added.has(p)) continue branches;
       }
       if (detached) waitForShadowTree(node);
-      if (node.hasAttribute(stamp)) cleanCopy(node);
-      if (node.childElementCount) for (const child of node.querySelectorAll("[" + stamp + "]")) cleanCopy(child);
+      if (cleanBranch(node)) sheets = true;
+    }
+    if (sheets) {
+      observeSheets();
+      onSheetChange();
     }
     if (detached) return discoverSoon();
     for (const change of changes) {
-      if (best && attributeTargets.has(change.target) && visibilityAttributes.has(change.attributeName)) {
+      if (best && change.type === "attributes" && attributeTargets.has(change.target)) {
         visibilityDirty = true;
         armTimer();
       }
@@ -888,13 +1025,13 @@
         if (best && !pendingNavigation && !withinPlayer(change.target, best.player)) continue;
         for (const node of change.removedNodes) if (inspectBranch(node, false)) return discoverSoon();
         for (const node of change.addedNodes) if (node.isConnected && inspectBranch(node, true)) return discoverSoon();
-      } else if (pendingNavigation && (["is-active", "video-id", "data-video-id", "data-content-id"].includes(change.attributeName) ||
+      } else if (pendingNavigation && ((["is-active", "video-id", "data-video-id", "data-content-id"].includes(change.attributeName) &&
+                  navigationIdentity(change.target)) ||
                  (change.attributeName === "controls" && change.target.localName === "video" && change.target.controls) ||
                  (["class", "id"].includes(change.attributeName) && !attributeTargets.has(change.target) &&
                    change.target.matches(platform.players.join(",")) && change.target.querySelector("video")))) {
         return discoverSoon();
-      } else if (!best && discovery?.hiddenVisibility?.has(change.target) &&
-                 visibilityAttributes.has(change.attributeName)) {
+      } else if (!best && discovery?.hiddenVisibility?.has(change.target)) {
         return discoverSoon();
       } else if (change.attributeName === "style") {
         if (applied.has(change.target)) {
@@ -910,7 +1047,7 @@
         if (change.attributeName === "data-video-id" || change.attributeName === "data-content-id") return discoverSoon();
         // UI state classes on the selected player/video don't affect their
         // fixed inline layout. Geometry writes are handled by the style branch.
-        if (!visibilityAttributes.has(change.attributeName)) schedule();
+        if (["src", "controls", "id"].includes(change.attributeName)) schedule();
       } else if (!best && (change.target.matches("video,source") ||
                  (["class", "id"].includes(change.attributeName) && matchesPlayerContainer(change.target)) ||
                  (change.target.localName === "iframe" && frameNeedsDiscovery(change.target)) ||
@@ -933,6 +1070,7 @@
       root.addEventListener("pointerout", leaveDocument, true);
     }
     root.addEventListener("loadedmetadata", onMetadata, true);
+    root.addEventListener("load", onSheetLoad, true);
     if (root.nodeType === Node.DOCUMENT_NODE && root !== document) {
       root.addEventListener("keydown", handleEscape, true);
       root.addEventListener("click", handlePopupClick, true);
@@ -976,15 +1114,29 @@
     for (let node = result.best?.media; node; node = composedParent(node)) {
       if (node.nodeType === Node.ELEMENT_NODE) targets.add(node);
     }
+    if (!result.best) {
+      for (const node of result.hiddenVisibility || []) {
+        if (node.nodeType === Node.ELEMENT_NODE) targets.add(node);
+      }
+    }
     if (targets.size !== attributeTargets.size || [...targets].some(node => !attributeTargets.has(node))) {
       playerAttributes.disconnect();
-      for (const node of targets) playerAttributes.observe(node, {attributes: true, attributeFilter});
+      for (const node of targets) playerAttributes.observe(node, {attributes: true});
       attributeTargets = targets;
     }
+    let rootsChanged = false;
     for (const [root, observer] of observers) {
-      if (!result.roots.has(root)) { detachRoot(root, observer); observers.delete(root); }
+      if (result.roots.has(root)) continue;
+      detachRoot(root, observer);
+      observers.delete(root);
+      rootsChanged = true;
     }
-    for (const root of result.roots) observeRoot(root);
+    for (const root of result.roots) {
+      if (observers.has(root)) continue;
+      observeRoot(root);
+      rootsChanged = true;
+    }
+    if (rootsChanged) observeSheets();
     for (const frame of frameListeners) {
       if (!result.frames.has(frame)) forgetFrame(frame);
     }
@@ -1022,6 +1174,8 @@
     window.removeEventListener("click", handlePopupClick, true);
     selection = null;
     pendingNavigation = null;
+    clearTimeout(navigationTimer);
+    sheetObserver.disconnect();
     cancelShadowChecks();
     discovery = null;
     needsDiscovery = true;
@@ -1046,16 +1200,20 @@
     showHint(false);
     panel?.remove();
     panel = panelRoot = tileButton = fullscreenButton = label = null;
+    tileActive = false;
     hideHint = false;
   }
   async function windowAction(action, fromEscape = false) {
     try {
-      const result = await chrome.runtime.sendMessage({action, fromEscape});
+      const command = {action, fromEscape};
+      if (action === "tile") command.expectedBorderless = tileActive;
+      const result = await chrome.runtime.sendMessage(command);
       if (!result.ok) throw new Error(result.message);
       if (typeof result.fullscreen === "boolean") setFullscreenLabel(result.fullscreen);
       if (typeof result.borderless === "boolean") setBorderlessLabel(result.borderless);
     } catch (error) {
       if (!active || !label) return;
+      label.setAttribute("data-error", "");
       label.textContent = error.message || "확장 메뉴에서 일반 탭으로 복구하세요.";
       showHint(true, true);
     }
@@ -1148,9 +1306,10 @@
     delete globalThis.broadcastPlayer;
   }
   function onRemove(msg, sender, respond) {
-    if (sender.id !== chrome.runtime.id || msg.action !== "disableSite" || msg.origin !== siteOrigin) return;
+    if (sender.id !== chrome.runtime.id || msg.action !== "disableSite") return;
+    if (msg.origin !== siteOrigin && !(Array.isArray(msg.origins) && msg.origins.includes(siteOrigin))) return;
     disableSite();
-    respond({disabled: true});
+    respond({disabled: true, origin: siteOrigin});
   }
   chrome.runtime.onMessage.addListener(onPlayerMessage);
   chrome.runtime.onMessage.addListener(onRemove);

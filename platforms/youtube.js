@@ -7,6 +7,7 @@
     route: /^\/(watch(?:\/|$)|live\/|embed\/|shorts\/|clip\/)/,
     fullscreenButton: ".ytp-fullscreen-button, .fullscreen-icon",
     players: ["#movie_player", ".html5-video-player"],
+    identityContainer: "ytd-watch-flexy, ytd-watch-grid, ytd-reel-video-renderer, ytm-reel-video-renderer",
     navigationKey(url) {
       return /^\/watch\/?$/.test(url.pathname) ? url.pathname + "?v=" + (url.searchParams.get("v") || "") : url.pathname;
     },

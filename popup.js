@@ -9,7 +9,8 @@ const standalone = params.get("prompt") === "register";
 let site, tabId, editing;
 const addInput = $("#add-input");
 let busy = false;
-let managing = false;
+let mode = standalone ? "confirmation" : "toolbar";
+const managing = () => mode === "management";
 let shortcut;
 let refreshVersion = 0;
 let refreshAfterChange = false;
@@ -26,17 +27,37 @@ if (grantChannel) window.addEventListener("pagehide", () => {
   requesting = null;
 });
 
-// A different popup can grant access while this editor is still open.
-function updateGrants({origins = []}, add) {
-  if (!site) return;
-  const grants = new Set(site.grantedOrigins);
-  for (const origin of origins) {
-    if (add) grants.add(origin);
+// A permission event can precede the very first status reply. Preserve the
+// last delta per origin while a snapshot or a write is in flight.
+const grantChanges = new Map();
+let grantVersion = 0;
+function mergeGrants(result) {
+  const grants = new Set(result.grantedOrigins);
+  for (const [origin, added] of grantChanges) {
+    if (added) grants.add(origin);
     else grants.delete(origin);
-    if (origin === site.origin) site.granted = add;
+    if (origin === result.origin) result.granted = added;
   }
-  site.grantedOrigins = [...grants];
-  refreshManagement();
+  if (result.grantedOrigins) result.grantedOrigins = [...grants];
+  return result;
+}
+function updateGrants({origins = []}, add) {
+  grantVersion++;
+  for (const origin of origins) grantChanges.set(origin, add);
+  if (site) mergeGrants(site);
+  if (managing()) refreshManagement();
+}
+async function readSiteStatus(target) {
+  const version = grantVersion;
+  const result = await chrome.runtime.sendMessage({action: "siteStatus", ...target});
+  if (!result?.ok || version === grantVersion) return result;
+  const current = await chrome.permissions.getAll?.().catch(() => null);
+  if (result.grantedOrigins && current?.origins) result.grantedOrigins = current.origins;
+  if (result.origin) {
+    result.granted = await chrome.permissions.contains({origins: [result.origin]}).catch(() => true);
+  }
+  if (!current) result.grantsKnown = false;
+  return mergeGrants(result);
 }
 chrome.permissions.onAdded?.addListener(change => updateGrants(change, true));
 chrome.permissions.onRemoved?.addListener(change => updateGrants(change, false));
@@ -48,8 +69,10 @@ function normalizeAddress(input) {
   if (!/^[a-z][\w+.-]*:(?!\d+(?:[/?#]|$))/i.test(value)) value = "https://" + value;
   let url;
   try { url = new URL(value); } catch { throw new Error("올바른 사이트 주소를 입력하세요."); }
-  if (!["http:", "https:"].includes(url.protocol) || url.hostname === "chromewebstore.google.com" ||
-      (url.hostname === "chrome.google.com" && url.pathname.startsWith("/webstore"))) {
+  // Compare DNS aliases for exclusions only. Request exactly the browser's hostname.
+  const policyHost = url.hostname.replace(/\.+$/, "");
+  if (!["http:", "https:"].includes(url.protocol) || policyHost === "chromewebstore.google.com" ||
+      (policyHost === "chrome.google.com" && url.pathname.startsWith("/webstore"))) {
     throw new Error("등록할 수 없는 주소입니다.");
   }
   if (url.username || url.password || !url.hostname || /[%*\s]/.test(url.hostname)) {
@@ -60,7 +83,7 @@ function normalizeAddress(input) {
 
 function setBusy(value) {
   busy = value;
-  if (managing && value) refreshVersion++;
+  if (managing() && value) refreshVersion++;
   $("#open-manage").disabled = value;
   $("#add-site").disabled = addInput.disabled = value;
   toggle.disabled = value;
@@ -73,9 +96,10 @@ function setBusy(value) {
 
 function showSite(result, refresh = false) {
   const previous = site;
-  site = result;
-  $("#site-count").textContent = site.sites.length;
-  if (managing) {
+  site = mergeGrants(result);
+  grantChanges.clear();
+  $("#site-count").textContent = site.siteCount ?? site.sites.length;
+  if (managing()) {
     if (refresh && previous?.sites.length === site.sites.length &&
         site.sites.every((s, i) => s.origin === previous.sites[i].origin && s.enabled === previous.sites[i].enabled)) return;
     if (!refresh) editing = null;
@@ -85,12 +109,13 @@ function showSite(result, refresh = false) {
   if (site.active !== undefined) showWindowActions(site.active, site.fullscreen, site.openCount, site.borderless);
   $("#host").textContent = site.origin?.slice(0, -2) || site.host || "현재 페이지";
   siteButton.textContent = !site.origin ? "이 페이지는 등록할 수 없어요" : site.registered ? "이 사이트 끄기"
-    : site.sites.some(s => s.origin === site.origin) ? "이 사이트 켜기" : "이 사이트 추가";
+    : site.saved ? "이 사이트 켜기" : "이 사이트 추가";
 }
 
 function needsGrant(origin) {
   const grants = new Set(site.grantedOrigins);
-  return site.grantsKnown !== false && !grants.has(origin) && !grants.has(new URL(origin).protocol + "//*/*");
+  return site.grantsKnown && !grants.has(origin) && !grants.has("<all_urls>") &&
+    !grants.has(new URL(origin).protocol + "//*/*");
 }
 
 function saveAddress(input, oldOrigin) {
@@ -212,7 +237,7 @@ function endPrompt(message) {
 
 async function sendChange(msg) {
   try {
-    const result = await chrome.runtime.sendMessage(managing ? {...msg, fromManage: true} : {...msg, tabId});
+    const result = await chrome.runtime.sendMessage(managing() ? {...msg, fromManage: true} : {...msg, tabId});
     if (!result) throw new Error("등록 결과를 확인할 수 없습니다. 확장 메뉴를 다시 여세요.");
     return result;
   } catch (error) {
@@ -225,25 +250,12 @@ async function sendChange(msg) {
   }
 }
 
-async function cancelWrite(origin, {grantToken, newlyGranted}) {
-  // A lost reply can mean that another editor is still using this grant.
-  const result = await chrome.runtime.sendMessage({action: "grantFailed", origin, grantToken, newlyGranted}).catch(() => null);
-  if (result?.ok || !newlyGranted) return;
-  if (chrome.storage.session) {
-    const saved = await chrome.storage.session.get(null).catch(() => null);
-    if (!saved) return;
-    if (Object.entries(saved).some(([key, item]) => key.startsWith("frameon-grant-") &&
-      item?.origin === origin && item.token !== grantToken && item.expiresAt > Date.now())) {
-      // Both the write and its recovery message failed. Leave ownership for
-      // the remaining writer, including a worker that wakes up later.
-      await chrome.storage.session.set({["frameon-rollback-" + origin]: origin}).catch(() => {});
-      grantChannel?.postMessage({type: "deferRollback", token: grantToken, origin});
-      return;
-    }
-  }
-  const scripts = await chrome.scripting.getRegisteredContentScripts().catch(() => null);
-  if (!scripts || scripts.some(script => script.matches?.includes(origin))) return;
-  await chrome.permissions.remove({origins: [origin]}).catch(() => {});
+async function cancelWrite(origin, {grantToken, grantStartedAt, newlyGranted}) {
+  // The worker alone can verify all writers and registration state. If
+  // recovery itself disconnects, preserve Chrome access rather than revoke
+  // a grant belonging to a different editor or an already committed write.
+  await chrome.runtime.sendMessage({action: "grantFailed", origin, grantToken, grantStartedAt, newlyGranted})
+    .catch(() => {});
 }
 
 function restoreListFocus(origin, index) {
@@ -262,7 +274,7 @@ async function changeSite(msg, open = false, source) {
   status.textContent = "";
   const origin = msg.newOrigin || msg.origin;
   const requestAccess = msg.action !== "removeSite" && msg.enabled !== false;
-  const grant = grantChannel && requestAccess ? {origin, token: crypto.randomUUID(), expiresAt: Date.now() + 120000,
+  const grant = grantChannel && requestAccess ? {origin, token: crypto.randomUUID(), startedAt: Date.now(), expiresAt: Date.now() + 120000,
     oldOrigin: msg.oldOrigin, newOrigin: msg.newOrigin} : null;
   let intent;
   let approved = false;
@@ -270,6 +282,7 @@ async function changeSite(msg, open = false, source) {
     // Keep the request in the click/Enter handler's synchronous call stack.
     if (grant) {
       requesting = grant;
+      msg = {...msg, grantToken: grant.token, grantStartedAt: grant.startedAt};
       // Start persisting synchronously. Waiting here would lose the user gesture.
       intent = chrome.storage.session?.set({["frameon-grant-" + grant.token]: grant}).catch(() => {});
       grantChannel.postMessage({...grant, type: "grantStart"});
@@ -286,13 +299,13 @@ async function changeSite(msg, open = false, source) {
     requesting = null;
     approved = msg.newlyGranted;
     if (targetGone) {
-      await cancelWrite(origin, {...msg, grantToken: grant?.token});
+      await cancelWrite(origin, msg);
       return;
     }
-    const result = await sendChange(grant ? {...msg, grantToken: grant.token} : msg);
+    const result = await sendChange(msg);
     if (!result.ok) throw new Error(result.message);
-    showSite(result, managing && !!editing && msg.action !== "editSite");
-    if (managing && msg.action === "addSite") addInput.value = "";
+    showSite(result, managing() && !!editing && msg.action !== "editSite");
+    if (managing() && msg.action === "addSite") addInput.value = "";
     status.textContent = result.message;
     if (open) {
       try {
@@ -323,9 +336,9 @@ async function changeSite(msg, open = false, source) {
 }
 
 function changeCurrentSite(open) {
-  const saved = site.sites.some(s => s.origin === site.origin);
+  const saved = site.saved === true;
   return changeSite({action: saved || site.registered ? "setSiteEnabled" : "addSite", enabled: !site.registered,
-    origin: site.origin, newlyGranted: !site.registered && !site.granted}, open);
+    origin: site.origin, newlyGranted: !site.registered && site.granted === false}, open);
 }
 siteButton.addEventListener("click", () => changeCurrentSite(false));
 $("#confirm").addEventListener("click", () => changeCurrentSite(true));
@@ -389,7 +402,7 @@ $("#open-manage").addEventListener("click", async () => {
 });
 
 async function refreshManagement() {
-  if (!managing) return;
+  if (!managing()) return;
   if (busy) {
     refreshAfterChange = true;
     return;
@@ -398,7 +411,7 @@ async function refreshManagement() {
   const retry = $("#retry-load");
   retry.disabled = true;
   try {
-    const result = await chrome.runtime.sendMessage({action: "siteStatus", fromManage: true});
+    const result = await readSiteStatus({fromManage: true});
     if (version !== refreshVersion) return;
     if (!result.ok) throw new Error(result.message);
     if (!retry.hidden) status.textContent = "";
@@ -458,7 +471,7 @@ async function loadDisplaySettings() {
 }
 
 async function loadManagement() {
-  managing = true;
+  mode = "management";
   document.title = "프레임온 · 사이트 관리";
   document.body.classList.add("manage-page");
   $("h1").appendChild(document.createElement("span")).textContent = "사이트 관리";
@@ -546,7 +559,7 @@ async function load() {
   if (!Number.isInteger(tabId) || tabId <= 0) throw new Error("현재 탭을 찾을 수 없습니다.");
   const [state, result] = await Promise.all([
     !standalone && chrome.runtime.sendMessage({action: "status", tabId}),
-    chrome.runtime.sendMessage({action: "siteStatus", tabId})
+    readSiteStatus({tabId})
   ]);
   if (state) showToggle(state);
   if (!result.ok) throw new Error(result.message);
@@ -562,7 +575,7 @@ async function load() {
     $("#menu").hidden = true;
     status.textContent = "";
     $("#prompt-host").textContent = site.origin.slice(0, -2);
-    if (site.sites.some(s => s.origin === site.origin && !s.enabled)) {
+    if (site.saved && !site.registered) {
       $("#question").replaceChildren($("#prompt-host"), "의 영상 창 기능이 꺼져 있습니다. 다시 켜고 영상 창을 열까요?");
       $("#confirm").textContent = "켜고 영상 창 열기";
     }
@@ -572,6 +585,6 @@ async function load() {
 }
 load().catch(error => {
   siteButton.textContent = "사이트를 확인할 수 없어요";
-  if (managing) status.textContent = error.message;
+  if (managing()) status.textContent = error.message;
   else endPrompt(error.message);
 });

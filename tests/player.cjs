@@ -32,7 +32,193 @@ async function loadPlatforms(context, hosts) {
 }
 module.exports = loadPlatforms;
 
+// Keep the additional regressions independent of run()'s long-lived page,
+// counters and CDP session. Each scenario owns its page and injected hooks.
+async function exerciseSessionEdges() {
+  const context = await chromium.launchPersistentContext("", {
+    channel: "chrome", headless: true, ignoreDefaultArgs: ["--disable-extensions"],
+    args: ["--enable-unsafe-extension-debugging", "--autoplay-policy=no-user-gesture-required"]
+  });
+  try {
+    context.setDefaultTimeout(5000);
+    const {worker} = await loadPlatforms(context, ["custom.example", "www.youtube.com"]);
+    for (const scenario of [visibilityAndCopies, layoutRoundTrip, audioCandidate, pendingChat, narrowBar]) {
+      const page = await context.newPage();
+      try {
+        const watch = scenario === pendingChat;
+        const url = watch ? "https://www.youtube.com/watch?v=A" : "https://custom.example/" + scenario.name;
+        const article = '<article class="video-js" id="movie_player"><section><video controls width="400" height="220"></video></section></article>';
+        await page.route("**/*", r => r.fulfill({contentType: "text/html", body:
+          '<!doctype html><meta charset="utf-8"><body><ytd-watch-flexy video-id="A">' + article +
+          '</ytd-watch-flexy><aside><span></span></aside>'}));
+        await page.goto(url);
+        const id = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, url);
+        const toggle = () => worker.evaluate(id => enqueue(() => perform("toggle", id)), id);
+        await scenario({page, id, worker, toggle});
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await context.close();
+  }
+}
+async function visibilityAndCopies({page, toggle}) {
+  const player = page.locator("article:popover-open");
+  await page.addStyleTag({content: 'article[data-mode="gone"]{visibility:hidden}'});
+  await toggle();
+  await player.waitFor();
+  await player.evaluate(el => {
+    const host = document.createElement("x-outer");
+    const inner = document.createElement("x-inner");
+    inner.attachShadow({mode: "open"}).append(el.cloneNode(true));
+    host.attachShadow({mode: "open"}).append(inner);
+    document.querySelector("aside").append(host);
+  });
+  const clean = () => page.locator("aside article").evaluate(el => !el.popover &&
+    !el.style.width && !el.getAttributeNames().some(name => name.startsWith("data-broadcast-layout-")));
+  assert.ok(await clean());
+  await player.evaluate(el => { el.dataset.mode = "gone"; });
+  await player.waitFor({state: "detached"});
+  await page.locator("body > ytd-watch-flexy > article").evaluate(el => { delete el.dataset.mode; });
+  await player.waitFor();
+  await page.evaluate(() => {
+    const style = document.createElement("style");
+    style.id = "visibility-test";
+    style.textContent = "article{visibility:hidden}";
+    document.head.append(style);
+  });
+  await player.waitFor({state: "detached"});
+  await page.locator("#visibility-test").evaluate(el => { el.firstChild.data = "article{visibility:visible}"; });
+  await player.waitFor();
+  await page.evaluate(() => {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.id = "test-sheet";
+    link.href = "data:text/css,article%7Bvisibility%3Ahidden!important%7D";
+    document.head.append(link);
+  });
+  await player.waitFor({state: "detached"});
+  await page.locator("#test-sheet").evaluate(el => el.remove());
+  await player.waitFor();
+  await toggle();
+  assert.ok(await clean());
+  console.log("PASS D-EXT-05 custom visibility and live style, text and link changes release and reselect");
+  console.log("PASS D-EXT-06 external nested open shadows shed cloned styles before and after restore");
+}
+async function layoutRoundTrip({page, toggle}) {
+  await page.evaluate(() => {
+    const a = document.querySelector("article");
+    a.setAttribute("style", "margin:var(--gap,9px);margin-left:20px;padding:env(safe-area-inset-top,12px) 3px;" +
+      "background:var(--surface,red);background-position-x:30px;scale:.6;translate:40px;rotate:5deg");
+    a.querySelector("section").style.cssText = "position:absolute;top:25%;left:30%;transform:scale(.6)";
+    a.querySelector("video").style.cssText = "margin:4px;margin-inline-start:39px;scale:.8";
+  });
+  const values = () => page.evaluate(() => {
+    const a = getComputedStyle(document.querySelector("article"));
+    const v = getComputedStyle(document.querySelector("video"));
+    return [a.marginLeft, a.marginRight, a.paddingRight, a.backgroundColor, a.scale, v.marginLeft, v.scale];
+  });
+  const before = await values();
+  await toggle();
+  assert.ok(await page.locator("video").evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return !r.x && !r.y && r.width === innerWidth && r.height === innerHeight &&
+      el.style.getPropertyPriority("width") === "important";
+  }));
+  await page.locator("article").evaluate(el => {
+    el.style.setProperty("color", "blue", "important");
+    el.style.width = "222px";
+  });
+  await page.waitForFunction(() => document.querySelector("article").style.width === "100%");
+  await toggle();
+  assert.deepEqual(await values(), before);
+  assert.deepEqual(await page.locator("article").evaluate(el => [el.style.width, el.style.color,
+    el.style.getPropertyPriority("color"), el.querySelector("section").style.left]), ["222px", "blue", "important", "30%"]);
+  await page.locator("article").evaluate(el => el.style.setProperty("--gap", "15px"));
+  assert.equal((await values())[1], "15px");
+  console.log("PASS D-EXT-07 mixed shorthands and logical order survive repair and later site edits");
+  console.log("PASS D-EXT-08 individual transforms and inner wrapper offsets fill and restore");
+}
+async function audioCandidate({page, toggle}) {
+  await page.evaluate(async () => {
+    const audio = document.createElement("video");
+    audio.controls = audio.muted = true;
+    document.body.prepend(audio);
+    const ctx = new AudioContext(), dest = ctx.createMediaStreamDestination(), oscillator = ctx.createOscillator();
+    oscillator.connect(dest);
+    oscillator.start();
+    audio.srcObject = dest.stream;
+    await audio.play();
+    const video = document.querySelector("article video");
+    const canvas = document.createElement("canvas");
+    canvas.getContext("2d").fillRect(0, 0, 5, 5);
+    video.srcObject = canvas.captureStream(5);
+    video.muted = true;
+    await video.play();
+    video.pause();
+  });
+  await toggle();
+  assert.equal(await page.locator("article:popover-open").count(), 1);
+  await toggle();
+  console.log("PASS D-EXT-09 a playing audio-only stream ranks below paused video");
+}
+async function pendingChat({page, id, worker, toggle}) {
+  await worker.evaluate(tabId => chrome.scripting.executeScript({target: {tabId}, func: () => {
+    const query = Document.prototype.querySelectorAll, observe = MutationObserver.prototype.observe;
+    globalThis.audit = {scans: 0};
+    Document.prototype.querySelectorAll = function(selector) {
+      if (selector === "*") audit.scans++;
+      return query.call(this, selector);
+    };
+    MutationObserver.prototype.observe = function(target, options) {
+      if (target === document) audit.broad = !!options.attributes;
+      return observe.call(this, target, options);
+    };
+  }}), id);
+  const read = () => worker.evaluate(async tabId => (await chrome.scripting.executeScript({
+    target: {tabId}, func: () => ({...audit})
+  }))[0].result, id);
+  await toggle();
+  await page.evaluate(() => history.pushState({}, "", "/watch?v=B"));
+  await page.waitForTimeout(300);
+  const before = await read();
+  assert.equal(before.broad, true);
+  for (const name of ["data-content-id", "data-video-id", "video-id", "is-active"]) {
+    await page.locator("aside span").evaluate((el, name) => el.setAttribute(name, "chat"), name);
+    await page.waitForTimeout(160);
+  }
+  assert.equal((await read()).scans, before.scans);
+  await page.waitForTimeout(7500);
+  assert.deepEqual(await read(), {scans: before.scans, broad: false});
+  await toggle();
+  console.log("PASS D-EXT-10 chat identifiers do not scan and the navigation deadline narrows observation");
+}
+async function narrowBar({page, id, worker, toggle}) {
+  await toggle();
+  await worker.evaluate(tabId => player(tabId, "config", undefined, undefined, false, true, undefined, true), id);
+  for (const width of [250, 195, 133]) {
+    await page.setViewportSize({width, height: 260});
+    for (const direction of ["rtl", "ltr"]) {
+      await page.evaluate(value => { document.documentElement.dir = value; }, direction);
+      await page.mouse.move(20, 10);
+      const hit = await worker.evaluate(async tabId => (await chrome.scripting.executeScript({target: {tabId}, func: () => {
+        const root = chrome.dom.openOrClosedShadowRoot(document.querySelector("body > div[popover]"));
+        return Array.from(root.querySelectorAll("button"), button => {
+          const r = button.getBoundingClientRect();
+          return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+            root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === button;
+        });
+      }}))[0].result, id);
+      assert.deepEqual(hit, [true, true, true, true]);
+    }
+  }
+  await toggle();
+  console.log("PASS D-EXT-15 all controls remain clickable at narrow LTR and RTL widths");
+}
+
 async function run() {
+  await exerciseSessionEdges();
   const context = await chromium.launchPersistentContext("", {
     channel: "chrome", headless: true,
     ignoreDefaultArgs: ["--disable-extensions"],
@@ -422,9 +608,11 @@ async function run() {
     // Isolate the button's own response from broadcast config messages.
     await sendPlayer("config", undefined, undefined, false);
     await evaluate(`globalThis.tileClicks = [];
+      globalThis.tileExpectations = [];
       globalThis.originalSend = chrome.runtime.sendMessage;
       chrome.runtime.sendMessage = async msg => {
         tileClicks.push(msg.action);
+        tileExpectations.push(msg.expectedBorderless);
         return {ok: true, borderless: tileClicks.length === 1};
       }; 0`);
     try {
@@ -442,8 +630,9 @@ async function run() {
         assert.equal(await tileText(), text);
       }
       assert.deepEqual(await evaluate("tileClicks"), ["tile", "tile"]);
+      assert.deepEqual(await evaluate("tileExpectations"), [false, true]);
     } finally {
-      await evaluate("chrome.runtime.sendMessage = originalSend; delete globalThis.originalSend; delete globalThis.tileClicks");
+      await evaluate("chrome.runtime.sendMessage = originalSend; delete globalThis.originalSend; delete globalThis.tileClicks; delete globalThis.tileExpectations");
     }
     await sendPlayer("config", undefined, false);
     console.log("PASS tile mouse clicks blur, Space does not repeat and the action response updates the label");
