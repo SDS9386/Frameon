@@ -42,10 +42,11 @@ async function exerciseSessionEdges() {
   try {
     context.setDefaultTimeout(5000);
     const {worker} = await loadPlatforms(context, ["custom.example", "www.youtube.com"]);
-    for (const scenario of [visibilityAndCopies, layoutRoundTrip, audioCandidate, pendingChat, narrowBar]) {
+    for (const scenario of [backgroundRoundTrip, shadowBackground, backgroundNavigation, measureBackground,
+      shorthandCache, visibilityAndCopies, layoutRoundTrip, audioCandidate, pendingChat, narrowBar]) {
       const page = await context.newPage();
       try {
-        const watch = scenario === pendingChat;
+        const watch = scenario === pendingChat || scenario === backgroundNavigation;
         const url = watch ? "https://www.youtube.com/watch?v=A" : "https://custom.example/" + scenario.name;
         const article = '<article class="video-js" id="movie_player"><section><video controls width="400" height="220"></video></section></article>';
         await page.route("**/*", r => r.fulfill({contentType: "text/html", body:
@@ -54,7 +55,10 @@ async function exerciseSessionEdges() {
         await page.goto(url);
         const id = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, url);
         const toggle = () => worker.evaluate(id => enqueue(() => perform("toggle", id)), id);
-        await scenario({page, id, worker, toggle});
+        const suspend = enabled => worker.evaluate(({id, enabled}) =>
+          player(id, "config", undefined, undefined, undefined, undefined, undefined, undefined, undefined, enabled),
+          {id, enabled});
+        await scenario({page, id, worker, toggle, suspend});
       } finally {
         await page.close();
       }
@@ -62,6 +66,187 @@ async function exerciseSessionEdges() {
   } finally {
     await context.close();
   }
+}
+async function backgroundRoundTrip({page, toggle, suspend}) {
+  const original = "color: teal; margin-inline-start: 1px; margin: var(--gap, 4px); content-visibility:auto !important; padding: 9px";
+  await page.evaluate(raw => {
+    document.querySelector("aside").setAttribute("style", raw);
+    document.querySelector("article").insertAdjacentHTML("afterend", '<nav>recommendations</nav>');
+    document.body.insertAdjacentHTML("beforeend", '<audio></audio><iframe></iframe><video></video>' +
+      '<script></script><style></style><link><meta><title>Test</title><template></template><div class="video-js"></div>');
+  }, original);
+  const raw = () => page.evaluate(() => ["aside", "nav"].map(s => document.querySelector(s).getAttribute("style")));
+  const check = () => page.evaluate(() => {
+    const protectedNodes = document.querySelectorAll("body, ytd-watch-flexy, article, article *, body > div[popover]," +
+      "body > audio, body > iframe, body > video, body > script, body > style, body > link, body > meta," +
+      "body > title, body > template, body > .video-js");
+    return document.querySelector("body > div[popover]") &&
+      [...protectedNodes].every(el => getComputedStyle(el).contentVisibility === "visible") &&
+      ["aside", "nav"].every(s => {
+        const el = document.querySelector(s);
+        return el.style.contentVisibility === "hidden" && el.style.getPropertyPriority("content-visibility") === "important";
+      });
+  });
+  await toggle();
+  assert.ok(await check());
+  await page.evaluate(() => {
+    globalThis.latePanel = document.body.appendChild(document.createElement("footer"));
+  });
+  assert.equal(await page.evaluate(() => latePanel.style.contentVisibility), "hidden");
+  await page.evaluate(() => latePanel.remove());
+  assert.equal(await page.evaluate(() => latePanel.getAttribute("style")), null);
+  await suspend(false);
+  assert.deepEqual(await raw(), [original, null]);
+  await suspend(true);
+  assert.ok(await check());
+  // Keep later site edits, even when the site replaces the entire inline
+  // style and a new sibling causes the suspension to be reapplied.
+  await page.evaluate(() => {
+    const nav = document.querySelector("nav");
+    nav.setAttribute("style", "color: blue; content-visibility: auto;");
+    document.body.appendChild(document.createElement("aside"));
+  });
+  assert.ok(await check());
+  await toggle();
+  assert.deepEqual(await raw(), [original, "color: blue; content-visibility: auto;"]);
+  assert.equal(await page.locator("aside").last().getAttribute("style"), null);
+  assert.ok(await page.locator("aside, nav").evaluateAll(nodes =>
+    nodes.every(el => !el.getAttributeNames().some(name => name.startsWith("data-broadcast-layout-")))));
+  console.log("PASS background siblings suspend with important, protect media and restore original declarations and absent style");
+}
+
+async function shadowBackground({page, toggle}) {
+  await page.evaluate(() => {
+    document.body.innerHTML = '<main><iframe></iframe><aside></aside></main><nav></nav>';
+    const doc = document.querySelector("iframe").contentDocument;
+    doc.body.innerHTML = "<x-player></x-player><footer></footer>";
+    doc.querySelector("x-player").attachShadow({mode: "open"}).innerHTML =
+      '<section class="video-js"><video controls></video></section><aside></aside>';
+  });
+  const state = () => page.evaluate(() => {
+    const frame = document.querySelector("iframe");
+    const doc = frame.contentDocument;
+    const host = doc.querySelector("x-player");
+    const shadow = host.shadowRoot;
+    return [document.querySelector("nav"), document.querySelector("aside"), doc.querySelector("footer"),
+      shadow.querySelector("aside"), frame, host, shadow.querySelector("section")].map(el => el.style.contentVisibility);
+  });
+  await toggle();
+  assert.deepEqual(await state(), ["hidden", "hidden", "hidden", "hidden", "", "", ""]);
+  await toggle();
+  assert.deepEqual(await state(), ["", "", "", "", "", "", ""]);
+  console.log("PASS background suspension crosses an open shadow and enclosing frame without hiding their hosts");
+}
+
+async function backgroundNavigation({page, toggle}) {
+  const original = "margin-left: 8px; margin: 3px; color: red";
+  await page.evaluate(style => {
+    document.querySelector("aside").setAttribute("style", style);
+    document.body.insertAdjacentHTML("beforeend", '<div id="preload" class="html5-video-player"></div>' +
+      '<ytd-reel-video-renderer></ytd-reel-video-renderer><footer style="content-visibility:hidden"></footer>');
+  }, original);
+  await toggle();
+  assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "hidden");
+  assert.equal(await page.locator("#preload").getAttribute("style"), null);
+  assert.equal(await page.locator("ytd-reel-video-renderer").getAttribute("style"), null);
+  await page.evaluate(() => history.pushState({}, "", "/watch?v=B"));
+  await page.waitForFunction(style => document.querySelector("aside").getAttribute("style") === style, original);
+  await page.evaluate(() => {
+    const markup = '<article class="html5-video-player"><video data-video-id="B" width="400" height="220"></video></article>';
+    document.querySelector("footer").innerHTML = markup.replace('width="400"', 'width="900"');
+    document.querySelector("aside").innerHTML = '<section id="slot">' + markup + '</section>';
+  });
+  await page.locator("aside article:popover-open").waitFor();
+  assert.equal(await page.locator("footer article:popover-open").count(), 0);
+  // Move the same container inside an occluded sibling and replace its player
+  // before the next scan. The new player still occupies the same container slot.
+  await page.evaluate(() => document.body.appendChild(document.createElement("nav")));
+  assert.equal(await page.locator("nav").evaluate(el => el.style.contentVisibility), "hidden");
+  await page.evaluate(() => {
+    const slot = document.querySelector("#slot");
+    document.querySelector("nav").append(slot);
+    const next = slot.firstElementChild.cloneNode(true);
+    next.id = "replacement";
+    slot.firstElementChild.replaceWith(next);
+  });
+  await page.locator("nav #replacement:popover-open").waitFor();
+  assert.equal(await page.locator("nav").getAttribute("style"), null);
+  assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "hidden");
+  await page.locator("#replacement").evaluate(el => { el.style.visibility = "hidden"; });
+  await page.locator("#replacement:popover-open").waitFor({state: "detached"});
+  assert.equal(await page.locator("aside").getAttribute("style"), original);
+  assert.equal(await page.locator("footer").getAttribute("style"), "content-visibility:hidden");
+  await toggle();
+  console.log("PASS pending navigation and replacement scans reveal occluded candidates but respect site-hidden subtrees");
+}
+
+async function measureBackground({page, toggle, suspend}) {
+  // A deterministic chat workload with composited cards. No JS timer or
+  // polling in the measured page. Only the extension setting changes.
+  await page.addStyleTag({content: `
+    @keyframes expand { from { width:55px } to { width:188px } }
+    aside { width:800px; height:500px; display:grid; grid-template-columns:repeat(4,190px); position:fixed; inset:0 }
+    aside div { height:38px; will-change:transform; background:blue; animation:expand .6s infinite alternate }
+  `});
+  await page.locator("aside").evaluate(el => { el.innerHTML = "<div>chat</div>".repeat(40); });
+  await toggle();
+  await page.bringToFront();
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    let layerCount;
+    cdp.on("LayerTree.layerTreeDidChange", ({layers}) => { if (layers) layerCount = layers.length; });
+    await cdp.send("LayerTree.enable");
+    await cdp.send("Performance.enable");
+    const counters = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics
+      .map(({name, value}) => [name, value]));
+    const sample = async enabled => {
+      await suspend(enabled);
+      await page.waitForTimeout(350);
+      const before = await counters();
+      await page.waitForTimeout(2000);
+      const after = await counters();
+      return {layers: layerCount, layout: after.LayoutCount - before.LayoutCount,
+        recalc: after.RecalcStyleCount - before.RecalcStyleCount,
+        layoutMs: Math.round((after.LayoutDuration - before.LayoutDuration) * 1000),
+        recalcMs: Math.round((after.RecalcStyleDuration - before.RecalcStyleDuration) * 1000)};
+    };
+    const off = await sample(false), on = await sample(true);
+    console.log("CDP background 2000ms", JSON.stringify({off, on}));
+    assert.ok(on.layers > 0 && on.layers < off.layers);
+    assert.ok(on.layout < off.layout && on.recalc < off.recalc);
+    console.log("PASS Chrome reports fewer composited layers, layouts and style recalculations behind the video");
+  } finally {
+    await cdp.detach();
+    await toggle();
+  }
+}
+
+async function shorthandCache({page, id, worker, toggle}) {
+  await toggle();
+  const count = await worker.evaluate(async tabId => (await chrome.scripting.executeScript({target: {tabId}, func: async () => {
+    const create = document.createElement;
+    let divs = 0;
+    document.createElement = function(name, ...args) {
+      if (name === "div") divs++;
+      return create.call(this, name, ...args);
+    };
+    try {
+      const el = document.querySelector("article");
+      for (let i = 1; i <= 3; i++) {
+        el.style.padding = "var(--gap, " + i + "px)";
+        const end = performance.now() + 3000;
+        while (el.style.padding !== "0px" && performance.now() < end) await new Promise(r => setTimeout(r, 25));
+        if (el.style.padding !== "0px") throw Error("padding was not repaired");
+      }
+      return divs;
+    } finally {
+      delete document.createElement;
+    }
+  }}))[0].result, id);
+  assert.equal(count, 1);
+  await toggle();
+  assert.equal(await page.locator("article").evaluate(el => el.style.padding), "var(--gap, 3px)");
+  console.log("PASS shorthand cache expands three live padding changes with just one temporary element");
 }
 async function visibilityAndCopies({page, toggle}) {
   const player = page.locator("article:popover-open");
@@ -180,10 +365,13 @@ async function pendingChat({page, id, worker, toggle}) {
     target: {tabId}, func: () => ({...audit})
   }))[0].result, id);
   await toggle();
+  const chatVisibility = () => page.locator("aside").evaluate(el => el.style.contentVisibility);
+  assert.equal(await chatVisibility(), "hidden");
   await page.evaluate(() => history.pushState({}, "", "/watch?v=B"));
   await page.waitForTimeout(300);
   const before = await read();
   assert.equal(before.broad, true);
+  assert.equal(await chatVisibility(), "");
   for (const name of ["data-content-id", "data-video-id", "video-id", "is-active"]) {
     await page.locator("aside span").evaluate((el, name) => el.setAttribute(name, "chat"), name);
     await page.waitForTimeout(160);
@@ -191,6 +379,7 @@ async function pendingChat({page, id, worker, toggle}) {
   assert.equal((await read()).scans, before.scans);
   await page.waitForTimeout(7500);
   assert.deepEqual(await read(), {scans: before.scans, broad: false});
+  assert.equal(await chatVisibility(), "hidden");
   await toggle();
   console.log("PASS D-EXT-10 chat identifiers do not scan and the navigation deadline narrows observation");
 }
@@ -370,6 +559,12 @@ async function run() {
     assert.equal(await page.locator("head title").count(), 0);
     console.log("PASS shifted title marks, empty duplicates, original whitespace and absent title nodes restore exactly");
     await evaluate("stampQueries = 0");
+    await evaluate(`globalThis.widthReads = 0;
+      const originalRead = CSSStyleDeclaration.prototype.getPropertyValue;
+      CSSStyleDeclaration.prototype.getPropertyValue = function(name) {
+        if (name === "width") globalThis.widthReads++;
+        return originalRead.call(this, name);
+      };`);
     await page.evaluate(() => {
       for (let row = 0; row < 20; row++) {
         let el = document.querySelector("#chat").appendChild(document.createElement("div"));
@@ -399,14 +594,9 @@ async function run() {
     });
     await page.waitForTimeout(200);
     assert.equal(await evaluate("fullScans"), 0, "chat must not rescan the page");
+    assert.equal(await evaluate("widthReads"), 0, "suspended chat must not trigger layout reapplication");
     console.log("PASS 20 chat and nested shadow overlay updates trigger zero full scans");
 
-    await evaluate(`globalThis.widthReads = 0;
-      const originalRead = CSSStyleDeclaration.prototype.getPropertyValue;
-      CSSStyleDeclaration.prototype.getPropertyValue = function(name) {
-        if (name === "width") globalThis.widthReads++;
-        return originalRead.call(this, name);
-      };`);
     await page.locator("#small").evaluate(async el => {
       for (let n = 0; n < 5; n++) {
         el.classList.toggle("controls-visible");
@@ -913,7 +1103,7 @@ async function run() {
     await exitPopup();
     console.log("PASS delayed open shadow root cleans a cloned player during discovery");
 
-    await setBody(article("collect", "gc"));
+    await setBody(article("collect", "gc") + "<aside>chat</aside>");
     // Inspect the instant stop returns, before a task or GC could mask a leak.
     await page.evaluate(() => { document.title = "Cleanup"; });
     const cleanup = evaluate(`(async () => {
@@ -969,6 +1159,7 @@ async function run() {
       assert.equal(await page.title(), token + " Cleanup");
     } finally { await evaluate("markReady(); delete globalThis.markReady"); }
     assert.deepEqual(await cleanup, [true, 0, 0, 0, 2, 0, 0]);
+    assert.equal(await page.locator("aside").getAttribute("style"), null);
     assert.equal(await page.locator("body > div[popover]").count(), 0);
     await devtools.send("HeapProfiler.collectGarbage");
     assert.equal(await evaluate("tileRef.deref() === undefined"), true);
@@ -977,9 +1168,10 @@ async function run() {
     console.log("PASS stop removes a pending mark before returning");
     console.log("PASS stop synchronously releases observers, timers, dynamic listeners and both style maps");
     await toggle();
-    await evaluate('globalThis.refs = [...document.querySelectorAll("article,video")].map(e => new WeakRef(e)); 0');
+    assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "hidden");
+    await evaluate('globalThis.refs = [...document.querySelectorAll("article,video,aside")].map(e => new WeakRef(e)); 0');
     await page.evaluate(() => {
-      for (const el of document.querySelectorAll("article,video")) {
+      for (const el of document.querySelectorAll("article,video,aside")) {
         for (const name of el.getAttributeNames()) if (name.startsWith("data-broadcast-layout-")) el.removeAttribute(name);
       }
     });
@@ -1008,8 +1200,18 @@ async function run() {
 
     await setBody(article("hint", "hint"));
     await toggle();
+    const hintOpen = () => page.locator("body > div[popover]").evaluate(el => el.matches(":popover-open"));
+    await page.mouse.move(120, 200);
+    assert.equal(await hintOpen(), false);
+    await page.mouse.move(120, 15);
+    assert.equal(await hintOpen(), true);
+    await page.mouse.move(120, 200);
+    assert.equal(await hintOpen(), false);
+    console.log("PASS idle hint releases the top layer immediately on pointer exit and reopens on hover");
     for (const test of ["close", "attribute"]) {
       await page.mouse.move(120, 200);
+      await page.mouse.move(120, 10);
+      assert.equal(await hintOpen(), true);
       await page.locator("body > div[popover]").evaluate((el, method) => {
         if (method === "close") el.hidePopover();
         else el.removeAttribute("popover");

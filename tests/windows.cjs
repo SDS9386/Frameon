@@ -695,8 +695,8 @@ async function exerciseSites() {
       assert.equal(await manager.locator("#platforms").count(), 0);
       assert.match(await manager.locator(".site-access").innerText(), /YouTube·치지직·Twitch·숲TV.*전용 최적화/);
       assert.equal(await manager.locator("#site-list").getByRole("switch").count(), 0);
-      assert.equal(await manager.locator("#display-settings").getByRole("switch").count(), 3);
-      assert.equal(await manager.locator('#display-settings [role="switch"]:not(#borderless-cover-taskbar)').count(), 2);
+      assert.equal(await manager.locator("#display-settings").getByRole("switch").count(), 4);
+      assert.equal(await manager.locator('#display-settings [role="switch"]:not(#borderless-cover-taskbar,#suspend-background)').count(), 2);
       assert.equal(await manager.locator("#manage-count").textContent(), "0개");
       assert.match(await manager.locator("#site-list").textContent(), /아직 등록한 사이트/);
       assert.equal(await manager.locator("#site-list kbd").textContent(),
@@ -1467,7 +1467,7 @@ async function exerciseDisplay() {
     const {worker, id} = await require("./player.cjs")(context, ["www.youtube.com"]);
     await context.route("https://www.youtube.com/**", route => route.fulfill({
       contentType: "text/html", body: '<div id="movie_player"><video muted controls></video>' +
-        '<button class="ytp-fullscreen-button" style="position:absolute;bottom:10px;z-index:2">Full</button></div>'
+        '<button class="ytp-fullscreen-button" style="position:absolute;bottom:10px;z-index:2">Full</button></div><aside>chat</aside>'
     }));
     await context.route("https://www.youtube-nocookie.com/**", route => route.fulfill({body: "embed"}));
     const play = (page, width, height) => page.evaluate(async ([width, height]) => {
@@ -1533,14 +1533,52 @@ async function exerciseDisplay() {
     await manager.goto(url + "?page=manage");
     const fit = manager.getByRole("switch", {name: "열 때 영상 비율에 창 자동 맞춤", exact: true});
     const hide = manager.getByRole("switch", {name: "상단 호버 안내 바 숨기기", exact: true});
+    const suspend = manager.getByRole("switch", {name: "숨겨진 채팅·주변 영역 렌더링 절전", exact: true});
     await manager.locator("#auto-fit-aspect:enabled").waitFor();
     assert.equal(await fit.isChecked(), true);
     assert.equal(await hide.isChecked(), false);
+    assert.equal(await suspend.isChecked(), true);
+    const checkBackground = async enabled => {
+      for (const p of [page, portrait.page]) await p.waitForFunction(enabled => {
+        const chat = document.querySelector("aside");
+        return enabled ? chat.style.contentVisibility === "hidden" &&
+          chat.style.getPropertyPriority("content-visibility") === "important" : !chat.hasAttribute("style");
+      }, enabled);
+    };
+    await checkBackground(true);
+    await worker.evaluate(() => {
+      const original = chrome.tabs.sendMessage;
+      globalThis.configs = [];
+      globalThis.resetConfigProbe = () => {
+        chrome.tabs.sendMessage = original;
+        delete globalThis.configs;
+        delete globalThis.resetConfigProbe;
+      };
+      chrome.tabs.sendMessage = (id, msg, ...args) => {
+        if (msg.method === "config" && "suspend" in msg) configs.push([id, msg.suspend, "hideHint" in msg]);
+        return original(id, msg, ...args);
+      };
+    });
+    try {
+      for (const enabled of [false, true]) {
+        await suspend.setChecked(enabled);
+        await checkBackground(enabled);
+        assert.equal(await manager.evaluate(async () =>
+          (await chrome.storage.local.get("suspend-background"))["suspend-background"]), enabled);
+        const sent = await worker.evaluate(() => configs.splice(0));
+        assert.deepEqual(sent.sort(), [tab.id, portrait.tab.id].map(id => [id, enabled, false]).sort());
+      }
+    } finally {
+      await worker.evaluate(() => resetConfigProbe());
+    }
+    console.log("PASS suspend-background defaults on and both live popups receive independent OFF and ON configurations");
     for (const width of [400, 800]) {
       await manager.setViewportSize({width, height: 720});
       assert.ok(await manager.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
     await fit.uncheck();
+    await suspend.uncheck();
+    await checkBackground(false);
     await hide.check();
     const hint = p => p.locator("body > div[popover]:not(#movie_player):popover-open");
     for (const p of [page, portrait.page]) {
@@ -1552,11 +1590,13 @@ async function exerciseDisplay() {
     await manager.locator("#hide-top-hint:enabled").waitFor();
     assert.equal(await fit.isChecked(), false);
     assert.equal(await hide.isChecked(), true);
+    assert.equal(await suspend.isChecked(), false);
     await op("restore", portrait.tab);
     await op("restore");
     await op("toggle");
     const initial = await win();
     assert.deepEqual([initial.width, initial.height], [960, 600]);
+    assert.equal(await page.locator("aside").getAttribute("style"), null);
     assert.equal(await hint(page).count(), 0);
     await op("toggleFullscreen");
     await page.mouse.move(30, 10);
@@ -1564,7 +1604,16 @@ async function exerciseDisplay() {
     await page.reload();
     await page.locator("#movie_player:popover-open").waitFor();
     assert.equal(await hint(page).count(), 0);
+    assert.equal(await page.locator("aside").getAttribute("style"), null);
+    await suspend.check();
+    await page.waitForFunction(() => document.querySelector("aside").style.contentVisibility === "hidden");
+    assert.equal(await hint(page).count(), 0);
+    console.log("PASS background preference survives a popup reopen and document restart without changing the hidden hint");
     await hide.uncheck();
+    await worker.evaluate(() => pending);
+    await page.mouse.move(30, 180);
+    assert.equal(await hint(page).count(), 0);
+    await page.mouse.move(30, 12);
     await hint(page).waitFor({state: "attached"});
     assert.equal(await miniLabel(tab), "전체화면 해제");
     await op("toggleFullscreen");
@@ -2236,7 +2285,7 @@ async function exerciseNative() {
 
 // Deterministic event delivery for interleavings that real Chrome cannot
 // guarantee (in particular onReplaced and the native retry deadline).
-async function withWorkerFixture(test, {popup = true, session = {}, connectNative} = {}) {
+async function withWorkerFixture(test, {popup = true, session = {}, connectNative, suspend} = {}) {
   const fs = require("node:fs"), vm = require("node:vm");
   const read = file => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
   const events = {}, timers = new Map(), messages = [], removed = [], scripts = new Map();
@@ -2246,6 +2295,7 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
     active: true, status: "complete", width: 784, height: 481};
   const win = {id: 2, type: "popup", state: "normal", incognito: false, left: -1600, top: 40, width: 800, height: 520};
   const local = {"saved-sites": [origin]};
+  if (typeof suspend === "boolean") local["suspend-background"] = suspend;
   if (popup) local["window-tab-7"] = {tabId: 7, popup: 2, origin: 1, incognito: false, created: 1};
   const sibling = test === coldReplacement ? {...tab, id: 9, windowId: 3} : null;
   if (sibling) local["window-tab-9"] = {tabId: 9, popup: 3, origin: 1, beforeIds: [7], after: 7};
@@ -2373,6 +2423,7 @@ async function grantGeneration({api, origin, grants, events, scripts, advance, l
 async function coldReplacement({api, tab, origin, grants, local, events, messages}) {
   for (const id of [7, 9]) {
     assert.deepEqual(messages.filter(m => m.id === id).map(m => m.method), ["ready", "unmark", "config"]);
+    assert.equal(messages.find(m => m.id === id && m.method === "config").suspend, true);
   }
   assert.deepEqual([messages.at(-1).fullscreen, messages.at(-1).borderless], [false, false]);
   console.log("PASS D-EXT-03 cold startup reconciles a surviving player before any queued command");
@@ -2439,6 +2490,7 @@ async function exerciseHelperCache() {
       const expected = apiPresent && cached;
       const initial = messages.filter(m => m.method === "config");
       assert.deepEqual(initial.map(m => [m.helper, m.borderless]), [[expected, false]]);
+      assert.equal(initial[0].suspend, false);
       await api.registerSite(origin);
       const reply = await new Promise(resolve => events.receive({action: "resume"},
         {tab, frameId: 0, url: tab.url, documentId: "restored"}, resolve));
@@ -2446,6 +2498,7 @@ async function exerciseHelperCache() {
       await api.waitNative();
       assert.equal(messages.at(-1).method, "start");
       assert.equal(messages.at(-1).helper, expected);
+      assert.equal(messages.at(-1).suspend, false);
       assert.equal(connections, 0);
       assert.equal(session.helperAvailable, expected);
       if (!apiPresent) {
@@ -2454,7 +2507,7 @@ async function exerciseHelperCache() {
         assert.equal(response.ok, false);
         assert.equal(response.message, "배포 폴더에서 보더리스 도우미 설치.bat를 실행하세요.");
       }
-    }, {session, connectNative});
+    }, {session, connectNative, suspend: false});
   }
   console.log("PASS worker restart and document resume reuse session availability unless the native API is missing");
 }
@@ -2626,15 +2679,19 @@ async function run() {
       await page.locator("#movie_player:popover-open").waitFor();
     }
     await pages[0].keyboard.press("Escape");
-    const hint = pages[4].locator("body > div[popover]:popover-open:not(#movie_player)");
+    const hint = pages[4].locator("body > div[popover]:not(#movie_player)");
+    const open = () => hint.evaluate(el => el.matches(":popover-open"));
     const opacity = () => hint.evaluate(el => getComputedStyle(el).opacity);
     await pages[4].mouse.move(100, 180);
     assert.equal(await opacity(), "0");
+    assert.equal(await open(), false);
     await pages[4].mouse.move(100, 15);
     assert.equal(await opacity(), "1");
+    assert.equal(await open(), true);
     assert.equal(await hint.evaluate(el => getComputedStyle(el).pointerEvents), "none");
     await pages[4].mouse.move(100, 180);
     assert.equal(await opacity(), "0");
+    assert.equal(await open(), false);
     await pages[4].keyboard.press("Escape");
     for (const i of testIndices) await pages[i].waitForFunction(() => !document.querySelector("body > div[popover]"));
     const inspect = await context.newPage();

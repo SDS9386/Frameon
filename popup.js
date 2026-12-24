@@ -455,7 +455,8 @@ async function checkHelper() {
 }
 
 async function loadDisplaySettings() {
-  const defaults = {"auto-fit-aspect": true, "hide-top-hint": false, "borderless-cover-taskbar": true};
+  const defaults = {"auto-fit-aspect": true, "hide-top-hint": false,
+    "suspend-background": true, "borderless-cover-taskbar": true};
   const keys = Object.keys(defaults);
   const update = (key, value) => {
     $("#" + key).checked = typeof value === "boolean" ? value : defaults[key];

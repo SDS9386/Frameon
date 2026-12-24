@@ -52,7 +52,7 @@ const popupStore = {
         await windowRecords.set({[key(item.tabId)]: item});
       }
       await player(item.tabId, "config", undefined, undefined, undefined, fullscreen, undefined,
-        borderlessFor(win.incognito), helperForPlayer(win.incognito));
+        borderlessFor(win.incognito), helperForPlayer(win.incognito), records["suspend-background"] !== false);
     }));
   }
 };
@@ -90,17 +90,15 @@ function popupRecords() {
 async function floatingFrom(windowId) {
   return Object.values(await popupRecords()).filter(saved => saved?.origin === windowId);
 }
-async function player(tabId, method, documentId, expectedOrigin, hideHint, fullscreen, token, borderless, helper) {
+async function player(tabId, method, documentId, expectedOrigin, hideHint, fullscreen, token, borderless, helper, suspend) {
   const target = documentId ? {documentId} : {frameId: 0};
   const message = {action: "player", method};
   if (token !== undefined) message.token = token;
-  if (method === "start" && hideHint === undefined) {
-    hideHint = (await chrome.storage.local.get("hide-top-hint"))["hide-top-hint"] === true;
-  }
   if (hideHint !== undefined) message.hideHint = hideHint;
   if (typeof fullscreen === "boolean") message.fullscreen = fullscreen;
   if (typeof borderless === "boolean") message.borderless = borderless;
   if (typeof helper === "boolean") message.helper = helper;
+  if (typeof suspend === "boolean") message.suspend = suspend;
   if (expectedOrigin) message.origin = expectedOrigin;
   const result = await chrome.tabs.sendMessage(tabId, message, target);
   if (!result?.ok) throw new Error(result?.message || "플레이어에 접근할 수 없습니다.");
@@ -109,9 +107,10 @@ async function player(tabId, method, documentId, expectedOrigin, hideHint, fulls
 }
 async function startPlayer(saved, origin, documentId) {
   if ((await chrome.tabs.get(saved.tabId)).windowId !== saved.popup) return;
-  const win = await chrome.windows.get(saved.popup);
-  await player(saved.tabId, "start", documentId, origin, undefined, win.state === "fullscreen", undefined,
-    borderlessFor(win.incognito), helperForPlayer(win.incognito));
+  const [win, settings] = await Promise.all([chrome.windows.get(saved.popup),
+    chrome.storage.local.get(["hide-top-hint", "suspend-background"])]);
+  await player(saved.tabId, "start", documentId, origin, settings["hide-top-hint"] === true, win.state === "fullscreen",
+    undefined, borderlessFor(win.incognito), helperForPlayer(win.incognito), settings["suspend-background"] !== false);
 }
 function addressChanged() {
   return new Error("탭 주소가 바뀌었습니다. 다시 시도하세요.");
@@ -304,9 +303,10 @@ async function openPlayer(tab, expectedOrigin) {
   try {
     await popupStore.save(saved, popup.state === "fullscreen");
     await checkTarget(tab.id, origin);
-    const settings = await chrome.storage.local.get(["auto-fit-aspect", "hide-top-hint"]);
+    const settings = await chrome.storage.local.get(["auto-fit-aspect", "hide-top-hint", "suspend-background"]);
     const {metrics} = await player(tab.id, "open", undefined, origin, settings["hide-top-hint"] === true,
-      popup.state === "fullscreen", undefined, borderlessFor(tab.incognito), helperForPlayer(tab.incognito));
+      popup.state === "fullscreen", undefined, borderlessFor(tab.incognito), helperForPlayer(tab.incognito),
+      settings["suspend-background"] !== false);
     await checkTarget(tab.id, origin);
     if (settings["auto-fit-aspect"] !== false && validRatio(metrics?.ratio)) {
       // A failed resize must not undo a successful open.
@@ -977,13 +977,16 @@ chrome.storage.onChanged?.addListener((changes, area) => {
       }
     });
   }
-  if (!changes["hide-top-hint"]) return;
-  const hide = changes["hide-top-hint"].newValue === true;
+  const hint = changes["hide-top-hint"];
+  const background = changes["suspend-background"];
+  if (!hint && !background) return;
+  const hide = hint && hint.newValue === true;
+  const suspend = background && background.newValue !== false;
   return enqueue(async () => {
     const records = Object.entries(await popupRecords()).filter(([name]) => name.startsWith("window-tab-"));
     await Promise.allSettled(records.map(async ([, saved]) => {
       if ((await chrome.tabs.get(saved.tabId)).windowId === saved.popup) {
-        await player(saved.tabId, "config", undefined, undefined, hide);
+        await player(saved.tabId, "config", undefined, undefined, hide, undefined, undefined, undefined, undefined, suspend);
       }
     }));
   });

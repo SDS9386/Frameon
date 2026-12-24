@@ -25,6 +25,7 @@
   let helperAvailable = null;
   let fullscreenButton;
   let hideHint = false;
+  let suspendBg = true;
   let label;
   const observers = new Map();
   const frameListeners = new Set();
@@ -104,7 +105,8 @@
   }
   function isVisible(el) {
     const style = el.ownerDocument.defaultView?.getComputedStyle(el);
-    return style?.visibility === "visible" && (style.display === "contents" || el.checkVisibility?.() !== false);
+    return style?.visibility === "visible" && style.contentVisibility !== "hidden" &&
+      (style.display === "contents" || el.checkVisibility?.() !== false);
   }
   function isOpaque(media) {
     for (let el = media; el; el = composedParent(el)) {
@@ -129,6 +131,8 @@
   }
 
   function scan() {
+    // checkVisibility and geometry must reflect only the site's own styles.
+    syncBackground(null);
     const roots = new Set();
     const frames = new Set();
     const candidates = [];
@@ -393,6 +397,12 @@
     for (const [name, value] of Object.entries(values)) css.setProperty(name, value);
     return Object.fromEntries(Array.from(css, name => [name, css.getPropertyValue(name)]));
   }
+  // Resolve only the shorthands a site actually uses. Cache names, never DOM.
+  const shorthandParts = new Map();
+  function partsOf(name) {
+    if (!shorthandParts.has(name)) shorthandParts.set(name, Object.keys(longhands({[name]: "initial"})));
+    return shorthandParts.get(name);
+  }
   const resetTransform = {transform: "none", scale: "none", translate: "none", rotate: "none"};
   const stage = longhands({...fill, ...resetTransform, position: "fixed", inset: "0", "z-index": "2147483646",
     background: "black", display: "block", overflow: "hidden"});
@@ -447,7 +457,7 @@
         "border-left", "border-width", "border-style", "border-color", "inset", "background", "overflow"]) {
         const value = el.style.getPropertyValue(name);
         if (!/(?:var|env)\(/i.test(value)) continue;
-        const parts = Object.keys(longhands({[name]: "initial"}));
+        const parts = partsOf(name);
         if (!parts.some(part => snapshot.props.has(part))) continue;
         for (const part of parts) updates.delete(part);
         updates.set(name, {value, priority: el.style.getPropertyPriority(name)});
@@ -468,14 +478,17 @@
         if (edit) el.style.setProperty(name, edit.value, edit.priority);
         else el.style.removeProperty(name);
       }
-      if (!el.style.length) el.removeAttribute("style");
+      if (!el.style.length && el.hasAttribute("style")) el.removeAttribute("style");
       return;
     }
     // Reconstruct the site's declaration order, then merge only site edits.
     // Replaying edits on the live declaration preserves unresolved shorthand
     // sides which would otherwise disappear in another cssText round-trip.
-    if (snapshot.raw == null) el.removeAttribute("style");
-    else el.setAttribute("style", snapshot.raw);
+    if (snapshot.raw == null) {
+      // Chrome lazily materializes CSSOM writes. Synchronize the attribute
+      // before removal so an absent style does not turn into style="".
+      if (el.hasAttribute("style")) el.removeAttribute("style");
+    } else el.setAttribute("style", snapshot.raw);
     for (const [name, next] of snapshot.edits) {
       if (next) el.style.setProperty(name, next.value, next.priority);
       else el.style.removeProperty(name);
@@ -532,6 +545,59 @@
     promoted.delete(el);
   }
 
+  function undoStyle(el, snapshot, keepCopy, wasPromoted = false) {
+    const token = tokens.get(el);
+    if (keepCopy) released.set(token, {...snapshot, wasPromoted, expires: performance.now() + 2000});
+    restoreStyle(el, snapshot);
+    originals.delete(token);
+    tokens.delete(el);
+    el.removeAttribute(stamp);
+    applied.delete(el);
+  }
+
+  const backgroundStyle = {"content-visibility": "hidden"};
+  const protectedSiblings = ["script", "style", "link", "meta", "title", "template", "audio", "video", "iframe",
+    ...platform.players, platform.identityContainer].filter(Boolean).join(",");
+  // Visit direct siblings only. Cross shadow boundaries via the host and
+  // process each enclosing document separately, never the player's controls.
+  function syncBackground(best) {
+    // Direct siblings may churn without a new player layout. Copies expire
+    // in insertion order and never require a cleanup timer.
+    const now = performance.now();
+    for (const [token, snapshot] of released) {
+      if (now < snapshot.expires) break;
+      released.delete(token);
+    }
+    const next = new Set();
+    if (active && suspendBg && best && !pendingNavigation) {
+      for (const target of [...best.enclosing, best.player]) {
+        const doc = target.ownerDocument;
+        for (let node = target; node && node !== doc.body && node !== doc.documentElement;) {
+          const container = node.parentNode;
+          if (!container?.children) break;
+          for (const el of container.children) {
+            if (el === node || el === panel || el.matches(protectedSiblings)) continue;
+            next.add(el);
+          }
+          node = node.assignedSlot || container.host || container;
+        }
+      }
+    }
+    for (const [el, snapshot] of applied) {
+      if (!snapshot.background || next.has(el)) continue;
+      rememberSiteChanges(el, snapshot);
+      undoStyle(el, snapshot, active);
+    }
+    for (const el of next) {
+      const snapshot = applied.get(el);
+      if (snapshot) {
+        if (!snapshot.background || !styleNeedsRepair(el)) continue;
+        rememberSiteChanges(el, snapshot);
+      }
+      applyStyle(el, backgroundStyle);
+    }
+  }
+
   function layout(best) {
     const previousTargets = new Set(promoted);
     const desired = new Map();
@@ -556,28 +622,22 @@
       }
     }
     // Preserve property priorities and any later inline changes made by the site.
-    const now = performance.now();
-    for (const [token, snapshot] of released) if (now >= snapshot.expires) released.delete(token);
     for (const [el, snapshot] of applied) {
+      if (snapshot.background) continue;
       rememberSiteChanges(el, snapshot);
       const values = desired.get(el);
       if (values && [...snapshot.props.keys()].every(name => name in values)) continue;
-      if (active && !values) {
-        released.set(tokens.get(el), {...snapshot, wasPromoted: previousTargets.has(el), expires: now + 2000});
-      }
-      restoreStyle(el, snapshot);
-      originals.delete(tokens.get(el));
-      tokens.delete(el);
-      el.removeAttribute(stamp);
-      applied.delete(el);
+      undoStyle(el, snapshot, active && !values, previousTargets.has(el));
     }
     for (const [el, values] of desired) applyStyle(el, values);
+    syncBackground(best);
   }
   function applyStyle(el, values) {
     if (!el.style) return;
     let snapshot = applied.get(el);
     if (!snapshot) {
-      snapshot = {raw: originalStyle(el), props: new Map(), edits: new Map()};
+      const background = values === backgroundStyle;
+      snapshot = {background, raw: background ? el.getAttribute("style") : originalStyle(el), props: new Map(), edits: new Map()};
       applied.set(el, snapshot);
       const value = String(++nextStamp);
       tokens.set(el, value);
@@ -620,7 +680,7 @@
     if (fullscreenButton && fullscreenButton.textContent !== text) fullscreenButton.textContent = text;
   }
   function ensurePanelOpen(force = false) {
-    if (!active || !panel?.isConnected || (hideHint && !force)) return;
+    if (!active || !panel?.isConnected || panel.inert || (hideHint && !force)) return;
     try {
       if (panel.getAttribute("popover") !== "manual") panel.setAttribute("popover", "manual");
       if (!panel.matches(":popover-open")) panel.showPopover();
@@ -628,7 +688,6 @@
   }
   function showHint(visible, force = false) {
     if (!panel || (visible && hideHint && !force)) return;
-    if (visible) ensurePanelOpen(force);
     const opacity = visible ? "1" : "0";
     if (panel.style.opacity !== opacity) {
       panel.style.setProperty("opacity", opacity, "important");
@@ -638,8 +697,9 @@
         label.removeAttribute("data-error");
       }
     }
-    // An error can temporarily open the panel even with the hint disabled.
-    if (!visible && hideHint && panel.matches(":popover-open")) {
+    // An idle transparent popover would still occupy the top layer.
+    if (visible) ensurePanelOpen(force);
+    else if (panel.matches(":popover-open")) {
       try { panel.hidePopover(); } catch { /* The site may have removed it. */ }
     }
   }
@@ -775,6 +835,7 @@
           targetConnected(best) && [best.media, best.player, ...best.enclosing].every(isVisible)) {
         selection = previous;
         pendingNavigation = null;
+        syncBackground(best);
         syncObservers(discovery);
       } else {
         refresh();
@@ -835,7 +896,7 @@
     if (panel.isConnected && panel.matches(":popover-open") && [...promoted].some(el => !previous.includes(el))) {
       try { panel.hidePopover(); } catch { /* The site may already have dismissed it. */ }
     }
-    ensurePanelOpen();
+    ensurePanelOpen(label.hasAttribute("data-error"));
     syncObservers(result);
   }
 
@@ -1009,8 +1070,11 @@
     const detached = best && !targetConnected(best);
     const added = new Set();
     let sheets = false;
+    let siblingsChanged = false;
     for (const change of changes) {
       if (change.type !== "childList") continue;
+      if (suspendBg && best && !pendingNavigation && discovery.path.has(change.target) &&
+          !withinPlayer(change.target, best.player)) siblingsChanged = true;
       for (const node of change.removedNodes) {
         if (node.nodeType === Node.ELEMENT_NODE &&
             (node.matches(sheetSelector) || node.querySelector(sheetSelector))) sheets = true;
@@ -1031,6 +1095,7 @@
       onSheetChange();
     }
     if (detached) return discoverSoon();
+    if (siblingsChanged) syncBackground(best);
     for (const change of changes) {
       if (best && change.type === "attributes" && attributeTargets.has(change.target)) {
         visibilityDirty = true;
@@ -1224,6 +1289,7 @@
     tileActive = false;
     helperAvailable = null;
     hideHint = false;
+    suspendBg = true;
   }
   async function windowAction(action, fromEscape = false) {
     try {
@@ -1298,6 +1364,10 @@
       if (msg.method === "probe") globalThis.broadcastPlayer.probe();
       else if (msg.method === "open" || msg.method === "start" || msg.method === "config") {
         if ("hideHint" in msg) configureHint(msg.hideHint === true);
+        if (typeof msg.suspend === "boolean" && suspendBg !== msg.suspend) {
+          suspendBg = msg.suspend;
+          if (active) syncBackground(discovery?.best);
+        }
         if (msg.method !== "config") {
           if (!active) globalThis.broadcastPlayer.start(msg.method === "open");
           result.metrics = measureWindow();
@@ -1339,7 +1409,11 @@
   chrome.runtime.onMessage.addListener(onRemove);
   globalThis.broadcastPlayer = {
     probe() {
-      if (!scan().best) throw new Error("조작 가능한 플레이어를 찾지 못했습니다. 영상 페이지에서 플레이어가 표시된 뒤 다시 시도하세요.");
+      try {
+        if (!scan().best) throw new Error("조작 가능한 플레이어를 찾지 못했습니다. 영상 페이지에서 플레이어가 표시된 뒤 다시 시도하세요.");
+      } finally {
+        if (active) syncBackground(discovery?.best);
+      }
     },
     start(requirePlayer) {
       // An idle pagehide listener delays Chrome's normal window teardown. Do
