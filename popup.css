@@ -21,7 +21,7 @@ section { margin: 16px 0; }
 #site:hover:enabled { border-color: #ff9474; }
 #site:disabled { background: transparent; color: #c6c1c8; }
 button:disabled { cursor: default; }
-button:focus-visible, input:focus-visible { outline: 2px solid #ffbea8; outline-offset: 3px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #ffbea8; outline-offset: 3px; }
 footer { border-top: 1px solid #42404a; padding-top: 8px; }
 footer div { justify-content: space-between; gap: 6px; padding-top: 4px; }
 #helper { border-top: 1px solid #42404a; margin-top: 18px; padding-top: 16px; }
@@ -93,7 +93,7 @@ body.manage-page {
 #manage .site-access p { font-size: 13px; word-break: keep-all; }
 #manage #open-site-access { margin-top: 16px; display: inline-flex; align-items: center; gap: 9px; max-width: 100%; word-break: keep-all; }
 #open-site-access svg { color: #ffab8d; flex: none; }
-.manage-page #status { position: sticky; bottom: 16px; background: #35323a; color: #fff7ef; border: 1px solid #685058; border-radius: 10px; padding: 12px 16px; font-size: 14px; box-shadow: 0 4px 20px #14141b55; }
+.manage-page #status { background: #35323a; color: #fff7ef; border: 1px solid #685058; border-radius: 10px; padding: 12px 16px; font-size: 14px; box-shadow: 0 4px 20px #14141b55; }
 @media (max-width: 520px) {
   body.manage-page { padding: 24px 12px; }
   #manage section { padding: 16px; }
@@ -103,3 +103,49 @@ body.manage-page {
   #manage input[type="text"] { width: 100%; }
   #manage #site-list button { flex: 1; }
 }
+
+/* Compact window controls fit the 288px action popup. */
+#menu { display: grid; gap: 7px; }
+#menu[hidden] { display: none; }
+#menu section, #menu #open-manage, #menu #window-actions, #menu #layout-actions { margin: 0; }
+#menu button { padding-block: 7px; }
+#menu section { padding-block: 5px; }
+#menu button:not(#toggle, #site), #menu select { font-size: 12px; }
+#menu :is(#player-actions, #listening-actions, #preset-actions):not([hidden]) {
+  display: flex; gap: 6px;
+}
+#menu :is(#player-actions, #listening-actions, #preset-actions) > * {
+  flex: 1; min-width: 0; padding: 7px 2px; border-color: #54515e; word-break: keep-all;
+}
+#menu #listening-actions #swap-cell { flex: .72; }
+#menu button:disabled:not(#site) { opacity: .6; }
+#menu button[aria-pressed="true"] { color: #ffbea8; border-color: #ff9474; }
+#menu select, #manage select, #manage input[type="number"] {
+  color-scheme: dark; color: #fff7ef; background: #202028; border: 1px solid #686472;
+  border-radius: 8px; font: inherit; padding: 8px; min-width: 0;
+}
+#menu #layout-preset { font-size: 13px; padding-inline: 8px; }
+
+/* Only the main column scrolls. Status and focus never share a layer. */
+body.manage-page { height: 100dvh; display: flex; flex-direction: column; padding-block: 22px; }
+.manage-page header { flex: none; margin-bottom: 14px; }
+.manage-page #manage { min-height: 0; overflow-y: auto; padding: 5px; margin-inline: -5px; scroll-padding-block: 10px; }
+.manage-page #status { flex: none; max-height: 28dvh; overflow-y: auto; margin-top: 8px; }
+.manage-page #manage :focus { scroll-margin-block: 8px; }
+.preset-setting, .helper-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.preset-setting { justify-content: space-between; margin-top: 16px; padding-top: 16px; border-top: 1px solid #42404a; }
+#manage .preset-setting label { margin: 0; }
+#helper-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 16px; font-size: 13px; }
+#helper-details dt, #bandwidth small { color: #c6c1c8; }
+#helper-details dd { margin: 0; }
+#helper #recovery-status:empty { display: none; }
+#helper .helper-controls button { max-width: 100%; }
+.calculator { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-block: 16px 10px; }
+.calculator label { display: grid; gap: 6px; font-size: 13px; }
+#bandwidth-total { display: block; color: #ffbea8; font-weight: bold; margin-bottom: 6px; }
+@media (max-height: 450px) {
+  body.manage-page { padding-block: 8px; }
+  .manage-page header { margin-bottom: 4px; }
+}
+#screen-scope:not([hidden]) { display: flex; gap: 6px; align-items: center; color: #eee2d8; font-size: 12px; }
+#current-monitor { accent-color: #ff9474; margin: 2px 0 2px 3px; }

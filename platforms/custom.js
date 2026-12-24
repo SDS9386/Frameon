@@ -15,6 +15,8 @@
     route: /^\//,
     players: [".video-js", ".plyr", ".jwplayer", ".shaka-video-container", ".mejs__container", ".dplayer"],
     fullscreenButton: controls.join(","),
+    playerHint,
+    discoveryAttributes: ["aria-label", "title", "role", "data-plyr"],
     navigationKey(url) {
       const params = new URLSearchParams(url.search);
       for (const key of [...params.keys()]) if (/^(?:t|time|start|utm_.*)$/i.test(key)) params.delete(key);

@@ -26,13 +26,19 @@
   let fullscreenButton;
   let hideHint = false;
   let suspendBg = true;
+  let sessionId = 0;
+  let bgBypass = false;
+  let pointerInside = false;
+  let soloButton, moreButton, bypassButton, tools;
   let label;
   const observers = new Map();
   const frameListeners = new Set();
   const visibilityAttributes = new Set(["class", "style", "hidden", "aria-hidden", "data-state"]);
-  const attributeFilter = ["controls", "src", "id", ...visibilityAttributes, "popover", "data-video-id", "data-content-id", "video-id", "is-active"];
+  const identityAttributes = ["data-video-id", "data-content-id", ...(platform.identityAttributes || [])];
+  const attributeFilter = ["controls", "src", "id", ...visibilityAttributes, "popover", ...identityAttributes, "video-id", "is-active"];
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
+  const searchOptions = {...discoveryOptions, attributeFilter: [...attributeFilter, ...(platform.discoveryAttributes || [])]};
   const playerAttributes = new MutationObserver(onChanges);
   const sheetObserver = new MutationObserver(onSheetChange);
   const sheetSelector = 'style,link[rel~="stylesheet" i]';
@@ -44,16 +50,22 @@
     } else if (discovery?.hiddenVisibility?.size) discoverSoon();
   }
   function onSheetLoad(event) {
-    if (event.target?.matches?.(sheetSelector)) onSheetChange();
+    if (!event.target?.matches?.(sheetSelector)) return;
+    observeSheet(event.target);
+    onSheetChange();
   }
-  function observeSheets() {
-    sheetObserver.disconnect();
-    for (const root of observers.keys()) {
-      for (const sheet of root.querySelectorAll(sheetSelector)) {
-        sheetObserver.observe(sheet, {subtree: true, characterData: true, childList: true,
-          attributes: true, attributeFilter: ["rel", "href", "disabled", "media", "type"]});
-      }
-    }
+  function observeSheet(sheet) {
+    // MutationObserver keeps weak references to its targets. Replacing a
+    // stylesheet doesn't require re-registering every sheet in every root.
+    sheetObserver.observe(sheet, {subtree: true, characterData: true, childList: true,
+      attributes: true, attributeFilter: ["rel", "href", "disabled", "media", "type"]});
+  }
+  function onVisualChange(event) {
+    if (event.type !== "resize" && !attributeTargets.has(event.target)) return;
+    onSheetChange();
+  }
+  function onFullscreenChange() {
+    if (document.fullscreenElement) showHint(false);
   }
   const waitingSizes = new ResizeObserver(entries => {
     if (!active) return;
@@ -63,11 +75,32 @@
       return best ? collapsed && (best.media === target || best.enclosing.includes(target)) : !collapsed;
     })) discoverSoon();
   });
+  // CSSOM edits (insertRule, replaceSync) need not mutate a <style> node or
+  // change any dimensions. Treat visibility notifications only as a signal
+  // to recheck CSS, never as a reason to reject an offscreen video.
+  const visibilityTargets = new Set();
+  const visibilityObserver = new IntersectionObserver(entries => {
+    if (active && entries.some(entry => visibilityTargets.has(entry.target) &&
+        (discovery?.best ? !entry.isVisible : entry.isVisible))) onSheetChange();
+  }, {trackVisibility: true, delay: 150});
+  function watchVisibility(best) {
+    const next = new Set(best ? [best.media, ...best.enclosing].filter(el => el.isConnected) : []);
+    for (const el of visibilityTargets) {
+      if (!next.has(el)) {
+        visibilityObserver.unobserve(el);
+        visibilityTargets.delete(el);
+      }
+    }
+    for (const el of next) {
+      if (!visibilityTargets.has(el)) visibilityObserver.observe(el);
+      visibilityTargets.add(el);
+    }
+  }
   const waitingPopovers = new MutationObserver(changes => {
     if (changes.some(change => !change.target.hasAttribute("popover"))) discoverSoon();
   });
   let attributeTargets = new Set();
-  let searching = true;
+  let rootOptions = searchOptions;
   function handleEscape(event) {
     if (!active || event.key !== "Escape" || document.fullscreenElement ||
         event.target?.ownerDocument?.fullscreenElement) return;
@@ -78,6 +111,13 @@
 
   function detachRoot(root, observer) {
     observer.disconnect();
+    root.removeEventListener("toggle", onPortalChange, true);
+    root.removeEventListener("close", onPortalChange, true);
+    root.removeEventListener("beforetoggle", onPortalChange, true);
+    root.removeEventListener("transitionend", onVisualChange, true);
+    root.removeEventListener("animationend", onVisualChange, true);
+    root.removeEventListener("fullscreenchange", onFullscreenChange, true);
+    root.defaultView?.removeEventListener("resize", onVisualChange);
     root.removeEventListener("slotchange", onSlotChange);
     root.removeEventListener("pointermove", trackPointer, true);
     root.removeEventListener("pointerout", leaveDocument, true);
@@ -133,6 +173,11 @@
   function scan() {
     // checkVisibility and geometry must reflect only the site's own styles.
     syncBackground(null);
+    if (active) {
+      openPortals.clear();
+      dialogObserver.disconnect();
+      sheetObserver.disconnect();
+    }
     const roots = new Set();
     const frames = new Set();
     const candidates = [];
@@ -145,6 +190,10 @@
       if (root.host) cleanShadowCopies(root);
       for (const el of root.querySelectorAll("*")) {
         if (el === panel) continue;
+        if (active) {
+          registerPortal(el);
+          if (el.matches(sheetSelector)) observeSheet(el);
+        }
         if (el.shadowRoot) visit(el.shadowRoot, enclosing);
         if (el.localName === "iframe") {
           frames.add(el);
@@ -156,6 +205,9 @@
         if (el.localName !== "video") continue;
         const player = playerForVideo(el);
         if (player) add(el, player, enclosing, audioOnly(el) ? -1 : !el.paused ? 3 : 2);
+        else if (active && platform.playerHint) {
+          for (let node = parent(el); node && node !== el.ownerDocument.body; node = parent(node)) waitForShadow(node);
+        }
       }
     }
     function add(media, player, enclosing, priority) {
@@ -187,7 +239,8 @@
   function identity({player, media}) {
     const mediaId = media.getAttribute("data-video-id") || media.getAttribute("data-content-id");
     const domId = mediaId || player.getAttribute("data-video-id") || player.getAttribute("data-content-id");
-    const contentId = domId || platform.contentId?.(player, media) || null;
+    const contentId = (platform.comparableIds ? platform.contentId(player, media, domId) :
+      domId || platform.contentId?.(player, media)) || null;
     const fromRoute = !domId && !!contentId && platform.contentIdFromURL;
     // A media URL is used only for equality in this document. Never fetch or persist it.
     const stream = media.srcObject;
@@ -319,14 +372,23 @@
         if (c.activeReel) return !sameNodes(c) && !identity(c).contentId;
         if (previous.otherPlayers.has(c.player) || !platform.allowsIdlessPlayer?.(c.player)) return false;
         const next = identity(c);
-        return !next.contentId && !unchanged(c, next);
+        return (!next.contentId || (platform.comparableIds && !platform.comparableIds(expectedId, next.contentId))) &&
+          !unchanged(c, next);
       });
       if (!fallback) return result.candidates.find(sameNodes) || null;
       pendingNavigation = null;
       return fallback;
     }
-    const candidate = result.candidates.find(c => c.activeReel || !previous.otherPlayers.has(c.player) ||
-      (location.pathname.startsWith("/shorts/") && c.media.paused === false));
+    const secondary = "aside, nav, [role=complementary]";
+    const fromMain = !previous.best.player.closest(secondary);
+    const candidate = result.candidates.find(c => {
+      if (c.activeReel) return true;
+      // ID-less routes (clips and live channels) can paint a sidebar preview
+      // before the main player. Never let that preview end the transition.
+      if (!expectedId && fromMain && c.player.closest(secondary)) return false;
+      return !previous.otherPlayers.has(c.player) ||
+        (location.pathname.startsWith("/shorts/") && c.media.paused === false);
+    });
     if (!candidate) return null;
     const next = identity(candidate);
     if (next.contentId && old.contentId ? next.contentId !== old.contentId : !unchanged(candidate, next)) {
@@ -383,9 +445,9 @@
       hiddenSizes: result.hiddenSizes, hiddenVisibility: result.hiddenVisibility};
     const path = new Set();
     for (let node = best.media; node; node = composedParent(node)) path.add(node);
-    const relevant = node => path.has(node) || withinPlayer(node, best.player);
-    return {path, roots: new Set([...result.roots].filter(relevant)),
-      frames: new Set([...result.frames].filter(relevant)), best};
+    // Existing open external shadows can receive stamped copies or portals.
+    // Retain structural observation, but keep attribute checks on the path.
+    return {path, roots: result.roots, frames: result.frames, best};
   }
 
   const fill = {width: "100%", height: "100%", "max-width": "none", "max-height": "none",
@@ -454,11 +516,13 @@
     if (/(?:var|env)\(/i.test(el.style.cssText)) {
       // Capture the shorthand before the next repair expands its longhands.
       for (const name of ["margin", "padding", "border", "border-top", "border-right", "border-bottom",
-        "border-left", "border-width", "border-style", "border-color", "inset", "background", "overflow"]) {
+        "border-left", "border-width", "border-style", "border-color", "inset", "background", "overflow",
+        "gap", "place-items", "place-content", "place-self", "text-decoration", "animation", "font",
+        "border-radius", "margin-inline", "padding-inline", "inset-inline", "border-inline",
+        "margin-block", "padding-block", "inset-block", "border-block", "flex", "transition"]) {
         const value = el.style.getPropertyValue(name);
         if (!/(?:var|env)\(/i.test(value)) continue;
         const parts = partsOf(name);
-        if (!parts.some(part => snapshot.props.has(part))) continue;
         for (const part of parts) updates.delete(part);
         updates.set(name, {value, priority: el.style.getPropertyPriority(name)});
       }
@@ -509,6 +573,7 @@
   function cleanShadowCopies(root) {
     if (!observers.has(root)) {
       for (const el of root.querySelectorAll("[" + stamp + "]")) cleanCopy(el);
+      for (const el of root.querySelectorAll("[" + bgStamp + "]")) cleanBackgroundCopy(el);
     }
   }
   // A manual popover paints the existing node above clipping and stacking ancestors.
@@ -555,46 +620,131 @@
     applied.delete(el);
   }
 
-  const backgroundStyle = {"content-visibility": "hidden"};
+  // Background nodes own just one declaration. Copies carry a session key
+  // referencing a shared value record, never an element or the site's cssText.
+  const bgStamp = stamp + "-bg";
+  const bgStyles = new Map();
+  const bgValues = new Map();
+  const bgParents = new Map();
+  const openPortals = new Set();
+  const portalOwners = new Set();
+  const bgProperty = "content-visibility";
+  const bgSuffix = ";content-visibility:hidden!important;";
   const protectedSiblings = ["script", "style", "link", "meta", "title", "template", "audio", "video", "iframe",
-    ...platform.players, platform.identityContainer].filter(Boolean).join(",");
-  // Visit direct siblings only. Cross shadow boundaries via the host and
-  // process each enclosing document separately, never the player's controls.
+    "dialog", "[popover]", ...platform.players, platform.identityContainer].filter(Boolean).join(",");
+  const dialogObserver = new MutationObserver(changes => {
+    for (const {target} of changes) updatePortal(target);
+  });
+  const backgroundObserver = new MutationObserver(changes => {
+    for (const {target} of changes) {
+      if (bgStyles.has(target) && !ownsBackground(target)) hideBackground(target);
+    }
+  });
+  function ownsBackground(el) {
+    return el.style.getPropertyValue(bgProperty) === "hidden" && el.style.getPropertyPriority(bgProperty) === "important";
+  }
+  function hideBackground(el) {
+    const value = el.style.getPropertyValue(bgProperty);
+    const priority = el.style.getPropertyPriority(bgProperty);
+    const raw = el.getAttribute("style");
+    const key = JSON.stringify([value, priority, raw !== null]);
+    if (!bgValues.has(key)) bgValues.set(key, {value, priority, hadStyle: raw !== null});
+    bgStyles.set(el, bgValues.get(key));
+    el.setAttribute(bgStamp, key);
+    // Preserve the original spelling/order when there are no site edits.
+    // CSSOM serializes existing declarations on the first setProperty().
+    if (raw) el.setAttribute("style", raw + bgSuffix);
+    if (!raw || !ownsBackground(el)) el.style.setProperty(bgProperty, "hidden", "important");
+    backgroundObserver.observe(el, {attributes: true, attributeFilter: ["style"]});
+  }
+  function revealBackground(el, saved = bgStyles.get(el)) {
+    if (!saved) return;
+    if (ownsBackground(el)) {
+      const raw = el.getAttribute("style");
+      if (raw?.endsWith(bgSuffix)) el.setAttribute("style", raw.slice(0, -bgSuffix.length));
+      else if (saved.value) el.style.setProperty(bgProperty, saved.value, saved.priority);
+      else el.style.removeProperty(bgProperty);
+      if (!saved.hadStyle && !el.style.length && el.hasAttribute("style")) el.removeAttribute("style");
+    }
+    el.removeAttribute(bgStamp);
+    bgStyles.delete(el);
+  }
+  function cleanBackgroundCopy(el) {
+    if (!bgStyles.has(el)) revealBackground(el, bgValues.get(el.getAttribute(bgStamp)));
+  }
+  function updateSibling(el) {
+    const pathNode = bgParents.get(el.parentNode);
+    if (!pathNode || !el.isConnected || el === pathNode || el === panel || !el.style ||
+        portalOwners.has(el) || el.matches(protectedSiblings)) {
+      revealBackground(el);
+    } else if (!bgStyles.has(el)) hideBackground(el);
+  }
+  function refreshPortals() {
+    const previous = new Set(portalOwners);
+    portalOwners.clear();
+    for (const el of openPortals) {
+      if (!el.isConnected || !el.matches("dialog[open], :popover-open")) {
+        openPortals.delete(el);
+        continue;
+      }
+      for (let node = el; node; node = composedParent(node)) {
+        const pathNode = bgParents.get(node.parentNode);
+        if (pathNode && pathNode !== node) portalOwners.add(node);
+      }
+    }
+    for (const owner of previous) if (!portalOwners.has(owner)) updateSibling(owner);
+    for (const owner of portalOwners) revealBackground(owner);
+  }
+  function updatePortal(el) {
+    if (!active || el === panel || promoted.has(el)) return;
+    if (el.isConnected && el.matches("dialog[open], :popover-open")) openPortals.add(el);
+    else openPortals.delete(el);
+    refreshPortals();
+  }
+  function onPortalChange(event) {
+    const el = event.target;
+    if (el === panel) {
+      if (event.type === "toggle" && event.newState === "closed") setToolsOpen(false);
+      return;
+    }
+    if (!el.matches?.("dialog, [popover]")) return;
+    if (event.type === "beforetoggle") queueMicrotask(() => updatePortal(el));
+    else updatePortal(el);
+  }
+  function registerPortal(el) {
+    if (el.localName === "dialog") dialogObserver.observe(el, {attributes: true, attributeFilter: ["open"]});
+    if ((el.localName === "dialog" || el.hasAttribute("popover")) && el !== panel &&
+        !promoted.has(el) && el.matches("dialog[open], :popover-open")) openPortals.add(el);
+  }
   function syncBackground(best) {
-    // Direct siblings may churn without a new player layout. Copies expire
-    // in insertion order and never require a cleanup timer.
     const now = performance.now();
     for (const [token, snapshot] of released) {
       if (now < snapshot.expires) break;
       released.delete(token);
     }
-    const next = new Set();
-    if (active && suspendBg && best && !pendingNavigation) {
-      for (const target of [...best.enclosing, best.player]) {
-        const doc = target.ownerDocument;
-        for (let node = target; node && node !== doc.body && node !== doc.documentElement;) {
-          const container = node.parentNode;
-          if (!container?.children) break;
-          for (const el of container.children) {
-            if (el === node || el === panel || el.matches(protectedSiblings)) continue;
-            next.add(el);
-          }
-          node = node.assignedSlot || container.host || container;
-        }
+    const enabled = active && suspendBg && !bgBypass && best && !pendingNavigation;
+    // scan() always clears the previous path. Stable paths are maintained by
+    // childList deltas, including moves, rather than rescanning every sibling.
+    if (enabled && bgParents.size) return;
+    bgParents.clear();
+    portalOwners.clear();
+    if (!enabled) {
+      backgroundObserver.disconnect();
+      for (const el of bgStyles.keys()) revealBackground(el);
+      return;
+    }
+    for (const target of [...best.enclosing, best.player]) {
+      const doc = target.ownerDocument;
+      for (let node = target; node && node !== doc.body && node !== doc.documentElement;) {
+        const container = node.parentNode;
+        if (!container?.children) break;
+        bgParents.set(container, node);
+        node = node.assignedSlot || container.host || container;
       }
     }
-    for (const [el, snapshot] of applied) {
-      if (!snapshot.background || next.has(el)) continue;
-      rememberSiteChanges(el, snapshot);
-      undoStyle(el, snapshot, active);
-    }
-    for (const el of next) {
-      const snapshot = applied.get(el);
-      if (snapshot) {
-        if (!snapshot.background || !styleNeedsRepair(el)) continue;
-        rememberSiteChanges(el, snapshot);
-      }
-      applyStyle(el, backgroundStyle);
+    refreshPortals();
+    for (const container of bgParents.keys()) {
+      for (const el of container.children) updateSibling(el);
     }
   }
 
@@ -623,7 +773,6 @@
     }
     // Preserve property priorities and any later inline changes made by the site.
     for (const [el, snapshot] of applied) {
-      if (snapshot.background) continue;
       rememberSiteChanges(el, snapshot);
       const values = desired.get(el);
       if (values && [...snapshot.props.keys()].every(name => name in values)) continue;
@@ -636,8 +785,7 @@
     if (!el.style) return;
     let snapshot = applied.get(el);
     if (!snapshot) {
-      const background = values === backgroundStyle;
-      snapshot = {background, raw: background ? el.getAttribute("style") : originalStyle(el), props: new Map(), edits: new Map()};
+      snapshot = {raw: originalStyle(el), props: new Map(), edits: new Map()};
       applied.set(el, snapshot);
       const value = String(++nextStamp);
       tokens.set(el, value);
@@ -679,47 +827,87 @@
     const text = fullscreen ? "전체화면 해제" : "전체화면";
     if (fullscreenButton && fullscreenButton.textContent !== text) fullscreenButton.textContent = text;
   }
+  function setSoloAudioLabel(enabled) {
+    if (!soloButton || typeof enabled !== "boolean") return;
+    soloButton.textContent = enabled ? "소리 복원" : "소리";
+    if (enabled) soloButton.dataset.active = "true";
+    else delete soloButton.dataset.active;
+    soloButton.title = enabled ? "이전 음소거 복원" : "이 창만 듣기";
+    soloButton.setAttribute("aria-label", soloButton.title);
+  }
+  function setToolsOpen(open) {
+    if (!tools || open === !tools.hidden) return;
+    tools.hidden = !open;
+    moreButton.setAttribute("aria-expanded", String(open));
+  }
+  function toggleBgBypass() {
+    bgBypass = !bgBypass;
+    bypassButton.textContent = bgBypass ? "이 창 절전 켜기" : "이 창 절전 끄기";
+    syncBackground(discovery?.best);
+    return {ok: true, bgBypass};
+  }
   function ensurePanelOpen(force = false) {
-    if (!active || !panel?.isConnected || panel.inert || (hideHint && !force)) return;
+    if (!active || !panel?.isConnected || panel.inert || document.fullscreenElement || (hideHint && !force)) return;
     try {
       if (panel.getAttribute("popover") !== "manual") panel.setAttribute("popover", "manual");
       if (!panel.matches(":popover-open")) panel.showPopover();
     } catch { /* A blocked hint must not interrupt player observation. */ }
   }
   function showHint(visible, force = false) {
-    if (!panel || (visible && hideHint && !force)) return;
+    if (!panel || (visible && (document.fullscreenElement || (hideHint && !force)))) return;
     const opacity = visible ? "1" : "0";
     if (panel.style.opacity !== opacity) {
       panel.style.setProperty("opacity", opacity, "important");
       panel.inert = !visible;
-      if (!visible && label.textContent !== exitHint) {
-        label.textContent = exitHint;
-        label.removeAttribute("data-error");
-      }
     }
-    // An idle transparent popover would still occupy the top layer.
-    if (visible) ensurePanelOpen(force);
-    else if (panel.matches(":popover-open")) {
+    if (visible) return ensurePanelOpen(force);
+    pointerInside = false;
+    setToolsOpen(false);
+    if (label.textContent !== exitHint) {
+      label.textContent = exitHint;
+      label.removeAttribute("data-error");
+    }
+    if (panel.matches(":popover-open")) {
       try { panel.hidePopover(); } catch { /* The site may have removed it. */ }
     }
+  }
+  function showNotice(message) {
+    label.setAttribute("data-error", "");
+    label.textContent = message;
+    showHint(true, true);
   }
   function configureHint(hide) {
     hideHint = hide;
     if (hide) showHint(false);
     else ensurePanelOpen();
   }
+  function hideWhenIdle() {
+    if (!pointerInside && !panelRoot?.activeElement) showHint(false);
+  }
+  function onPanelFocusOut() {
+    // Moving focus between buttons dispatches focusout before the next focus.
+    const session = sessionId;
+    queueMicrotask(() => { if (session === sessionId) hideWhenIdle(); });
+  }
   function trackPointer(event) {
+    if (document.fullscreenElement || !panel) return;
     let top = event.clientY;
     for (let win = event.view; win && win !== window; win = win.parent) {
       const frame = win.frameElement;
       if (!frame) return;
       top += frame.getBoundingClientRect().top + frame.clientTop;
     }
-    const edge = window.innerWidth < 260 && panel && !panel.inert ? Math.max(64, panel.offsetHeight + 8) : 64;
-    showHint(event.pointerType !== "touch" && top >= 0 && top <= edge);
+    // Only read geometry when leaving the activation strip of an open bar.
+    pointerInside = event.pointerType !== "touch" && top >= 0 &&
+      (top <= 64 || (!panel.inert && top <= panel.getBoundingClientRect().bottom + 2));
+    if (pointerInside) showHint(true);
+    else if (!panel.inert) hideWhenIdle();
   }
   function leaveDocument(event) {
-    if (!event.relatedTarget) showHint(false);
+    if (!event.relatedTarget) {
+      pointerInside = false;
+      hideWhenIdle();
+    }
   }
   function controls() {
     if (!panel) {
@@ -730,56 +918,81 @@
       panelRoot = panel.attachShadow({mode: "closed"});
       const styles = document.createElement("style");
       styles.textContent = `
-        div { display:flex; align-items:center; gap:2px; background:#191921dc; border-radius:16px;
-          padding:3px 5px; color:#fff7ef; font:12px/1.35 system-ui,sans-serif; }
-        div > span { padding:0 6px; color:#eaded9; overflow-wrap:anywhere; }
-        div > span:not([data-error]) { white-space:nowrap; }
-        button { border:0; border-radius:12px; padding:4px 8px; font:inherit; color:inherit;
+        div, [role=status] { display:flex; align-items:center; justify-content:center; gap:2px;
+          background:#191921ed; border-radius:16px; padding:3px 5px; color:#fff7ef; font:12px/1.35 system-ui,sans-serif; }
+        [hidden], [role=status]:not([data-error]) { display:none; }
+        [role=status] { color:#ffcfac; overflow-wrap:anywhere; margin-top:2px; }
+        div > span { padding:0 4px; color:#eaded9; white-space:nowrap; }
+        button { border:0; border-radius:12px; padding:4px 7px; font:inherit; color:inherit;
           background:transparent; white-space:nowrap; pointer-events:auto; cursor:pointer; }
         button:hover, button:focus-visible { background:#ffffff26; color:#ffb599; }
         button > span { pointer-events:none; }
-        button[data-active="true"] { color:#ffbea8; background:#593a36; box-shadow:inset 0 0 0 1px #ff9474; }
-        @media (max-width:360px) { button { padding:4px 5px; } div > span { padding:0 3px; } }
-        @media (max-width:329px) {
-          div { padding:3px; gap:1px; font-size:11px; }
+        button[data-active="true"], button[aria-expanded=true] {
+          color:#ffbea8; background:#593a36; box-shadow:inset 0 0 0 1px #ff9474; }
+        #tools { margin-top:2px; }
+        @media (max-width:440px) {
+          div { gap:1px; padding:3px; font-size:11px; }
           button { padding:5px 3px; } div > span { padding:0 2px; }
         }
-        @media (max-width:279px) {
+        @media (max-width:380px) {
           div { font-size:10px; }
           button { padding:5px 2px; }
         }
+        @media (max-width:329px) {
+          [data-action=fitAspect] span { display:none; }
+          div { font-size:9px; padding:3px 2px; }
+          button { padding:6px 1px; } div > span { padding:0 1px; }
+        }
+        @media (max-width:279px) { div { font-size:8px; } }
         @media (max-width:259px) {
           div { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); box-sizing:border-box;
             width:calc(100vw - 8px); font-size:clamp(8px,7vw,11px); border-radius:10px; }
-          div > span { grid-column:1/-1; }
-          div > span:not([data-error]), button > span { display:none; }
+          div > span, [data-action=tile] span { display:none; }
           button { min-width:0; padding:3px 1px; white-space:normal; overflow-wrap:anywhere; }
+          #tools button:last-child { grid-column:1/-1; }
         }
       `;
       const bar = document.createElement("div");
       bar.setAttribute("role", "group");
       bar.setAttribute("aria-label", "영상 창 제어");
+      const esc = document.createElement("span");
+      esc.textContent = exitHint;
+      bar.append(esc);
+      tools = document.createElement("div");
+      tools.id = "tools";
+      tools.hidden = true;
+      tools.setAttribute("role", "group");
+      tools.setAttribute("aria-label", "추가 도구");
       label = document.createElement("span");
       label.setAttribute("role", "status");
       label.textContent = exitHint;
-      bar.append(label);
-      for (const [action, text] of [["fitAspect", "비율 맞춤"], ["tile", "분할"], ["toggleFullscreen", "전체화면"], ["restore", "복구"]]) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.dataset.action = action;
-        button.textContent = text;
-        if (action === "restore") button.title = "일반 탭으로 복구";
-        if (action === "tile") {
-          tileButton = button;
-          button.title = "영상 창 분할 배치 또는 프레임리스 해제";
-        }
-        if (action === "toggleFullscreen") {
-          fullscreenButton = button;
-          button.title = "전체화면 전환 또는 해제";
-        }
-        bar.append(button);
+      function button(row, action, text, title = text) {
+        const control = document.createElement("button");
+        control.type = "button";
+        control.dataset.action = action;
+        control.textContent = text;
+        control.title = title;
+        row.append(control);
+        return control;
       }
-      panelRoot.append(styles, bar);
+      soloButton = button(bar, "soloAudio", "소리");
+      setSoloAudioLabel(false);
+      const fit = button(bar, "fitAspect", "비율", "비율 맞춤");
+      fit.setAttribute("aria-label", "비율 맞춤");
+      fit.append(document.createElement("span"));
+      fit.lastChild.textContent = " 맞춤";
+      tileButton = button(bar, "tile", "분할", "영상 창 분할 배치 또는 프레임리스 해제");
+      fullscreenButton = button(bar, "toggleFullscreen", "전체화면", "전체화면 전환 또는 해제");
+      button(bar, "restore", "복구", "일반 탭으로 복구");
+      moreButton = button(bar, "more", "⋯", "추가 도구");
+      moreButton.setAttribute("aria-label", "추가 도구");
+      moreButton.setAttribute("aria-controls", tools.id);
+      moreButton.setAttribute("aria-expanded", "false");
+      button(tools, "swapCell", "칸 교환");
+      button(tools, "reselect", "본영상 재선택");
+      bypassButton = button(tools, "toggleBgBypass", "이 창 절전 끄기");
+      panelRoot.append(styles, bar, tools, label);
+      panelRoot.addEventListener("focusout", onPanelFocusOut);
     }
     if (!panel.isConnected) document.body?.append(panel);
   }
@@ -842,12 +1055,39 @@
       }
     }, Math.max(0, Math.ceil(transition.expiresAt - performance.now())));
   }
-  function selectMedia() {
+  function selectMedia(manual) {
     const result = scan();
-    const best = chooseTarget(result);
-    if (best && !pendingNavigation) selection = remember(best, result.candidates);
+    const {candidates} = result;
+    let best = chooseTarget(result);
+    if (manual && candidates.length > 1) {
+      const index = candidates.findIndex(c => c.media === manual.media);
+      if (index >= 0) {
+        // Prefer a playing main video on the first request. Subsequent
+        // requests must also reach the third or fourth candidate.
+        const larger = !manual.cycling && candidates.find(c =>
+          c.opaque && c.priority === 3 && c.area > candidates[index].area);
+        best = larger || candidates[(index + 1) % candidates.length];
+      }
+    }
+    if (best && !pendingNavigation) {
+      const cycling = !!manual || (selection?.cycling && selection.best.media === best.media);
+      selection = remember(best, candidates);
+      selection.cycling = cycling;
+    }
     discovery = watchScope(result, best);
     needsDiscovery = false;
+    return candidates.length;
+  }
+  function reselect() {
+    const previous = {media: discovery?.best?.media, cycling: selection?.cycling};
+    selection = pendingNavigation = null;
+    clearTimeout(navigationTimer);
+    // Measure original sizes, not the outgoing player's full-window rectangle.
+    layout(null);
+    url = navigationKey(new URL(location.href));
+    const count = selectMedia(previous);
+    refresh();
+    return {ok: true, selected: !!discovery.best, count};
   }
   function refresh(requirePlayer = false) {
     const transition = pendingNavigation;
@@ -914,9 +1154,8 @@
   // Check each frame/document link before retaining its event subscriptions.
   function inCurrentScope(node) {
     if (discovery.best && discovery.path.has(node)) return true;
-    const anchor = discovery.best?.player || document;
     for (; node; node = composedParent(node)) {
-      if (node === anchor) return true;
+      if (node === document) return true;
       if (node.nodeType === Node.DOCUMENT_NODE) {
         const frame = node.defaultView?.frameElement;
         if (!frame || frame.contentDocument !== node) return false;
@@ -925,6 +1164,7 @@
     return false;
   }
   function pruneFrameScope() {
+    for (const el of openPortals) if (!inCurrentScope(el)) openPortals.delete(el);
     for (const root of discovery.roots) {
       if (inCurrentScope(root)) continue;
       detachRoot(root, observers.get(root));
@@ -945,7 +1185,7 @@
     if (!doc || observers.has(doc)) return;
     discovery.roots.add(doc);
     observeRoot(doc);
-    return doc.documentElement && inspectBranch(doc.documentElement, true);
+    return doc.documentElement && inspectBranch(doc.documentElement);
   }
   function frameNeedsDiscovery(frame) {
     const best = discovery.best || selection?.best;
@@ -957,6 +1197,7 @@
     if (frameNeedsDiscovery(frame)) return discoverSoon();
     pruneFrameScope();
     if (frameListeners.has(frame) && observeFrameContents(frame)) discoverSoon();
+    if (openPortals.size || portalOwners.size) refreshPortals();
   }
   function cancelShadowChecks() {
     clearTimeout(shadowTimer);
@@ -997,45 +1238,49 @@
     }
     shadowTimer = setTimeout(check, delays[0]);
   }
-  // Only walk the changed branch, including open shadows nested in wrappers.
-  // Observe an empty badge too: it may acquire an iframe control later.
-  function inspectBranch(node, added) {
+  // Walk each added branch once. Do not return early on a candidate: later
+  // descendants can still carry stamps, stylesheets, frames or open shadows.
+  function inspectBranch(node) {
     if (node.nodeType !== Node.ELEMENT_NODE || node === panel) return false;
-    const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
-    for (let el = node; el; el = walker.nextNode()) {
-      // Secondary media in controls and overlays cannot displace a connected selection.
-      if (el === discovery.best?.media) return true;
-      if (el.localName === "iframe") {
-        if (frameNeedsDiscovery(el)) return true;
-        if (added) {
-          discovery.frames.add(el);
-          observeFrame(el);
-          if (observeFrameContents(el)) return true;
-        } else if (frameListeners.has(el)) pruneFrameScope();
-      }
-      if (el.localName === "video" || el.localName === "source") {
-        if (!discovery.best) return true;
-        const media = el.localName === "source" ? el.parentElement : el;
-        // While a route is settling, ignore chat media that scan() itself
-        // would reject. A later controls/container change can make it eligible.
-        if (pendingNavigation && media?.localName === "video" && playerForVideo(media)) return true;
-      }
-      const root = el.shadowRoot;
-      if (!root) {
-        if (added && !discovery.best) waitForShadow(el);
+    const walker = node.childElementCount && node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+    let discover = false;
+    for (let el = node; el; el = walker && walker.nextNode()) {
+      if (el.hasAttribute(stamp)) cleanCopy(el);
+      if (el.hasAttribute(bgStamp)) cleanBackgroundCopy(el);
+      if (!el.isConnected) continue;
+      if (!active) {
+        if (el.shadowRoot) for (const child of el.shadowRoot.children) inspectBranch(child);
         continue;
       }
-      if (added) {
-        cleanShadowCopies(root);
+      registerPortal(el);
+      if ((el.localName === "style" || el.localName === "link") && el.matches(sheetSelector)) {
+        observeSheet(el);
+        onSheetChange();
+      }
+      if (el === discovery.best?.media) discover = true;
+      if (el.localName === "iframe") {
+        if (frameNeedsDiscovery(el)) discover = true;
+        discovery.frames.add(el);
+        observeFrame(el);
+        if (observeFrameContents(el)) discover = true;
+      }
+      if (el.localName === "video" || el.localName === "source") {
+        const media = el.localName === "source" ? el.parentElement : el;
+        if (!discovery.best || (pendingNavigation && media?.localName === "video" && playerForVideo(media))) discover = true;
+      } else if (!discovery.best && isLateControl(el)) discover = true;
+      const root = el.shadowRoot;
+      if (root) {
         discovery.roots.add(root);
         observeRoot(root);
-      } else if (observers.has(root) && (!el.isConnected ||
-          (discovery.best && !withinPlayer(el, discovery.best.player)))) {
-        detachRoot(root, observers.get(root));
-        observers.delete(root);
-        discovery.roots.delete(root);
-      }
-      for (const child of root.children) if (inspectBranch(child, added)) return true;
+        for (const child of root.children) if (inspectBranch(child)) discover = true;
+      } else if (!discovery.best) waitForShadow(el);
+    }
+    return discover;
+  }
+  function isLateControl(el) {
+    if (!platform.playerHint || !el.matches(platform.playerHint)) return false;
+    for (let node = parent(el); node && node !== el.ownerDocument.body; node = parent(node)) {
+      if (node.querySelector("video") || node.shadowRoot?.querySelector("video")) return true;
     }
     return false;
   }
@@ -1050,52 +1295,40 @@
       el.matches(platform.players.join(",")) ||
       (platform.identityContainer && el.matches(platform.identityContainer));
   }
-  // Added light-DOM branches can carry copies inside nested open shadows,
-  // even outside the observer scope chosen for the active player.
-  function cleanBranch(node) {
-    let sheets = node.matches(sheetSelector);
-    if (node.hasAttribute(stamp)) cleanCopy(node);
-    if (node.childElementCount) for (const child of node.querySelectorAll("[" + stamp + "]")) cleanCopy(child);
-    if (!node.childElementCount && !node.shadowRoot) return sheets;
-    const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
-    for (let el = node; el; el = walker.nextNode()) {
-      if (el.localName === "style" || el.localName === "link") sheets = true;
-      if (!el.shadowRoot) continue;
-      for (const child of el.shadowRoot.children) if (cleanBranch(child)) sheets = true;
-    }
-    return sheets;
-  }
   function onChanges(changes) {
-    const best = discovery?.best;
+    if (!active || !discovery) return;
+    const best = discovery.best;
     const detached = best && !targetConnected(best);
-    const added = new Set();
-    let sheets = false;
-    let siblingsChanged = false;
+    const added = new Set(), siblings = new Set();
+    let removed = false, discover = detached;
     for (const change of changes) {
       if (change.type !== "childList") continue;
-      if (suspendBg && best && !pendingNavigation && discovery.path.has(change.target) &&
-          !withinPlayer(change.target, best.player)) siblingsChanged = true;
+      const direct = bgParents.has(change.target);
       for (const node of change.removedNodes) {
-        if (node.nodeType === Node.ELEMENT_NODE &&
-            (node.matches(sheetSelector) || node.querySelector(sheetSelector))) sheets = true;
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        removed = true;
+        if (direct) siblings.add(node);
+        if (node.matches(sheetSelector) || node.querySelector(sheetSelector)) onSheetChange();
+        if (best ? attributeTargets.has(node) : node.matches("video, source, iframe") ||
+            node.querySelector("video, source, iframe")) discover = true;
       }
-      for (const node of change.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) added.add(node);
+      for (const node of change.addedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        added.add(node);
+        if (direct) siblings.add(node);
+      }
     }
-    // Walk only outermost light-DOM branches in their final positions. A
-    // moved copy or a copy inside a shadow root still gets its own check.
     branches: for (const node of added) {
       if (added.size > 1) {
         for (let p = node.parentElement; p; p = p.parentElement) if (added.has(p)) continue branches;
       }
       if (detached) waitForShadowTree(node);
-      if (cleanBranch(node)) sheets = true;
+      if (inspectBranch(node)) discover = true;
     }
-    if (sheets) {
-      observeSheets();
-      onSheetChange();
-    }
-    if (detached) return discoverSoon();
-    if (siblingsChanged) syncBackground(best);
+    if (removed && (observers.size > 1 || frameListeners.size)) pruneFrameScope();
+    if ((added.size || removed) && (openPortals.size || portalOwners.size)) refreshPortals();
+    for (const node of siblings) updateSibling(node);
+    if (discover) return discoverSoon();
     for (const change of changes) {
       if (best && change.type === "attributes" && attributeTargets.has(change.target)) {
         visibilityDirty = true;
@@ -1103,15 +1336,7 @@
       }
       if (change.type === "childList") {
         if (panel && !panel.isConnected) schedule();
-        // A move can preserve both selected nodes and their relationship while
-        // changing the container used for identity, replacements and observers.
-        if (best) {
-          for (const node of change.removedNodes) if (attributeTargets.has(node)) return discoverSoon();
-        }
-        if (best && !pendingNavigation && !withinPlayer(change.target, best.player)) continue;
-        for (const node of change.removedNodes) if (inspectBranch(node, false)) return discoverSoon();
-        for (const node of change.addedNodes) if (node.isConnected && inspectBranch(node, true)) return discoverSoon();
-      } else if (pendingNavigation && ((["is-active", "video-id", "data-video-id", "data-content-id"].includes(change.attributeName) &&
+      } else if (pendingNavigation && ((["is-active", "video-id", ...identityAttributes].includes(change.attributeName) &&
                   navigationIdentity(change.target)) ||
                  (change.attributeName === "controls" && change.target.localName === "video" && change.target.controls) ||
                  (["class", "id"].includes(change.attributeName) && !attributeTargets.has(change.target) &&
@@ -1130,14 +1355,15 @@
         return discoverSoon();
       } else if (change.target === best?.media || change.target === best?.player) {
         if (change.attributeName === "src" && change.target.localName === "iframe") return discoverSoon();
-        if (change.attributeName === "data-video-id" || change.attributeName === "data-content-id") return discoverSoon();
+        if (identityAttributes.includes(change.attributeName)) return discoverSoon();
         // UI state classes on the selected player/video don't affect their
         // fixed inline layout. Geometry writes are handled by the style branch.
         if (["src", "controls", "id"].includes(change.attributeName)) schedule();
       } else if (!best && (change.target.matches("video,source") ||
-                 (["class", "id"].includes(change.attributeName) && matchesPlayerContainer(change.target)) ||
+                 ((["class", "id"].includes(change.attributeName) || platform.discoveryAttributes?.includes(change.attributeName)) &&
+                   (matchesPlayerContainer(change.target) || isLateControl(change.target))) ||
                  (change.target.localName === "iframe" && frameNeedsDiscovery(change.target)) ||
-                 change.attributeName === "video-id" || change.attributeName === "data-video-id" || change.attributeName === "data-content-id")) {
+                 change.attributeName === "video-id" || identityAttributes.includes(change.attributeName))) {
         return discoverSoon();
       }
     }
@@ -1150,6 +1376,13 @@
   }
   function observeRoot(root) {
     if (observers.has(root)) return;
+    root.addEventListener("toggle", onPortalChange, true);
+    root.addEventListener("beforetoggle", onPortalChange, true);
+    root.addEventListener("close", onPortalChange, true);
+    root.addEventListener("transitionend", onVisualChange, true);
+    root.addEventListener("animationend", onVisualChange, true);
+    root.addEventListener("fullscreenchange", onFullscreenChange, true);
+    root.defaultView?.addEventListener("resize", onVisualChange);
     if (root.host) root.addEventListener("slotchange", onSlotChange);
     if (root.nodeType === Node.DOCUMENT_NODE) {
       root.addEventListener("pointermove", trackPointer, {capture: true, passive: true});
@@ -1162,11 +1395,12 @@
       root.addEventListener("click", handlePopupClick, true);
     }
     const observer = new MutationObserver(onChanges);
-    observer.observe(root, searching ? discoveryOptions : treeOptions);
+    observer.observe(root, rootOptions);
     observers.set(root, observer);
   }
   function syncObservers(result) {
     waitingSizes.disconnect();
+    watchVisibility(result.best || (result.hiddenVisibility?.size && selection?.best));
     if (result.best) {
       cancelShadowChecks();
       waitingSizes.observe(result.best.media);
@@ -1191,10 +1425,10 @@
     }
     // Keep structural observation for replacement players and cloned styles.
     // Once selected, only the media and its ancestors can affect our applied layout or identity.
-    const watchAttributes = !result.best || !!pendingNavigation;
-    if (searching !== watchAttributes) {
-      searching = watchAttributes;
-      for (const [root, observer] of observers) observer.observe(root, searching ? discoveryOptions : treeOptions);
+    const options = !result.best ? searchOptions : pendingNavigation ? discoveryOptions : treeOptions;
+    if (rootOptions !== options) {
+      rootOptions = options;
+      for (const [root, observer] of observers) observer.observe(root, rootOptions);
     }
     const targets = new Set();
     for (let node = result.best?.media; node; node = composedParent(node)) {
@@ -1210,19 +1444,15 @@
       for (const node of targets) playerAttributes.observe(node, {attributes: true});
       attributeTargets = targets;
     }
-    let rootsChanged = false;
     for (const [root, observer] of observers) {
       if (result.roots.has(root)) continue;
       detachRoot(root, observer);
       observers.delete(root);
-      rootsChanged = true;
     }
     for (const root of result.roots) {
       if (observers.has(root)) continue;
       observeRoot(root);
-      rootsChanged = true;
     }
-    if (rootsChanged) observeSheets();
     for (const frame of frameListeners) {
       if (!result.frames.has(frame)) forgetFrame(frame);
     }
@@ -1254,6 +1484,7 @@
     titleMark = {token, created: node ? null : document.head?.querySelector("title")};
   }
   function stop() {
+    sessionId++;
     unmark();
     active = false;
     window.removeEventListener("pagehide", stop);
@@ -1262,6 +1493,8 @@
     pendingNavigation = null;
     clearTimeout(navigationTimer);
     sheetObserver.disconnect();
+    dialogObserver.disconnect();
+    openPortals.clear();
     cancelShadowChecks();
     discovery = null;
     needsDiscovery = true;
@@ -1270,40 +1503,64 @@
     refreshPending = false;
     visibilityDirty = false;
     dirtyStyles.clear();
-    for (const [root, observer] of observers) detachRoot(root, observer);
+    for (const [root, observer] of observers) {
+      // A synchronous stop can race delivery of a newly connected clone.
+      for (const change of observer.takeRecords()) {
+        for (const node of change.addedNodes) {
+          if (node.isConnected) inspectBranch(node);
+        }
+      }
+      detachRoot(root, observer);
+    }
     observers.clear();
     playerAttributes.disconnect();
     waitingPopovers.disconnect();
     waitingSizes.disconnect();
+    visibilityObserver.disconnect();
+    visibilityTargets.clear();
     attributeTargets.clear();
-    searching = true;
+    rootOptions = searchOptions;
     for (const frame of frameListeners) forgetFrame(frame);
     window.removeEventListener("popstate", schedule);
     window.navigation?.removeEventListener("currententrychange", schedule);
     layout(null);
+    bgValues.clear();
     released.clear();
     originals.clear();
     showHint(false);
+    panelRoot?.removeEventListener("focusout", onPanelFocusOut);
     panel?.remove();
     panel = panelRoot = tileButton = fullscreenButton = label = null;
+    soloButton = moreButton = bypassButton = tools = null;
     tileActive = false;
     helperAvailable = null;
     hideHint = false;
     suspendBg = true;
+    bgBypass = false;
+    pointerInside = false;
   }
   async function windowAction(action, fromEscape = false) {
+    const session = sessionId;
     try {
-      const command = {action, fromEscape};
+      if (action === "more") return setToolsOpen(tools.hidden);
+      if (action === "toggleBgBypass") return toggleBgBypass();
+      if (action === "reselect") {
+        const {count, selected} = reselect();
+        if (!selected) showNotice("선택할 수 있는 영상이 없습니다.");
+        else if (count === 1) showNotice("선택할 수 있는 영상이 하나입니다.");
+        return;
+      }
+      const command = action === "soloAudio" || action === "swapCell" ? {action} : {action, fromEscape};
       if (action === "tile") command.expectedBorderless = tileActive;
       const result = await chrome.runtime.sendMessage(command);
+      if (session !== sessionId || !active) return;
       if (!result.ok) throw new Error(result.message);
+      setSoloAudioLabel(result.soloAudio);
       if (typeof result.fullscreen === "boolean") setFullscreenLabel(result.fullscreen);
       if (typeof result.borderless === "boolean") setBorderlessLabel(result.borderless);
     } catch (error) {
-      if (!active || !label) return;
-      label.setAttribute("data-error", "");
-      label.textContent = error.message || "확장 메뉴에서 일반 탭으로 복구하세요.";
-      showHint(true, true);
+      if (session !== sessionId || !active || !label) return;
+      showNotice(error.message || "확장 메뉴에서 일반 탭으로 복구하세요.");
     }
   }
   window.addEventListener("keydown", handleEscape, {capture: true, signal: lifetime.signal});
@@ -1354,18 +1611,26 @@
       area: {left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight}};
   }
   function onPlayerMessage(msg, sender, respond) {
-    if (msg.action !== "player" || sender.id !== chrome.runtime.id) return;
+    if (sender.id !== chrome.runtime.id) return;
+    const method = msg.action === "player" ? msg.method : msg.action;
+    const local = method === "reselect" || method === "toggleBgBypass";
+    if (msg.action !== "player" && !local) return;
     if ("origin" in msg && msg.origin !== siteOrigin) {
       respond({ok: false, message: "탭 주소가 바뀌었습니다. 다시 시도하세요."});
       return;
     }
     try {
+      if (local) {
+        if (!active) return respond({ok: false, message: "영상 창이 열려 있지 않습니다."});
+        return respond(method === "reselect" ? reselect() : toggleBgBypass());
+      }
       const result = {ok: true, customOrigin: siteOrigin};
       if (msg.method === "probe") globalThis.broadcastPlayer.probe();
       else if (msg.method === "open" || msg.method === "start" || msg.method === "config") {
         if ("hideHint" in msg) configureHint(msg.hideHint === true);
-        if (typeof msg.suspend === "boolean" && suspendBg !== msg.suspend) {
-          suspendBg = msg.suspend;
+        const suspend = msg.suspend ?? msg.suspendBg;
+        if (typeof suspend === "boolean" && suspendBg !== suspend) {
+          suspendBg = suspend;
           if (active) syncBackground(discovery?.best);
         }
         if (msg.method !== "config") {
@@ -1373,9 +1638,11 @@
           result.metrics = measureWindow();
         }
         if (typeof msg.fullscreen === "boolean") setFullscreenLabel(msg.fullscreen);
-        if (typeof msg.borderless === "boolean" || typeof msg.helper === "boolean") {
-          setBorderlessLabel(msg.borderless, msg.helper);
+        const helper = msg.helper ?? msg.helperAvailable;
+        if (typeof msg.borderless === "boolean" || typeof helper === "boolean") {
+          setBorderlessLabel(msg.borderless, helper);
         }
+        setSoloAudioLabel(msg.soloAudio);
       } else if (msg.method === "metrics") result.metrics = measureWindow();
       else if (msg.method === "mark") {
         if (typeof msg.token !== "string" || !/^FrameonMark-[0-9a-f]{16}$/.test(msg.token)) {
@@ -1386,7 +1653,7 @@
       } else if (msg.method === "unmark") unmark();
       else if (msg.method === "stop") stop();
       else if (msg.method !== "ready") throw new Error("알 수 없는 플레이어 작업입니다.");
-      respond({...result, active});
+      respond({...result, active, bgBypass});
     } catch (error) { respond({ok: false, message: error.message}); }
   }
   const siteOrigin = location.protocol + "//" + location.hostname + "/*";

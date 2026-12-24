@@ -15,6 +15,26 @@
       <button id="fit-aspect" disabled>비율 맞춤</button>
       <button id="fullscreen" disabled>전체화면 (상단 바 숨김)</button>
     </div>
+    <div id="player-actions" hidden>
+      <button id="reselect" disabled>본영상 재선택</button>
+      <button id="bg-bypass" disabled>이 창 절전 해제</button>
+    </div>
+    <div id="listening-actions" hidden>
+      <button id="solo-audio" aria-pressed="false" disabled>이 창만 듣기</button>
+      <button id="swap-cell" disabled>칸 교환</button>
+      <button id="undo-layout" disabled>배치 되돌리기</button>
+    </div>
+    <div id="preset-actions" hidden>
+      <select id="layout-preset" aria-label="배치 형식" disabled>
+        <option value="auto">자동</option>
+        <option value="horizontal">좌우</option>
+        <option value="vertical">상하</option>
+        <option value="focus3">3창 1+2</option>
+        <option value="grid">2×2</option>
+      </select>
+      <button id="apply-preset" disabled>선택 배치</button>
+    </div>
+    <label id="screen-scope" hidden><input id="current-monitor" type="checkbox">선택 배치 시 현재 모니터 창만</label>
     <div id="layout-actions" hidden>
       <button id="tile-grid" disabled>기본 4분할</button>
       <button id="tile-action" disabled>프레임리스</button>
@@ -23,6 +43,7 @@
       <p id="host">현재 사이트</p>
       <button id="site" disabled>사이트 확인 중…</button>
     </section>
+    <button id="retry-toolbar" hidden>사이트 상태 다시 불러오기</button>
     <button id="open-manage">사이트 관리 페이지 열기 (<span id="site-count">0</span>)</button>
     <footer hidden>
       <div id="toggle-keys" hidden><span>창 전환 단축키</span><kbd id="shortcut"></kbd></div>
@@ -62,12 +83,42 @@
         <span id="cover-label">작업 표시줄까지 채우기 (프레임리스 풀스크린 분할)</span>
         <input id="borderless-cover-taskbar" type="checkbox" role="switch" aria-labelledby="cover-label" disabled>
       </label>
+      <div class="preset-setting">
+        <label for="default-preset">기본 분할 형식</label>
+        <select id="default-preset" disabled>
+          <option value="auto">자동</option>
+          <option value="horizontal">좌우</option>
+          <option value="vertical">상하</option>
+          <option value="focus3">3창 1+2</option>
+          <option value="grid">2×2</option>
+        </select>
+      </div>
+      <small>선택 배치와 다음 프레임리스 분할에 적용됩니다. 기본 4분할은 항상 2×2입니다.</small>
       <div id="helper">
         <h3>프레임리스 분할 도우미 연동</h3>
         <p id="helper-status" role="status">연결 확인 중…</p>
-        <button id="check-helper">연결 다시 확인</button>
+        <dl id="helper-details">
+          <dt>설치 / 권장</dt><dd id="helper-version">확인 중</dd>
+          <dt>현재 모드</dt><dd id="helper-session">확인 중</dd>
+          <dt>마지막 확인</dt><dd id="helper-checked">확인 중</dd>
+        </dl>
+        <div class="helper-controls">
+          <button id="check-helper">다시 확인</button>
+          <button id="recover-windows" disabled>미복구 창 정리</button>
+        </div>
+        <small id="recovery-status" role="status"></small>
         <small id="extension-id"></small>
       </div>
+    </section>
+    <section id="bandwidth" aria-labelledby="bandwidth-title">
+      <h2 id="bandwidth-title">다중 방송 화질 가이드</h2>
+      <p>100Mbps 회선에서 끊기면 보조 방송부터 화질을 낮춰 보세요. 다른 기기의 사용량과 순간적인 전송량 증가도 고려하세요.</p>
+      <div class="calculator">
+        <label>방송 수<input id="stream-count" type="number" min="1" max="100" value="4" required></label>
+        <label>방송당 Mbps<input id="stream-rate" type="number" min="0.1" step="0.1" max="1000" value="8" required></label>
+      </div>
+      <output id="bandwidth-total" for="stream-count stream-rate"></output>
+      <small>입력값으로만 계산한 추정치입니다. 회선 속도를 측정하지 않습니다.</small>
     </section>
     <section aria-labelledby="access-title" class="site-access">
       <h2 id="access-title">Chrome 사이트 액세스 연동</h2>

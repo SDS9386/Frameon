@@ -1709,7 +1709,7 @@ async function exerciseDisplay() {
     console.log("PASS fitAspect clears the fullscreen label and cannot leak maximization into an external fullscreen cycle");
 
     await act("toggleFullscreen");
-    await act("tile");
+    await worker.evaluate(id => enqueue(() => perform("tile", id, undefined, undefined, undefined, false, undefined, "grid")), target.id);
     assert.equal((await win(target)).state, "normal");
     assert.equal(await previousState(), null);
     assert.equal(await miniLabel(target), "전체화면");
@@ -1800,7 +1800,11 @@ async function exerciseNative() {
           disconnect() { h.closed++; },
           postMessage(msg) {
             h.calls.push(msg);
-            if (h.mode === "missing") { closed(); return; }
+            if (h.mode === "missing") {
+              if (msg.type === "ping") throw Error("Specified native messaging host not found.");
+              closed();
+              return;
+            }
             if (h.mode === "slow" && msg.type === "ping") return;
             if (h.mode === "drop" && msg.type === "apply") { closed(); return; }
             if (h.mode === "rejectCover" && msg.type === "setCoverTaskbar") {
@@ -1889,9 +1893,9 @@ async function exerciseNative() {
     await checkLabels("프레임리스");
     const configs = await worker.evaluate(() => helper.configs);
     assert.deepEqual(configs, [true, false].flatMap(borderless => ids.map(tabId => ({
-      tabId, msg: {action: "player", method: "config", borderless, helper: true}
+      tabId, msg: {action: "player", method: "config", borderless, helper: true, soloAudio: false}
     }))));
-    console.log("PASS shortcut ON and OFF send only the split label to both live video popups once");
+    console.log("PASS shortcut ON and OFF send the split and solo labels once to both live video popups");
 
     // Dispatch from both real Chrome frames. Observe the inputs at the action boundary,
     // since the native host does not itself consume expectedOrigin.
@@ -2342,7 +2346,8 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
     }
   };
   const api = vm.runInNewContext(read("layout.js") + "\n" + read("background.js") +
-    "\n({manageSite, perform, registerSite, siteStatus, normalizeAddress, enqueue, wait: () => pending," +
+    "\n({manageSite, perform, registerSite, siteStatus, normalizeAddress, enqueue, onGrantMessage, popupStore," +
+    "activeNative: () => borderlessActive, wait: () => pending," +
     "active: () => [...activeTabsCache], connected: () => !!nativePort, draining: () => !!restoringHost," +
     "waitNative: () => nativePending})",
     {chrome, importScripts() {}, URL, URLSearchParams, btoa, crypto,
@@ -2594,7 +2599,570 @@ async function failedNativeRestore({chrome, api, tab, events, advance}) {
   }
 }
 
+async function exerciseStaleCompletions() {
+  await withWorkerFixture(async ({api, tab, win, events, messages, local}) => {
+    tab.windowId = 1;
+    // The old document completes before the queued toggle has saved its popup.
+    api.enqueue(async () => {
+      tab.windowId = win.id;
+      await api.popupStore.save({tabId: tab.id, popup: win.id, origin: 1, incognito: false}, false);
+      tab.url = "https://slow.test/toggle";
+      tab.status = "loading";
+    });
+    const queued = api.wait();
+    events.update(tab.id, {status: "complete"});
+    assert.ok(api.wait() === queued, "a normal tab completion must not enqueue work behind toggle");
+    await api.wait();
+    assert.equal(local["window-tab-7"].popup, win.id);
+    assert.deepEqual(messages, []);
+  }, {popup: false});
+
+  for (const phase of ["queued", "ready", "stop"]) {
+    await withWorkerFixture(async ({api, tab, win, chrome, events, messages, local, grants, origin}) => {
+      messages.length = 0;
+      const navigate = () => {
+        tab.url = "https://slow.test/toggle";
+        tab.status = "loading";
+      };
+      const send = chrome.tabs.sendMessage;
+      chrome.tabs.sendMessage = (id, msg) => {
+        if (msg.method === phase) navigate();
+        return send(id, msg);
+      };
+      let restores = 0;
+      const getWindow = chrome.windows.get;
+      chrome.windows.get = (id, options) => {
+        if (id === 1) restores++;
+        return getWindow(id, options);
+      };
+      events.update(tab.id, {status: "complete"});
+      if (phase === "queued") navigate();
+      await api.wait();
+      assert.deepEqual(messages.map(m => m.method), {queued: [], ready: ["ready"], stop: ["ready", "stop"]}[phase]);
+      assert.equal(restores, 0);
+      assert.equal(local["window-tab-7"].popup, win.id);
+
+      // A later completion for a supported document still reaches the player.
+      chrome.tabs.sendMessage = send;
+      messages.length = 0;
+      grants.add(origin);
+      await api.registerSite(origin);
+      tab.url = "https://video.test/next";
+      tab.status = "complete";
+      events.update(tab.id, {status: "complete"});
+      await api.wait();
+      assert.deepEqual(messages.map(m => m.method), ["ready"]);
+    });
+  }
+  console.log("PASS stale tab completions cannot inject or restore over a new popup navigation");
+}
+
+async function exerciseV2Worker() {
+  await exerciseStaleCompletions();
+  const receive = (events, msg) => new Promise(resolve => events.receive(msg, {}, resolve));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const count = (object, method) => {
+    const original = object[method];
+    let calls = 0;
+    object[method] = (...args) => { calls++; return original.apply(object, args); };
+    return () => calls;
+  };
+  for (const registered of [true, false]) {
+    await withWorkerFixture(async ({api, chrome, tab, grants, origin, scripts, events}) => {
+      grants.add(origin);
+      await api.registerSite(origin);
+      if (!registered) tab.url = "https://elsewhere.test/watch";
+      const status = await receive(events, {action: "siteStatus", tabId: tab.id});
+      assert.equal(status.registered, registered);
+      grants.clear();
+      const checked = count(chrome.permissions, "contains");
+      await events.revoke({origins: [origin]});
+      assert.deepEqual([checked(), scripts.size], [1, 0]);
+    }, {popup: false});
+  }
+  console.log("PASS BG-01 a toolbar reply cannot be consumed as permission sync state");
+  for (const prior of [true, false]) {
+    await withWorkerFixture(async ({api, tab, grants, origin, events, removed, scripts, advance}) => {
+      const token = "pending";
+      const add = () => { grants.add(origin); events.add({origins: [origin]}); };
+      if (prior) add();
+      const grantStartedAt = Date.now();
+      api.onGrantMessage({data: {type: "grantStart", origin, token}});
+      if (!prior) {
+        add();
+        grants.clear();
+        await events.revoke({origins: [origin]});
+        add();
+      }
+      tab.url = "https://elsewhere.test/";
+      const failed = await receive(events, {action: "addSite", tabId: tab.id, origin,
+        grantToken: token, grantStartedAt, newlyGranted: !prior});
+      assert.equal(failed.ok, false);
+      api.onGrantMessage({data: {type: "grantEnd", origin, token, approved: !prior}});
+      await advance(500);
+      assert.deepEqual([removed.length, grants.has(origin), scripts.size], [0, true, 1]);
+    }, {popup: false});
+  }
+  console.log("PASS BG-03/04 reapproval and a prior independent grant survive delayed failure and auto-register");
+  await withWorkerFixture(async ({api, tab, chrome, origin, grants, local, events}) => {
+    grants.add(origin);
+    await api.registerSite(origin);
+    const sibling = {...tab, id: 9, windowId: 3};
+    const get = chrome.tabs.get;
+    chrome.tabs.get = async id => id === 9 ? sibling : get(id);
+    await api.popupStore.save({tabId: 9, popup: 3, beforeIds: [7], after: 7}, false);
+    tab.id = 12;
+    await Promise.all([events.replace(11, 7), events.replace(12, 11)]);
+    assert.ok(local["window-tab-12"] && !local["window-tab-7"] && !local["window-tab-11"]);
+    assert.deepEqual(local["window-tab-9"].beforeIds, [12]);
+    assert.equal(local["window-tab-9"].after, 12);
+    assert.equal((await api.perform("status", 12)).active, true);
+  });
+  console.log("PASS BG-07 chained replacements migrate popup ownership and neighbor IDs to the final tab");
+  await withWorkerFixture(async ({api, chrome, tab, events}) => {
+    const original = chrome.scripting.getRegisteredContentScripts;
+    chrome.scripting.getRegisteredContentScripts = async () => { throw Error("offline"); };
+    for (const fromManage of [true, false]) {
+      const reply = await receive(events, {action: "siteStatus", fromManage, tabId: tab.id});
+      assert.equal(reply.ok, false);
+      assert.match(reply.message, /상태를 확인하지 못/);
+    }
+    chrome.scripting.getRegisteredContentScripts = original;
+    assert.equal((await api.siteStatus(tab)).ok, true);
+  });
+  console.log("PASS BG-08 unavailable script snapshots cannot fabricate an OFF result");
+  await withWorkerFixture(async ({api, events, grants, local, chrome}) => {
+    local["saved-sites"] = [];
+    for (let i = 0; i < 40; ++i) {
+      const origin = "https://site" + i + ".test/*";
+      grants.add(origin);
+      local["saved-sites"].push(origin);
+      await api.registerSite(origin);
+    }
+    const permissions = count(chrome.permissions, "getAll"), scripts = count(chrome.scripting, "getRegisteredContentScripts");
+    const contains = count(chrome.permissions, "contains");
+    local["layout-preset"] = "focus3";
+    for (const phase of ["startup", "install"]) {
+      await events[phase]();
+      assert.deepEqual([local["layout-preset"], local["suspend-background"]], ["focus3", false]);
+      assert.equal(local["saved-sites"].length, 40);
+    }
+    assert.deepEqual([permissions(), scripts(), contains()], [2, 2, 0]);
+    const reads = count(chrome.storage.local, "get"), deletes = count(chrome.storage.local, "remove");
+    for (let id = 100; id < 200; ++id) {
+      events.update(id, {status: "complete"});
+      events.attach(id, {newWindowId: 4});
+      events.remove(id);
+    }
+    await api.wait();
+    assert.deepEqual([reads(), deletes()], [0, 0]);
+  }, {popup: false, suspend: false});
+  console.log("PASS OPT-01/02 one snapshot per sync for 40 hosts, zero storage operations for 300 unrelated events");
+  await withWorkerFixture(async ({api, chrome, tab, win}) => {
+    const area = {left: 0, top: 0, width: 320, height: 180};
+    const writes = [], chosen = {left: -999, top: 101, width: 460, height: 311};
+    const update = chrome.windows.update;
+    chrome.windows.update = async (id, patch) => {
+      writes.push(patch);
+      const result = await update(id, {...patch, width: 178});
+      Object.assign(win, chosen);
+      return result;
+    };
+    await assert.rejects(api.perform("tile", tab.id, area), /배치할 수 없/);
+    assert.equal(writes.length, 1);
+    for (const k of Object.keys(chosen)) assert.equal(win[k], chosen[k]);
+    chrome.windows.update = update;
+    const all = count(chrome.windows, "getAll");
+    const placed = await api.perform("tile", tab.id, {...area, width: 1200, height: 800});
+    assert.equal(placed.canUndoLayout, true);
+    assert.equal(all(), 2);
+    await api.perform("undoLayout", tab.id);
+    for (const k of Object.keys(chosen)) assert.equal(win[k], chosen[k]);
+    await assert.rejects(api.perform("undoLayout", tab.id), /되돌릴/);
+  });
+  console.log("PASS BG-05/OPT-03 placement respects manual bounds, reuses the final snapshot and undoes once");
+  for (const reason of ["missing", "forbidden", "timeout", "disconnected", "error"]) {
+    const session = {helperAvailable: true};
+    await withWorkerFixture(async ({api, chrome, tab, advance}) => {
+      const updates = count(chrome.windows, "update");
+      chrome.scripting.executeScript = async () => [{result: {left: 0, top: 0, width: 800, height: 600}}];
+      chrome.runtime.connectNative = () => {
+        let drop;
+        return {onMessage: {addListener() {}}, onDisconnect: {addListener(fn) { drop = fn; }}, disconnect() {},
+          postMessage() {
+            if (reason === "timeout") return;
+            if (reason === "disconnected") return drop();
+            throw Error(({missing: "Specified native messaging host not found.", forbidden: "Access forbidden"})[reason] || "unknown");
+          }};
+      };
+      const job = api.perform("tile", tab.id).catch(error => error);
+      await tick();
+      if (reason === "timeout") await advance(3000);
+      const result = await job;
+      assert.equal((await api.perform("status", tab.id)).helperReason, reason);
+      assert.equal(session.helperInfo.reason, reason);
+      assert.equal(api.connected(), false);
+      if (reason === "missing") assert.ok(result.ok && updates() > 0);
+      else assert.deepEqual([result.reason, updates()], [reason, 0]);
+    }, {session, connectNative: () => { throw Error("unexpected probe"); }});
+  }
+  console.log("PASS BG-09 native failures have distinct reasons and only a missing host falls back to grid");
+  await withWorkerFixture(async ({api, chrome, tab, win, events}) => {
+    const calls = [], titles = [];
+    let receiveHost, manual = true;
+    chrome.action.setTitle = async arg => titles.push(arg);
+    chrome.runtime.connectNative = () => ({
+      onMessage: {addListener(fn) { receiveHost = fn; }}, onDisconnect: {addListener() {}}, disconnect() {},
+      postMessage(msg) {
+        calls.push(msg);
+        if (manual) win.state = "minimized";
+        receiveHost({id: msg.id, ok: true, active: msg.type === "apply" || msg.type === "recover" && api.activeNative(),
+          count: 1, recovered: 2, remaining: 0, version: "1.9.6"});
+      }
+    });
+    win.state = "maximized";
+    await assert.rejects(api.perform("tile", tab.id), /상태가 바뀌/);
+    assert.equal(win.state, "minimized");
+    assert.deepEqual(calls.map(c => c.type), ["ping"]);
+    manual = false;
+    win.state = "normal";
+    const probe = await api.perform("helperStatus", tab.id);
+    assert.equal(probe.outdated, true);
+    assert.equal(api.connected(), false);
+    const recover = () => receive(events, {action: "recoverWindows"});
+    assert.equal((await recover()).recovered, 2);
+    assert.equal(api.connected(), false);
+    assert.equal((await receive(events, {action: "setLayoutPreset", preset: "invalid"})).ok, false);
+    assert.equal((await receive(events, {action: "setLayoutPreset", preset: "vertical"})).layoutPreset, "vertical");
+    const applied = await api.perform("tile", tab.id);
+    assert.equal(applied.layoutPreset, "vertical");
+    assert.equal(calls.at(-1).preset, "vertical");
+    assert.equal((await recover()).remaining, 0);
+    assert.ok(api.activeNative() && api.connected());
+    assert.equal(calls.filter(c => c.type === "recover").length, 2);
+    receiveHost({event: "state", active: false, count: 0, message: "창 순서 복구 실패"});
+    await api.wait();
+    assert.ok(titles.some(t => t.tabId === tab.id && t.title === "창 순서 복구 실패"));
+    assert.equal(api.connected(), false);
+  });
+  console.log("PASS BG-06/10 manual state, owner failure notice, preset and active/idle recovery lifetime");
+  const audioSession = {};
+  await withWorkerFixture(async ({api, chrome, events, messages, tab, win}) => {
+    const tabs = [tab, {...tab, id: 8, windowId: 3}, {...tab, id: 9, windowId: 4, incognito: true}];
+    const windows = [win, {...win, id: 3, left: 0}, {...win, id: 4, incognito: true}];
+    for (const t of tabs) {
+      t.mutedInfo = {muted: t.id === 7};
+      await api.popupStore.save({tabId: t.id, popup: t.windowId, incognito: t.incognito, created: t.id}, false);
+    }
+    chrome.tabs.get = async id => structuredClone(tabs.find(t => t.id === id));
+    chrome.tabs.update = async (id, {muted}) => { tabs.find(t => t.id === id).mutedInfo = {muted}; };
+    chrome.windows.getAll = async () => windows.map((w, i) => ({...w, tabs: [tabs[i]]}));
+    chrome.windows.get = async id => ({...windows.find(w => w.id === id)});
+    chrome.scripting.executeScript = async () => [{result: {left: -1920, top: 0, width: 1920, height: 1080}}];
+    messages.length = 0;
+    await api.perform("soloAudio", 7);
+    assert.deepEqual(tabs.map(t => t.mutedInfo.muted), [false, true, false]);
+    assert.deepEqual(messages.filter(m => m.method === "config").map(m => [m.id, m.soloAudio]), [[7, true], [8, false]]);
+    assert.equal((await api.perform("status", 9)).soloTabId, null);
+    for (const muted of [false, true]) {
+      tabs[1].mutedInfo = {muted, reason: "user"};
+      events.update(8, {mutedInfo: tabs[1].mutedInfo});
+    }
+    await api.wait();
+    assert.equal(audioSession["solo-regular"].entries[8].manual, true);
+    await api.perform("soloAudio", 7);
+    assert.deepEqual(tabs.map(t => t.mutedInfo.muted), [true, true, false]);
+    assert.equal(audioSession["solo-regular"], undefined);
+    const outside = {...windows[1]};
+    const placed = await api.perform("tile", 7, undefined, undefined, undefined, false, undefined, "preset-current");
+    assert.match(placed.message, /1개 중 1개/);
+    assert.deepEqual(windows[1], outside);
+    assert.equal(placed.openCount, 2);
+    assert.equal((await api.perform("status", 9)).canUndoLayout, false);
+    await api.perform("soloAudio", 8);
+    await events.remove(8);
+    assert.equal(audioSession["solo-regular"], undefined);
+  }, {session: audioSession});
+  console.log("PASS solo/manual mute, current-monitor placement, owner removal and undo are isolated by mode");
+  const origin = "https://video.test/*", token = "survivor";
+  const session = {["frameon-grant-" + token]: {token, origin, expiresAt: Date.now() + 120000}};
+  await withWorkerFixture(async ({events}) => {
+    await events.revoke({origins: [origin]});
+  }, {session, popup: false});
+  await withWorkerFixture(async ({events, grants, scripts, removed, advance}) => {
+    grants.add(origin);
+    await receive(events, {action: "grantFailed", origin, grantToken: token, newlyGranted: true});
+    await advance(500);
+    assert.deepEqual([removed.length, scripts.size], [0, 1]);
+    assert.equal(Object.keys(session).some(name => name.startsWith("frameon-")), false);
+  }, {session, popup: false});
+  console.log("PASS BG-03 a removal during a pending approval survives service worker replacement");
+}
+
+async function exerciseV2Chrome() {
+  const context = await chromium.launchPersistentContext("", {
+    channel: "chrome", headless: true, viewport: null, ignoreDefaultArgs: ["--disable-extensions"],
+    args: ["--enable-unsafe-extension-debugging", "--screen-info={1600x900}"]
+  });
+  context.setDefaultTimeout(6000);
+  try {
+    const {id, worker} = await require("./player.cjs")(context, ["www.youtube.com"]);
+    const url = "chrome-extension://" + id + "/popup.html";
+    await worker.evaluate(() => {
+      const native = globalThis.nativeV2 = {calls: [], active: false};
+      chrome.runtime.connectNative = () => {
+        let receive;
+        return {
+          onDisconnect: {addListener() {}}, onMessage: {addListener(fn) { receive = fn; }},
+          postMessage(msg) {
+            native.calls.push(msg);
+            if (msg.type === "apply") native.active = true;
+            if (msg.type === "restore") native.active = false;
+            receive({id: msg.id, ok: true, active: native.active, count: native.active ? 3 : 0,
+              version: "2.0.0", recovered: 2, remaining: 0});
+          }, disconnect() {}
+        };
+      };
+    });
+    await context.route("https://www.youtube.com/**", route => route.fulfill({
+      contentType: "text/html", body: '<div id="movie_player"><video controls></video></div><aside>chat</aside>'
+    }));
+    const ids = [];
+    for (const name of "ABC") {
+      const page = await context.newPage();
+      await page.goto("https://www.youtube.com/watch?v=" + name);
+      ids.push(await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, page.url()));
+    }
+    for (const phase of ["before", "after"]) {
+      const outcome = await worker.evaluate(async ({ids: [id, next], phase}) => {
+        const {index, windowId} = await chrome.tabs.get(id);
+        const other = await chrome.windows.create({type: "normal", url: ["about:blank", "about:blank", "about:blank"]});
+        const update = chrome.tabs.update;
+        const manual = () => chrome.tabs.move(id, {windowId: other.id, index: -1});
+        try {
+          await update(id, {pinned: true});
+          await update(next, {pinned: true});
+          await chrome.tabs.move(id, {index: 0});
+          await enqueue(() => perform("toggle", id));
+          chrome.tabs.update = async (target, options) => {
+            if (target !== id || !options.pinned) return update(target, options);
+            if (phase === "before") await manual();
+            const written = await update(target, options);
+            if (phase === "after") await manual();
+            return written;
+          };
+          await enqueue(() => perform("restore", id));
+          const actual = await chrome.tabs.get(id);
+          return [actual.windowId === other.id, actual.index, actual.pinned, !!await record(id)];
+        } finally {
+          chrome.tabs.update = update;
+          await update(next, {pinned: false});
+          await update(id, {pinned: false});
+          await chrome.tabs.move(id, {windowId, index});
+          await chrome.windows.remove(other.id);
+        }
+      }, {ids, phase});
+      assert.deepEqual(outcome, [true, 3, false, false], phase);
+    }
+    console.log("PASS BG-02 a manual cross-window drag immediately before or after pin wins");
+    const op = (action, tabId = ids[0], mode) => worker.evaluate(([a, id, mode]) =>
+      enqueue(() => perform(a, id, undefined, undefined, undefined, false, undefined, mode)), [action, tabId, mode]);
+    for (const tabId of ids) await op("toggle", tabId);
+    const bounds = () => worker.evaluate(ids => Promise.all(ids.map(async id =>
+      windowBounds(await chrome.windows.get((await record(id)).popup)))), ids);
+    const toolbar = await context.newPage();
+    await toolbar.setViewportSize({width: 288, height: 600});
+    await toolbar.addInitScript(id => {
+      chrome.tabs.getCurrent = async () => undefined;
+      chrome.tabs.query = async () => [{id}];
+    }, ids[0]);
+    await toolbar.goto(url);
+    await toolbar.locator("#solo-audio:enabled").waitFor();
+    const overflow = page => page.evaluate(() => ({
+      page: document.documentElement.scrollWidth - innerWidth,
+      controls: [...document.querySelectorAll("button,select,main,section,output,dd")]
+        .filter(node => node.clientWidth && node.scrollWidth > node.clientWidth + 1)
+        .map(node => node.id || node.className || node.tagName)
+    }));
+    assert.deepEqual(await overflow(toolbar), {page: 0, controls: []});
+    await toolbar.locator("#layout-preset").selectOption("focus3");
+    await toolbar.waitForFunction(() => loadedPreset === "focus3");
+    await toolbar.locator("#apply-preset").click();
+    await toolbar.locator("#undo-layout:enabled").waitFor();
+    const arranged = await bounds();
+    assert.deepEqual(arranged.map(w => [w.width, w.height]), [[1040, 900], [560, 450], [560, 450]]);
+    await toolbar.locator("#swap-cell").click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.deepEqual(await bounds(), [arranged[1], arranged[0], arranged[2]]);
+    await toolbar.locator("#undo-layout").click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.deepEqual(await bounds(), arranged);
+    assert.equal(await toolbar.locator("#undo-layout").isDisabled(), true);
+    const portrait = await worker.evaluate(() => gridCells({left: -1000, top: -100, width: 1000, height: 1600}, {mode: "focus3"}, 3));
+    assert.deepEqual(portrait, [
+      {left: -1000, top: -100, width: 1000, height: 1040},
+      {left: -1000, top: 940, width: 500, height: 560},
+      {left: -500, top: 940, width: 500, height: 560}
+    ]);
+    for (const n of [1, 2, 4, 5]) {
+      assert.equal(await worker.evaluate(n => gridCells({left: 0, top: 0, width: 800, height: 600}, {mode: "focus3"}, n).length, n), n);
+    }
+    console.log("PASS 288px toolbar fits, focus3 matches both orientations and ordinary swap undoes once");
+    await op("swapCell");
+    const manual = await worker.evaluate(async id => windowBounds(await chrome.windows.update((await record(id)).popup,
+      {left: 51, top: 63, width: 560, height: 390})), ids[1]);
+    await op("undoLayout");
+    assert.deepEqual((await bounds())[1], manual);
+    const beforeFailure = await bounds();
+    const failed = await worker.evaluate(async ([a, b]) => {
+      const update = chrome.windows.update;
+      const second = (await record(b)).popup;
+      chrome.windows.update = async (id, patch) => {
+        if (id === second) throw Error("blocked");
+        return update(id, patch);
+      };
+      try { return await enqueue(() => perform("swapCell", a)).catch(e => e.message); }
+      finally { chrome.windows.update = update; }
+    }, ids);
+    assert.match(failed, /교환하지 못/);
+    assert.deepEqual(await bounds(), beforeFailure);
+    console.log("PASS ordinary swap failure rolls back the first window and undo skips a manual move");
+    const muted = () => worker.evaluate(ids => Promise.all(ids.map(async id => (await chrome.tabs.get(id)).mutedInfo.muted)), ids);
+    await worker.evaluate(id => chrome.tabs.update(id, {muted: true}), ids[0]);
+    await toolbar.locator("#solo-audio").click();
+    await toolbar.getByText("소리 복원", {exact: true}).waitFor();
+    assert.deepEqual(await muted(), [false, true, true]);
+    assert.equal((await op("status", ids[1])).soloTabId, ids[0]);
+    await worker.evaluate(id => chrome.tabs.update(id, {muted: false}), ids[1]);
+    await toolbar.locator("#solo-audio").click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.deepEqual(await muted(), [true, false, false]);
+    await toolbar.locator("#reselect").click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.match(await toolbar.locator("#status").textContent(), /본영상/);
+    await toolbar.locator("#bg-bypass").click();
+    await toolbar.getByText("이 창 절전 복원", {exact: true}).waitFor();
+    assert.equal((await op("status")).bgBypass, true);
+    assert.equal((await op("toggleBgBypass")).bgBypass, false);
+    console.log("PASS solo audio restores prior mute states and reselect/bypass reach a real player");
+    await op("tile", ids[0], "borderless");
+    await op("swapCell");
+    const commands = await worker.evaluate(() => nativeV2.calls);
+    const apply = commands.findLast(c => c.type === "apply");
+    assert.equal(apply.preset, "focus3");
+    assert.equal(commands.at(-1).type, "swap");
+    assert.equal(commands.at(-1).fromToken, apply.tokens[0]);
+    await op("tile", ids[0], "borderless");
+    console.log("PASS frameless swap uses the active session token and saved preset");
+    await toolbar.close();
+    for (const tabId of ids) await op("restore", tabId);
+    await exerciseV2Manager(context, worker, url);
+  } finally {
+    await context.close();
+  }
+}
+
+async function exerciseV2Manager(context, worker, url) {
+  await worker.evaluate(async () => {
+    const saved = Array.from({length: 500}, (_, i) => "https://s" + String(i).padStart(3, "0") + ".test/*");
+    await saveSites(new Set(saved));
+  });
+  const manager = await context.newPage();
+  await manager.addInitScript(() => {
+    const read = chrome.storage.local.get.bind(chrome.storage.local);
+    chrome.storage.local.get = async keys => {
+      const value = await read(keys);
+      if (keys?.["suspend-background"] === true) await new Promise(resolve => { window.releaseSettings = resolve; });
+      return value;
+    };
+  });
+  await manager.goto(url + "?view=manage");
+  await manager.locator("#add-input:enabled").waitFor();
+  await manager.waitForFunction(() => !!window.releaseSettings);
+  await worker.evaluate(() => chrome.storage.local.set({"suspend-background": false, "layout-preset": "horizontal"}));
+  await manager.waitForFunction(() => loadedPreset === "horizontal");
+  await manager.evaluate(() => releaseSettings());
+  await manager.locator("#suspend-background:enabled").waitFor();
+  assert.equal(await manager.locator("#suspend-background").isChecked(), false);
+  assert.equal(await manager.locator("#default-preset").inputValue(), "horizontal");
+  assert.equal(await manager.evaluate(async () => {
+    await chrome.runtime.sendMessage({action: "openManage"});
+    return (await chrome.tabs.query({})).filter(t => t.url?.startsWith(chrome.runtime.getURL("popup.html"))).length;
+  }), 1);
+  assert.match(await manager.locator("#helper-status").textContent(), /연결됨/);
+  await manager.locator("#recover-windows").click();
+  await manager.locator("#recovery-status").filter({hasText: "복구 2개"}).waitFor();
+  assert.match(await manager.locator("#bandwidth-total").textContent(), /32Mbps/);
+  let requests = 0;
+  manager.on("request", () => requests++);
+  await manager.locator("#stream-rate").fill("30");
+  assert.match(await manager.locator("#bandwidth-total").textContent(), /120Mbps.*초과/);
+  assert.equal(requests, 0);
+  for (const width of [288, 320, 400, 520, 521, 680, 800]) {
+    await manager.setViewportSize({width, height: 600});
+    assert.deepEqual(await manager.evaluate(() => [document.documentElement.scrollWidth - innerWidth,
+      ...["#manage", "#helper", "#bandwidth", "#site-list"].map(s => {
+        const el = document.querySelector(s);
+        return el.scrollWidth - el.clientWidth;
+      })]), [0, 0, 0, 0, 0], String(width));
+  }
+  console.log("PASS UI-03/05 manager alias, raced settings, diagnostics, offline bitrate and 288–800px overflow");
+  await manager.setViewportSize({width: 400, height: 480});
+  await manager.locator("#add-input").fill("chrome://settings");
+  await manager.keyboard.press("Enter");
+  for (let i = 0; i < 16; i++) {
+    await manager.keyboard.press("Tab");
+    assert.equal(await manager.evaluate(() => {
+      const focus = document.activeElement, rect = focus.getBoundingClientRect();
+      return rect.bottom <= document.querySelector("#status").getBoundingClientRect().top &&
+        document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === focus;
+    }), true, "focus step " + i);
+  }
+  const reused = await manager.evaluate(() => {
+    const rows = [...list.children];
+    rows[14].querySelector(".edit").click();
+    const before = rows.filter(r => r.isConnected).length;
+    list.querySelector(".cancel").click();
+    return [rows.length, before, rows.filter(r => r.isConnected).length];
+  });
+  assert.deepEqual(reused, [501, 500, 500]);
+  for (const key of ["Enter", "click"]) {
+    const row = manager.locator("#site-list li").nth(14);
+    await row.locator(".edit").click();
+    const input = row.locator("input");
+    const value = "https://s014" + key.toLowerCase() + ".test";
+    await input.fill(value);
+    if (key === "Enter") await input.press("Enter");
+    else await row.locator(".save").click();
+    await manager.waitForFunction(value => document.activeElement.getAttribute("aria-label") === value + " 수정", value);
+  }
+  console.log("PASS UI-01/02 OPT-05 status never covers focus, edit reuses 500 neighbors and restores keyboard focus");
+  assert.deepEqual(await manager.evaluate(async () => {
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    let reads = 0, active = 0, peak = 0;
+    chrome.runtime.sendMessage = async msg => {
+      if (msg.action !== "siteStatus") return original(msg);
+      reads++;
+      peak = Math.max(++active, peak);
+      try { return await original(msg); }
+      finally { active--; }
+    };
+    await Promise.all([refreshManagement(), refreshManagement(), refreshManagement()]);
+    return [reads, peak];
+  }), [1, 1]);
+  await manager.evaluate(async () => {
+    chrome.runtime.sendMessage = async () => { throw Error("Could not establish connection. Receiving end does not exist."); };
+    await refreshManagement();
+  });
+  assert.match(await manager.locator("#status").textContent(), /연결할 수 없/);
+  assert.equal(await manager.locator("#retry-load").isVisible(), true);
+  assert.match(await manager.evaluate(() => describeError(Error("The message port closed before a response was received."))), /결과를 확인/);
+  console.log("PASS UI-04 OPT-04 local messaging errors are actionable and concurrent management reads coalesce");
+}
+
 async function run() {
+  await exerciseV2Worker();
+  await exerciseV2Chrome();
   for (const test of [earlyGrant, grantGeneration, promptWindows]) await withWorkerFixture(test, {popup: false});
   for (const test of [coldReplacement, failedFit, pendingNative, failedNativeRestore]) await withWorkerFixture(test);
   await exerciseHelperCache();

@@ -41,7 +41,9 @@ async function exerciseSessionEdges() {
   });
   try {
     context.setDefaultTimeout(5000);
-    const {worker} = await loadPlatforms(context, ["custom.example", "www.youtube.com"]);
+    const {worker, id: extensionId} = await loadPlatforms(context, ["custom.example", "www.youtube.com",
+      "chzzk.naver.com", "play.sooplive.com", "www.twitch.tv", "player.twitch.tv", "clips.twitch.tv"]);
+    await exercisePlayerTools(context, worker, extensionId);
     for (const scenario of [backgroundRoundTrip, shadowBackground, backgroundNavigation, measureBackground,
       shorthandCache, visibilityAndCopies, layoutRoundTrip, audioCandidate, pendingChat, narrowBar]) {
       const page = await context.newPage();
@@ -67,6 +69,417 @@ async function exerciseSessionEdges() {
     await context.close();
   }
 }
+// Exercise the registered content script directly in a real isolated world.
+// No service worker mock is needed for incoming player commands.
+async function exercisePlayerTools(context, worker, extensionId) {
+  const base = '<main><article class="video-js"><video width="420" height="240"></video>' +
+    '<button id="play">Play</button></article></main><aside>chat</aside>';
+  async function fixture(route, html, test) {
+    const page = await context.newPage();
+    try {
+      const cdp = await context.newCDPSession(page);
+      let contextId;
+      cdp.on("Runtime.executionContextCreated", ({context: world}) => {
+        if (world.origin === "chrome-extension://" + extensionId || world.name === extensionId) contextId ??= world.id;
+      });
+      await cdp.send("Runtime.enable");
+      const url = "https://" + route;
+      await page.route("**/*", r => r.fulfill({contentType: "text/html",
+        body: '<!doctype html><meta charset="utf-8"><body>' + html}));
+      await page.goto(url);
+      const tabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, url);
+      const send = message => worker.evaluate(({tabId, message}) =>
+        chrome.tabs.sendMessage(tabId, message, {frameId: 0}), {tabId, message});
+      const player = (method, options) => send({action: "player", method, ...options});
+      const evaluate = async expression => {
+        const result = await cdp.send("Runtime.evaluate", {contextId, expression, returnByValue: true, awaitPromise: true});
+        assert.ok(!result.exceptionDetails, result.exceptionDetails?.exception?.description);
+        return result.result.value;
+      };
+      await test({page, player, send, evaluate});
+      assert.equal((await player("stop")).ok, true);
+    } finally {
+      await page.close();
+    }
+  }
+  for (const [route, attr] of [
+    ["www.youtube.com/watch?v=A", 'id="movie_player"'], ["chzzk.naver.com/live/a", 'class="pzp"'],
+    ["www.twitch.tv/abc", 'class="video-player"'], ["play.sooplive.com/abc/123", 'id="player"'],
+    ["custom.example/portal", 'class="video-js"']
+  ]) {
+    await fixture(route, base.replace('class="video-js"', attr), async ({page, player}) => {
+      assert.ok((await player("open")).ok);
+      for (const dialog of [true, false]) {
+        await page.evaluate(dialog => {
+          const el = document.body.appendChild(document.createElement(dialog ? "dialog" : "div"));
+          el.id = "portal";
+          el.innerHTML = '<button id="quality">1080p</button>';
+          el.firstChild.onclick = () => { el.dataset.hit = "yes"; };
+          if (dialog) el.showModal();
+          else { el.popover = "manual"; el.showPopover(); }
+        }, dialog);
+        await page.locator("#quality").click();
+        assert.equal(await page.locator("#portal").getAttribute("data-hit"), "yes", route);
+        await page.locator("#portal").evaluate(el => el.remove());
+      }
+      if (route.startsWith("chzzk")) {
+        for (const cls of ["hide-fullscreen-button-toggle", "open_fullscreen_button_settings"]) {
+          await page.locator("#play").evaluate((el, cls) => {
+            el.className = cls;
+            el.style.cssText = "position:absolute;top:130px;left:10px";
+            el.onclick = () => { el.dataset.hit = cls; };
+          }, cls);
+          await page.locator("#play").click();
+          assert.equal(await page.locator("#play").getAttribute("data-hit"), cls);
+          assert.equal(await page.locator("article:popover-open").count(), 1);
+        }
+        console.log("PASS B12 CHZZK fullscreen setting buttons keep their original actions");
+      }
+    });
+  }
+  console.log("PASS B01 all 10 dialog and popover controls receive trusted clicks with suspension enabled");
+
+  await fixture("custom.example/portals", base + '<section></section><iframe srcdoc="<dialog><button>OK</button></dialog>"></iframe>',
+    async ({page, player}) => {
+      await page.evaluate(() => {
+        document.querySelector("aside").attachShadow({mode: "open"}).innerHTML = "<dialog><button>OK</button></dialog>";
+        document.querySelector("section").innerHTML = "<div popover=manual><button>Quality</button></div>";
+      });
+      assert.ok((await player("open")).ok);
+      for (const selector of ["aside", "section"]) {
+        const owner = page.locator(selector);
+        assert.equal(await owner.evaluate(el => el.style.contentVisibility), "hidden");
+        const popup = owner.locator("dialog, [popover]");
+        await popup.evaluate(el => el.localName === "dialog" ? el.showModal() : el.showPopover());
+        await owner.locator("button").click();
+        assert.equal(await owner.evaluate(el => el.style.contentVisibility), "");
+        await popup.evaluate(el => el.localName === "dialog" ? el.close() : el.hidePopover());
+        await page.waitForFunction(s => document.querySelector(s).style.contentVisibility === "hidden", selector);
+      }
+      console.log("PASS B01 existing shadow and light portal ancestors resume on open and suspend on close");
+    });
+
+  await fixture("custom.example/resize", base, async ({page, player}) => {
+    for (const target of ["article", "video", "iframe"]) {
+      await page.setViewportSize({width: 840, height: 520});
+      await page.evaluate(({target, base}) => {
+        document.body.innerHTML = '<style>@media(max-width:550px){' + target + '{visibility:hidden!important}}</style>' +
+          (target === "iframe" ? '<iframe srcdoc="<article class=video-js><video></video></article>"></iframe>' : base);
+      }, {target, base});
+      if (target === "iframe") await page.frameLocator("iframe").locator("video").waitFor({state: "attached"});
+      assert.ok((await player("open")).ok);
+      const active = page.locator("article:popover-open, iframe:popover-open");
+      await active.waitFor();
+      await page.setViewportSize({width: 500, height: 400});
+      await active.waitFor({state: "detached"});
+      await page.setViewportSize({width: 840, height: 520});
+      await active.waitFor();
+      if (target === "iframe") {
+        const frame = page.frameLocator("iframe");
+        await frame.locator("body").evaluate(el => {
+          el.insertAdjacentHTML("beforeend", "<section><dialog><button>OK</button></dialog></section>");
+        });
+        await frame.locator("dialog").evaluate(el => el.showModal());
+        await frame.locator("button").click();
+        await frame.locator("dialog").evaluate(el => el.close());
+      }
+      await player("stop");
+    }
+    await page.evaluate(base => {
+      document.body.innerHTML = base + '<style>.gone{visibility:hidden;transition:visibility 0s linear .35s}</style>';
+    }, base);
+    assert.ok((await player("open")).ok);
+    await page.locator("video").evaluate(el => el.classList.add("gone"));
+    await page.locator("article:popover-open").waitFor({state: "detached"});
+    await page.locator("video").evaluate(el => el.classList.remove("gone"));
+    await page.locator("article:popover-open").waitFor();
+    await page.waitForTimeout(300);
+    await page.evaluate(() => document.styleSheets[0].insertRule("video{visibility:hidden!important}", 0));
+    await page.locator("article:popover-open").waitFor({state: "detached"});
+    await page.evaluate(() => document.styleSheets[0].deleteRule(0));
+    await page.locator("article:popover-open").waitFor();
+    console.log("PASS B02 resize and delayed CSS transition release invisible video, player and enclosing frame and reselect");
+  });
+
+  await fixture("custom.example/styles", base, async ({page, player, evaluate}) => {
+    await page.evaluate(() => {
+      document.querySelector("aside").style.cssText = "display:grid; margin:var(--old,7px)";
+      document.querySelector("article").style.color = "teal";
+      document.body.appendChild(document.createElement("section")).attachShadow({mode: "open"});
+    });
+    assert.ok((await player("open")).ok);
+    await page.evaluate(() => {
+      for (const el of document.querySelectorAll("article, aside")) {
+        el.style.setProperty("gap", "var(--g, 8px 13px)", "important");
+        el.style.font = "var(--f, 17px serif)";
+        el.style.marginInline = "var(--space, 12px)";
+        el.style.padding = "var(--p, 4px 5px)";
+      }
+      const aside = document.querySelector("aside");
+      aside.style.setProperty("content-visibility", "auto", "important");
+    });
+    await page.waitForFunction(() => document.querySelector("article").style.padding === "0px" &&
+      document.querySelector("aside").style.contentVisibility === "hidden");
+    await player("config", {suspend: false});
+    assert.deepEqual(await page.locator("aside").evaluate(el => [el.style.contentVisibility,
+      el.style.getPropertyPriority("content-visibility")]), ["auto", "important"]);
+    await player("stop");
+    for (const selector of ["article", "aside"]) {
+      assert.deepEqual(await page.locator(selector).evaluate(el => [el.style.gap, el.style.getPropertyPriority("gap"),
+        el.style.font, el.style.marginInline, el.style.padding]),
+        ["var(--g, 8px 13px)", "important", "var(--f, 17px serif)", "var(--space, 12px)", "var(--p, 4px 5px)"]);
+    }
+    console.log("PASS B03 owned and unowned variable shorthands survive repair and suspension");
+    await player("open");
+    await page.evaluate(() => {
+      const el = document.querySelector("aside");
+      window.copy = el.cloneNode(true);
+      document.querySelector("section").shadowRoot.append(el.cloneNode(true));
+      el.remove();
+    });
+    // Advance the content script past the former two-second retention window.
+    await evaluate("performance.now = () => Performance.prototype.now.call(performance) + 3000; 0");
+    await player("probe");
+    await page.evaluate(() => document.querySelector("main").append(copy));
+    await page.waitForFunction(() => window.copy.style.contentVisibility === "hidden");
+    await player("stop");
+    assert.deepEqual(await page.locator("aside").evaluateAll(nodes => nodes.map(el => [
+      el.style.contentVisibility, el.getAttributeNames().some(name => name.startsWith("data-broadcast-layout-"))])),
+      [["auto", false], ["auto", false]]);
+    await player("open");
+    assert.deepEqual(await evaluate(`(() => {
+      const host = document.createElement("section");
+      const copy = document.querySelector("main aside").cloneNode(true);
+      host.attachShadow({mode:"open"}).append(copy);
+      document.body.append(host);
+      broadcastPlayer.stop();
+      return [copy.style.contentVisibility, copy.getAttributeNames().some(k=>k.startsWith("data-broadcast-layout-"))];
+    })()`), ["auto", false]);
+    console.log("PASS B04 B05 delayed active-session, external shadow and same-task clones recover original visibility");
+  });
+
+  await fixture("custom.example/workload", base, async ({page, player, evaluate}) => {
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML("beforeend", '<section style="position:relative;margin:5px 10px;color:red;font:12px serif"></section>'.repeat(1000));
+    });
+    await evaluate(`(() => {
+      const get = CSSStyleDeclaration.prototype.getPropertyValue;
+      const query = Document.prototype.querySelectorAll;
+      const walk = document.createTreeWalker, set = Map.prototype.set;
+      globalThis.counters = {reads:0, stars:0, sheets:0, walks:0, backgroundDeclarations:0};
+      globalThis.bgMaps = new Set();
+      CSSStyleDeclaration.prototype.getPropertyValue = function(name) {
+        if (name === "content-visibility") counters.reads++;
+        return get.call(this, name);
+      };
+      Document.prototype.querySelectorAll = function(selector) {
+        if (selector === "*") counters.stars++;
+        if (selector.startsWith("style,link")) counters.sheets++;
+        return query.call(this, selector);
+      };
+      document.createTreeWalker = function(...args) { counters.walks++; return walk.apply(this, args); };
+      Map.prototype.set = function(k,v) {
+        if (k?.localName === "section" && v && typeof v === "object") {
+          if ("hadStyle" in v) bgMaps.add(this);
+          if ("props" in v) counters.backgroundDeclarations++;
+        }
+        return set.call(this,k,v);
+      };
+    })()`);
+    await player("open");
+    assert.deepEqual(await evaluate("[counters.backgroundDeclarations, ...Array.from(bgMaps,m=>m.size)]"), [0, 1001]);
+    await evaluate("counters.reads = counters.walks = counters.stars = counters.sheets = 0");
+    await page.evaluate(async () => {
+      let old;
+      for (let i = 0; i < 80; i++) {
+        const node = document.createElement("div");
+        node.innerHTML = "<span>chat</span><span>badge</span>";
+        if (old) old.replaceWith(node);
+        else document.body.append(node);
+        old = node;
+        await Promise.resolve();
+      }
+      old.remove();
+      for (let i = 0; i < 10; i++) {
+        const sheet = document.createElement("style");
+        sheet.textContent = ".badge{color:red}";
+        document.head.append(sheet);
+        await Promise.resolve();
+        sheet.remove();
+      }
+    });
+    const costs = await evaluate("({...counters})");
+    assert.ok(costs.reads >= 80 && costs.reads <= 320, JSON.stringify(costs));
+    assert.deepEqual([costs.walks, costs.stars, costs.sheets], [80, 0, 0]);
+    await player("stop");
+    assert.deepEqual(await evaluate("Array.from(bgMaps,m=>m.size)"), [0]);
+    console.log("PASS OPT-1/2/3 1000 siblings use lightweight records and 80 replacements cost", costs.reads,
+      "visibility reads, one walk per branch and zero document sheet queries");
+  });
+
+  for (const [route, target, targetId] of [
+    ["www.twitch.tv/videos/111", "/videos/222", "222"],
+    ["player.twitch.tv/?channel=first", "/?channel=second", "second"],
+    ["clips.twitch.tv/embed?clip=first", "/embed?clip=second", "second"]
+  ]) {
+    await fixture(route, '<main><article class="video-player"><video></video></article></main><aside></aside>',
+      async ({page, player}) => {
+        await player("open");
+        await page.evaluate(url => {
+          history.pushState({}, "", url);
+          document.querySelector("main").replaceChildren();
+          document.querySelector("aside").innerHTML = '<article class="video-player" data-video-id="AD"><video></video></article>';
+        }, target);
+        await page.waitForTimeout(260);
+        assert.equal(await page.locator("aside :popover-open").count(), 0);
+        await page.locator("main").evaluate((main, id) => {
+          main.innerHTML = '<article class="video-player" data-video-id="' + id + '"><video></video></article>';
+        }, targetId);
+        await page.locator("main article:popover-open").waitFor();
+      });
+  }
+  console.log("PASS B06 Twitch VOD, channel and clip transitions do not commit a conflicting preview");
+  for (const mode of ["target", "button", "label", "slot"]) {
+    const route = mode === "target" ? "www.twitch.tv/test" : "custom.example/" + mode;
+    await fixture(route, '<article><video></video><button></button></article>', async ({page, player}) => {
+      assert.ok((await player("start")).ok);
+      assert.equal(await page.locator("article:popover-open").count(), 0);
+      await page.locator("article").evaluate((el, type) => {
+        if (type === "target") el.setAttribute("data-a-target", "video-player");
+        if (type === "label") el.querySelector("button").setAttribute("aria-label", "Fullscreen");
+        if (type === "button") el.insertAdjacentHTML("beforeend", "<button title='Full screen'>F</button>");
+        if (type === "slot") el.attachShadow({mode: "open"}).innerHTML = "<slot></slot><button title='Full screen'>F</button>";
+      }, mode);
+      await page.locator("article:popover-open").waitFor();
+    });
+  }
+  console.log("PASS B07 late Twitch identity, custom labels, control insertion and slotted hosts trigger discovery");
+
+  await fixture("custom.example/tools", base, async ({page, player, send, evaluate}) => {
+    assert.deepEqual(await send({action: "reselect"}), {ok: false, message: "영상 창이 열려 있지 않습니다."});
+    await player("open", {soloAudio: true, helper: true, borderless: true, fullscreen: true});
+    await evaluate(`globalThis.panelHost = document.querySelector("body > div[popover]");
+      globalThis.barRoot = chrome.dom.openOrClosedShadowRoot(panelHost);
+      globalThis.control = action => barRoot.querySelector('[data-action="' + action + '"]');
+      globalThis.sent = [];
+      chrome.runtime.sendMessage = async message => {
+        sent.push(message);
+        if (message.action === "soloAudio") return {ok:true, soloAudio:false};
+        return {ok:false, message:"배치할 모니터의 영상 창에서 배치 단축키를 다시 누르세요."};
+      }; 0`);
+    const click = async name => {
+      const point = await evaluate(`(() => {
+        const button = control("${name}"), r = button.getBoundingClientRect();
+        const x = r.left + r.width/2, y = r.top + r.height/2;
+        return [x,y,barRoot.elementFromPoint(x,y) === button];
+      })()`);
+      assert.ok(point[2], name);
+      await page.mouse.click(point[0], point[1]);
+    };
+    await player("config", {hideHint: false});
+    await page.mouse.move(20, 10);
+    assert.deepEqual(await evaluate('["textContent","ariaLabel"].map(k=>control("soloAudio")[k]).concat(control("soloAudio").dataset.active)'),
+      ["소리 복원", "이전 음소거 복원", "true"]);
+    for (const width of [260, 279, 280, 329, 330, 361, 380, 381, 440, 441, 500]) {
+      await page.setViewportSize({width, height: 300});
+      const fits = await evaluate(`(() => {
+        const bar = barRoot.querySelector("[role=group]"), first = control("soloAudio").getBoundingClientRect();
+        return bar.scrollWidth <= bar.clientWidth && [...bar.querySelectorAll("button")].every(b => {
+          const r = b.getBoundingClientRect();
+          return r.left >= 0 && r.right <= innerWidth && r.y === first.y;
+        });
+      })()`);
+      assert.ok(fits, "longest labels at " + width);
+    }
+    await click("soloAudio");
+    assert.deepEqual(await evaluate('[sent,control("soloAudio").textContent,control("soloAudio").ariaLabel,!!barRoot.activeElement]'),
+      [[{action: "soloAudio"}], "소리", "이 창만 듣기", false]);
+    assert.equal(await evaluate('control("more").getAttribute("aria-expanded")'), "false");
+    await click("more");
+    assert.equal(await evaluate('control("more").getAttribute("aria-expanded")'), "true");
+    await click("swapCell");
+    assert.deepEqual(await evaluate("sent.at(-1)"), {action: "swapCell"});
+    assert.equal(await evaluate('barRoot.querySelector("[role=status]").hasAttribute("data-error")'), true);
+    console.log("PASS soloAudio partial config, longest labels, trusted clicks, tool expansion and swapCell errors");
+    for (const width of [260, 280, 330, 361]) {
+      await page.setViewportSize({width, height: 300});
+      await page.mouse.move(25, 10);
+      const y = await evaluate("panelHost.getBoundingClientRect().bottom - 1");
+      assert.ok(y > 64);
+      await page.mouse.move(25, y);
+      assert.ok(await evaluate('panelHost.matches(":popover-open")'));
+      await click("toggleBgBypass");
+      assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "");
+      assert.equal(await evaluate('control("toggleBgBypass").textContent'), "이 창 절전 켜기");
+      assert.deepEqual(await send({action:"toggleBgBypass"}), {ok: true, bgBypass: false});
+      assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "hidden");
+    }
+    await click("reselect");
+    assert.equal(await evaluate('barRoot.querySelector("[role=status]").textContent'), "선택할 수 있는 영상이 하나입니다.");
+    assert.equal(await evaluate("sent.length"), 2);
+    await page.mouse.move(20, 260);
+    assert.deepEqual(await evaluate('[panelHost.inert, control("more").getAttribute("aria-expanded")]'), [true, "false"]);
+    console.log("PASS B09 expanded tools and errors stay clickable through actual panel bottom and fold on exit");
+    await page.mouse.move(10, 12);
+    await page.locator("#play").focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await evaluate("barRoot.activeElement?.dataset.action"), "soloAudio");
+    await page.mouse.move(20, 160);
+    await page.keyboard.press("Space");
+    assert.deepEqual(await evaluate('[barRoot.activeElement?.dataset.action,sent.length]'), ["soloAudio", 3]);
+    await page.locator("#play").focus();
+    assert.equal(await evaluate("panelHost.inert"), true);
+    console.log("PASS B10 keyboard focus survives pointer exit until focus leaves the panel");
+    await page.mouse.move(30, 12);
+    await page.evaluate(() => document.documentElement.requestFullscreen());
+    await page.mouse.move(12, 10);
+    assert.equal(await evaluate('panelHost.matches(":popover-open")'), false);
+    await page.evaluate(() => document.exitFullscreen());
+    await page.mouse.move(22, 11);
+    assert.equal(await evaluate('panelHost.matches(":popover-open")'), true);
+    console.log("PASS B08 DOM fullscreen suppresses the panel until fullscreen exit");
+    await evaluate("chrome.runtime.sendMessage = () => new Promise(resolve => { globalThis.oldReply = resolve }); 0");
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await player("toggleBgBypass"), {ok:true, bgBypass:true});
+    await player("stop");
+    await player("open", {hideHint:true});
+    await evaluate('oldReply({ok:false,message:"old error"}); 0');
+    assert.equal(await page.locator("body > div[popover]:popover-open").count(), 0);
+    assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "hidden");
+    console.log("PASS B11 delayed replies and temporary suspension bypass do not cross sessions");
+  });
+  await fixture("custom.example/choose", base +
+    '<section class="video-js"><video width=160 height=90></video></section>' +
+    '<aside class="video-js" style="visibility:hidden"><video width=800 height=600></video></aside>',
+    async ({page, player, send}) => {
+      await player("open");
+      await page.locator("article:popover-open").waitFor();
+      assert.deepEqual(await send({action:"reselect"}), {ok:true, selected:true, count:2});
+      await page.locator("section:popover-open").waitFor();
+      await page.locator("article video").evaluate(async el => {
+        const canvas = document.createElement("canvas");
+        el.muted = true;
+        el.srcObject = canvas.captureStream(5);
+        canvas.getContext("2d").fillRect(0,0,20,20);
+        await el.play();
+      });
+      assert.deepEqual(await player("reselect"), {ok:true, selected:true, count:2});
+      await page.locator("article:popover-open").waitFor();
+      await page.locator("main").evaluate(el => el.insertAdjacentHTML("beforeend",
+        '<div id="third" class="video-js"><video width=100 height=60></video></div>'));
+      for (const selector of ["section", "#third", "article"]) {
+        assert.deepEqual(await player("reselect"), {ok:true, selected:true, count:3});
+        await page.locator(selector + ":popover-open").waitFor();
+      }
+      await page.evaluate(() => {
+        document.querySelector("article video").srcObject.getTracks().forEach(t=>t.stop());
+        for (const el of document.querySelectorAll("video")) el.remove();
+      });
+      assert.deepEqual(await send({action:"reselect"}), {ok:true, selected:false, count:0});
+      console.log("PASS reselect cycles eligible videos, prefers a larger playing video and reports no candidates");
+    });
+}
+
 async function backgroundRoundTrip({page, toggle, suspend}) {
   const original = "color: teal; margin-inline-start: 1px; margin: var(--gap, 4px); content-visibility:auto !important; padding: 9px";
   await page.evaluate(raw => {
@@ -388,7 +801,7 @@ async function narrowBar({page, id, worker, toggle}) {
   const layout = () => worker.evaluate(async tabId => (await chrome.scripting.executeScript({target: {tabId}, func: () => {
     const root = chrome.dom.openOrClosedShadowRoot(document.querySelector("body > div[popover]"));
     const tile = root.querySelector('[data-action="tile"]');
-    const hit = Array.from(root.querySelectorAll("button"), button => {
+    const hit = Array.from(root.querySelectorAll("[role=group]:first-of-type button"), button => {
       const r = button.getBoundingClientRect();
       return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
         root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === button;
@@ -411,7 +824,7 @@ async function narrowBar({page, id, worker, toggle}) {
         await page.evaluate(value => { document.documentElement.dir = value; }, direction);
         await page.mouse.move(20, 10);
         const result = await layout();
-        assert.deepEqual(result.hit, [true, true, true, true]);
+        assert.deepEqual(result.hit, [true, true, true, true, true, true]);
         assert.equal(result.active, active);
         assert.equal(result.text, active && width < 260 ? "해제" : text);
         assert.equal(result.aria, active ? "프레임리스 해제" : null);
@@ -558,7 +971,11 @@ async function run() {
     await unmark();
     assert.equal(await page.locator("head title").count(), 0);
     console.log("PASS shifted title marks, empty duplicates, original whitespace and absent title nodes restore exactly");
-    await evaluate("stampQueries = 0");
+    await evaluate(`stampQueries = 0;
+      globalThis.walks = 0;
+      const walk = document.createTreeWalker;
+      document.createTreeWalker = function(...args) { walks++; return walk.apply(this,args); };
+      0`);
     await evaluate(`globalThis.widthReads = 0;
       const originalRead = CSSStyleDeclaration.prototype.getPropertyValue;
       CSSStyleDeclaration.prototype.getPropertyValue = function(name) {
@@ -571,7 +988,8 @@ async function run() {
         for (let i = 0; i < 20; i++) el = el.appendChild(document.createElement("span"));
       }
     });
-    assert.equal(await evaluate("stampQueries"), 20);
+    assert.deepEqual(await evaluate("[stampQueries, walks]"), [0, 20]);
+    await evaluate("delete document.createTreeWalker");
     console.log("PASS 400 nested live chat additions inspect only 20 outer branches for copied layout stamps");
     await page.evaluate(async () => {
       const chat = document.querySelector("#chat");
@@ -822,10 +1240,10 @@ async function run() {
           rects.every((r, i) => r.left >= 0 && r.right <= innerWidth && (!i || r.left >= rects[i - 1].right)),
           rects[0].height <= rects[1].height && rects.slice(1).every(r => r.top === rects[1].top)];
       })()`);
-      assert.deepEqual(layout, [width, "Esc", "비율 맞춤", "프레임리스 해제", "전체화면 해제", "복구", true, true, true]);
+      assert.deepEqual(layout, [width, "Esc", "소리", "비율 맞춤", "프레임리스 해제", "전체화면 해제", "복구", "⋯", true, true, true]);
     }
     await page.setViewportSize(originalViewport);
-    console.log("PASS five mini bar items fit on one line from 260px through both responsive breakpoints");
+    console.log("PASS seven mini bar items fit on one line from 260px through responsive breakpoints");
 
     // Isolate the button's own response from broadcast config messages.
     await sendPlayer("config", undefined, undefined, false);
@@ -1118,7 +1536,7 @@ async function run() {
         reset.push(() => { object[key] = original; });
       }
       try {
-        for (const type of [MutationObserver, ResizeObserver]) {
+        for (const type of [MutationObserver, ResizeObserver, IntersectionObserver]) {
           trace(type.prototype, "observe", target => observers.add(target));
           trace(type.prototype, "disconnect", target => observers.delete(target));
         }

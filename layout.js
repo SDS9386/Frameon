@@ -5,6 +5,25 @@ function gridCells({left, top, width, height}, layout = {mode: "custom", rows: 2
   switch (layout.mode) {
     case "row": rows = 1; cols = count; break;
     case "column": rows = count; cols = 1; break;
+    case "focus3": {
+      if (count !== 3) return gridCells({left, top, width, height}, {mode: "auto"}, count);
+      if (width < 2 || height < 2) throw new Error("작업 영역이 너무 작습니다.");
+      const portrait = height > width;
+      const extent = portrait ? height : width;
+      const lead = Math.min(extent - 1, Math.round(extent * 0.65));
+      const main = {left, top, width, height};
+      const side = {...main};
+      if (portrait) {
+        main.height = lead;
+        side.top += lead;
+        side.height -= lead;
+      } else {
+        main.width = lead;
+        side.left += lead;
+        side.width -= lead;
+      }
+      return [main, ...gridCells(side, {mode: portrait ? "row" : "column"}, 2)];
+    }
     case "auto":
       cols = Math.min(count, Math.max(1, Math.round(Math.sqrt(count * width / height * 9 / 16))));
       rows = Math.ceil(count / cols);

@@ -3,7 +3,7 @@
   "minimum_chrome_version": "114",
   "name": "프레임온 · Frameon",
   "short_name": "프레임온",
-  "version": "1.9.6",
+  "version": "2.0.0",
   "options_page": "popup.html",
   "icons": {
     "16": "icons/frameon-16.png",
@@ -36,7 +36,7 @@
       "suggested_key": {
         "default": "Alt+Shift+G"
       },
-      "description": "영상 창 분할 배치 (프레임리스 도우미 설치 시 상단 바 ON/OFF)"
+      "description": "영상 창 분할 및 프레임리스 전환"
     }
   },
   "optional_host_permissions": [

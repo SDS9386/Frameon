@@ -1,6 +1,21 @@
 (() => {
   if (globalThis.broadcastPlayer) return;
   const platforms = globalThis.broadcastPlatforms ??= {};
+  const videoId = id => id && "video:" + id.replace(/^v(?=\d+$)/i, "");
+  const channelId = name => name && "channel:" + name.toLowerCase();
+  function navigationId(url) {
+    const clip = url.searchParams.get("clip") || url.pathname.match(/^\/[^/]+\/clip\/([^/]+)/)?.[1];
+    if (clip) return "clip:" + clip;
+    if (url.hostname === "clips.twitch.tv") {
+      const slug = url.pathname.match(/^\/(?!embed\/?$)([^/]+)\/?$/)?.[1];
+      return slug ? "clip:" + slug : null;
+    }
+    if (url.hostname === "player.twitch.tv") {
+      return videoId(url.searchParams.get("video")) || channelId(url.searchParams.get("channel"));
+    }
+    return videoId(url.pathname.match(/^\/videos\/(\d+)/)?.[1]) ||
+      channelId(url.pathname.match(/^\/([\w-]+)\/?$/)?.[1]);
+  }
   platforms.twitch = {
     id: "twitch",
     hosts: ["www.twitch.tv", "twitch.tv", "player.twitch.tv", "clips.twitch.tv"],
@@ -12,11 +27,28 @@
         : url.hostname === "clips.twitch.tv" && url.pathname.startsWith("/embed") ? ["clip"] : [];
       return url.pathname + fields.map(name => "&" + name + "=" + encodeURIComponent(url.searchParams.get(name) || "")).join("");
     },
-    navigationId(url) {
-      if (url.hostname === "player.twitch.tv" || url.hostname === "clips.twitch.tv") {
-        return url.searchParams.get("clip") || url.searchParams.get("video") || url.searchParams.get("channel");
-      }
-      return url.pathname.match(/^\/videos\/(\d+)/)?.[1];
+    navigationId,
+    discoveryAttributes: ["data-a-target"],
+    identityAttributes: ["data-channel", "data-clip-id"],
+    contentId(player, media, domId) {
+      const attr = name => media.getAttribute(name) || player.getAttribute(name);
+      const clip = attr("data-clip-id");
+      if (clip) return "clip:" + clip;
+      const channel = attr("data-channel");
+      if (channel && !domId) return channelId(channel);
+      if (!domId || /^(video|clip|channel):/.test(domId)) return domId;
+      // Numeric VOD IDs can also appear under a live channel. Unqualified
+      // slugs belong to the embedded player's current content type.
+      if (/^v?\d+$/i.test(domId)) return videoId(domId);
+      const route = navigationId(new URL(media.ownerDocument.URL));
+      if (route?.startsWith("clip:")) return "clip:" + domId;
+      return route?.startsWith("channel:") ? channelId(domId) : videoId(domId);
+    },
+    allowsIdlessPlayer(player) {
+      return !player.closest("aside, nav, [role=complementary]");
+    },
+    comparableIds(a, b) {
+      return a.split(":", 1)[0] === b.split(":", 1)[0];
     },
     matchFrame(url) {
       return (url.hostname === "player.twitch.tv" && url.pathname === "/") ||

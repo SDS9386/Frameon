@@ -5,7 +5,7 @@
     id: "chzzk",
     hosts: ["chzzk.naver.com"],
     route: /^\/(live|video|clips|embed)\//,
-    fullscreenButton: ".pzp-pc-fullscreen-button, [class*=\"fullscreen-button\"], [class*=\"fullscreen_button\"]",
+    fullscreenButton: ".pzp-pc-fullscreen-button, .fullscreen-button, .fullscreen_button",
     players: [".pzp", ".pzp-pc", ".chzzk_player", "#live_player_layout", '[class*="player_container"]', '[class*="player_wrap"]'],
     navigationKey(url) { return url.pathname; },
     navigationId(url) {
