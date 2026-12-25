@@ -1539,6 +1539,17 @@
     bgBypass = false;
     pointerInside = false;
   }
+  function describeError(error) {
+    const message = typeof error === "string" ? error : error?.message || "";
+    if (/\p{Script=Hangul}/u.test(message)) return message;
+    if (/Extension context invalidated|Receiving end does not exist|Could not establish connection/i.test(message))
+      return "확장 프로그램이 새로고침되었습니다. 이 페이지를 새로고침한 뒤 다시 시도하세요.";
+    if (/message (?:port|channel) closed|port disconnected|before a response/i.test(message))
+      return "응답을 받지 못했습니다. 잠시 후 다시 시도하세요.";
+    if (/\bbounds\b/i.test(message))
+      return "창 위치를 바꿀 수 없습니다. 창 크기나 화면 경계를 확인한 뒤 다시 시도하세요.";
+    return "작업을 완료하지 못했습니다. 확장 메뉴에서 다시 시도하세요.";
+  }
   async function windowAction(action, fromEscape = false) {
     const session = sessionId;
     try {
@@ -1554,13 +1565,13 @@
       if (action === "tile") command.expectedBorderless = tileActive;
       const result = await chrome.runtime.sendMessage(command);
       if (session !== sessionId || !active) return;
-      if (!result.ok) throw new Error(result.message);
+      if (!result?.ok) throw new Error(result?.message || "작업을 완료하지 못했습니다.");
       setSoloAudioLabel(result.soloAudio);
       if (typeof result.fullscreen === "boolean") setFullscreenLabel(result.fullscreen);
       if (typeof result.borderless === "boolean") setBorderlessLabel(result.borderless);
     } catch (error) {
       if (session !== sessionId || !active || !label) return;
-      showNotice(error.message || "확장 메뉴에서 일반 탭으로 복구하세요.");
+      showNotice(describeError(error));
     }
   }
   window.addEventListener("keydown", handleEscape, {capture: true, signal: lifetime.signal});

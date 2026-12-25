@@ -491,10 +491,16 @@ async function rememberLayout(incognito, changes) {
     await chrome.storage.session?.remove(key).catch(() => {});
   }
 }
-async function undoPlacement({saved, before, normal, written}) {
+async function undoPlacement({saved, before, normal, written, clipped}) {
   if (!written || !await stillOwnWindow(saved.tabId, saved.popup, written)) return false;
   let restored;
-  if (!await applyBounds(saved.popup, windowBounds(normal), w => { restored = w; }, saved.tabId)) {
+  const restore = bounds => applyBounds(saved.popup, bounds, w => { restored = w; }, saved.tabId).catch(() => false);
+  let placed = await restore(windowBounds(normal));
+  // Try the exact Snap frame first. Chrome may reject it or clip its invisible edges.
+  if (!placed && clipped && await stillOwnWindow(saved.tabId, saved.popup, restored ?? written)) {
+    placed = (restored && sameBounds(restored, clipped)) || await restore(clipped);
+  }
+  if (!placed) {
     if (restored && await stillOwnWindow(saved.tabId, saved.popup, restored)) {
       await applyBounds(saved.popup, windowBounds(written), undefined, saved.tabId);
     }
@@ -515,7 +521,7 @@ async function undoPlacement({saved, before, normal, written}) {
   }
   return true;
 }
-async function placeWindow({saved, win}, bounds) {
+async function placeWindow({saved, win}, bounds, clipped) {
   const id = saved.popup;
   const current = await chrome.windows.get(id);
   if (current.state !== win.state || !sameBounds(current, win) ||
@@ -523,6 +529,7 @@ async function placeWindow({saved, win}, bounds) {
   const before = {state: current.state, preFullscreenState: saved.preFullscreenState};
   const normal = current.state === "normal" ? current : await chrome.windows.update(id, {state: "normal"});
   const change = {saved: {tabId: saved.tabId, popup: id}, before, normal: windowBounds(normal), written: windowBounds(normal)};
+  if (clipped && !sameBounds(normal, clipped)) change.clipped = clipped;
   let placed = false;
   try {
     if (!await stillOwnWindow(saved.tabId, id, normal)) return null;
@@ -531,7 +538,9 @@ async function placeWindow({saved, win}, bounds) {
     if (current.state === "fullscreen" || "preFullscreenState" in saved) await syncFullscreen(saved, false).catch(() => {});
     return change;
   } finally {
-    if (!placed) await undoPlacement(change).catch(() => {});
+    if (!placed && (before.state !== "normal" || !sameBounds(normal, change.written))) {
+      await undoPlacement(change).catch(() => {});
+    }
   }
 }
 async function undoLayout(incognito) {
@@ -545,6 +554,33 @@ async function undoLayout(incognito) {
   }
   return changes.length + "개 중 " + restored + "개 창을 되돌렸습니다.";
 }
+async function workArea(tabId) {
+  const [frame] = await chrome.scripting.executeScript({target: {tabId},
+    func: () => ({left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight})});
+  const area = frame?.result;
+  return area && [area.left, area.top, area.width, area.height].every(Number.isFinite) &&
+    area.width > 0 && area.height > 0 ? area : null;
+}
+function onMonitor(win, area) {
+  const x = win.left + win.width / 2, y = win.top + win.height / 2;
+  return x >= area.left && x < area.left + area.width && y >= area.top && y < area.top + area.height;
+}
+function swapBounds(win, area) {
+  const bounds = windowBounds(win);
+  if (!area) return bounds;
+  // Windows Snap can leave an invisible DWM frame beyond the work area.
+  // Clip only that overhang, preserving real negative desktop coordinates.
+  for (const [start, size] of [["left", "width"], ["top", "height"]]) {
+    const leading = area[start] - win[start];
+    const trailing = win[start] + win[size] - (area[start] + area[size]);
+    if (leading > 0 && leading <= 8) {
+      bounds[start] += leading;
+      bounds[size] -= leading;
+    }
+    if (trailing > 0 && trailing <= 8) bounds[size] -= trailing;
+  }
+  return bounds;
+}
 async function swapCell(tab) {
   const popups = await openPopups(tab.incognito);
   const i = popups.findIndex(p => p.saved.tabId === tab.id);
@@ -554,12 +590,19 @@ async function swapCell(tab) {
     return runNative(() => swapNative(tab));
   }
   if (restoringHost) throw new Error("프레임리스 창 복구가 끝난 뒤 다시 시도하세요.");
-  const a = popups[i], b = popups[(i + 1) % popups.length];
+  const a = popups[i];
+  const candidates = popups.slice(i + 1).concat(popups.slice(0, i));
+  const area = await workArea(tab.id).catch(() => null);
+  const local = area && candidates.find(p => onMonitor(p.win, area));
+  const b = local || candidates[0];
   if ([a, b].some(p => p.win.state !== "normal")) throw new Error("두 창을 일반 크기로 바꾼 뒤 교환하세요.");
-  const first = await placeWindow(a, windowBounds(b.win));
+  const otherArea = local ? area : await workArea(b.saved.tabId).catch(() => null);
+  const homeA = swapBounds(a.win, area), homeB = swapBounds(b.win, otherArea);
+  const first = await placeWindow(a, homeB, homeA).catch(() => null);
   if (!first) throw new Error("첫 번째 창을 옮기지 못했습니다.");
-  const second = await placeWindow(b, windowBounds(a.win)).catch(() => null);
-  if (!second || !await stillOwnWindow(tab.id, a.win.id, first.written).catch(() => false)) {
+  const second = await placeWindow(b, homeA, homeB).catch(() => null);
+  if (!second || !await stillOwnWindow(tab.id, a.win.id, first.written).catch(() => false) ||
+      !await stillOwnWindow(b.saved.tabId, b.win.id, second.written).catch(() => false)) {
     if (second) await undoPlacement(second).catch(() => {});
     await undoPlacement(first).catch(() => {});
     throw new Error("두 창의 위치를 교환하지 못했습니다.");
@@ -570,17 +613,11 @@ async function swapCell(tab) {
 
 async function tile(tab, area, layout, snapshot = {}) {
   if (!area) {
-    try {
-      const [frame] = await chrome.scripting.executeScript({target: {tabId: tab.id},
-        func: () => ({left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight})});
-      area = frame.result;
-    } catch { throw new Error("배치할 모니터의 영상 창에서 배치 단축키를 다시 누르세요."); }
+    area = await workArea(tab.id).catch(() => null);
+    if (!area) throw new Error("배치할 모니터의 영상 창에서 배치 단축키를 다시 누르세요.");
   }
   const all = await openPopups(tab.incognito);
-  const available = snapshot.currentMonitor ? all.filter(({win}) => {
-    const x = win.left + win.width / 2, y = win.top + win.height / 2;
-    return x >= area.left && x < area.left + area.width && y >= area.top && y < area.top + area.height;
-  }) : all;
+  const available = snapshot.currentMonitor ? all.filter(({win}) => onMonitor(win, area)) : all;
   if (!available.length && snapshot.currentMonitor) throw new Error("현재 모니터에 영상 창이 없습니다.");
   available.sort((a,b) => Number(b.saved.tabId === tab.id) - Number(a.saved.tabId === tab.id) ||
     a.saved.created - b.saved.created);
@@ -711,7 +748,8 @@ async function swapNative(tab) {
   }
   return result.message || "같은 모니터의 다음 창과 교환했습니다.";
 }
-async function showHostFailure(mode, message) {
+async function showHostFailure(mode, failure) {
+  const message = localizeError(failure);
   const popups = await openPopups(mode);
   await Promise.allSettled(popups.map(({saved}) => report(saved.tabId, new Error(message))));
   siteChanges?.postMessage({type: "hostError", incognito: mode, message});
@@ -878,7 +916,7 @@ async function checkHost(incognito) {
     return {installed: true, version: result.version, outdated: isOutdated(result.version)};
   } catch (error) {
     return {installed: error.reason === "missing" ? false : null, version: null, outdated: false,
-      reason: error.reason, error: error.message};
+      reason: error.reason, error: localizeError(error)};
   } finally {
     if (!borderlessActive && !restoringHost && nativePort) disconnectHost();
   }
@@ -1186,6 +1224,24 @@ async function openManage(siteAccess = false) {
   if (siteAccess) await rememberAccessTab({id: created.id, loaded: created.status === "complete"});
   return {ok: true};
 }
+// Keep the original errors for recovery and diagnostics. Translate only at UI boundaries.
+function localizeError(error) {
+  const message = typeof error === "string" ? error : error?.message || "";
+  if (/[가-힣]/.test(message)) return message;
+  if (/invalid value for bounds|bounds must be/i.test(message))
+    return "창 위치나 크기를 적용할 수 없습니다. 창을 화면 안으로 옮긴 뒤 다시 시도하세요.";
+  if (/no tab with id|tab (?:was )?closed/i.test(message)) return "탭을 찾을 수 없습니다. 사용할 탭에서 메뉴를 다시 여세요.";
+  if (/no window with id|window (?:was )?closed/i.test(message)) return "창을 찾을 수 없습니다. 영상 창을 다시 열어 주세요.";
+  if (/tabs cannot be edited|dragging a tab/i.test(message)) return "탭 드래그를 마친 뒤 다시 시도하세요.";
+  if (/cannot read propert(?:y|ies)/i.test(message)) return "현재 상태를 확인하지 못했습니다. 메뉴를 다시 열어 주세요.";
+  if (/receiving end does not exist|could not establish connection|extension context invalidated/i.test(message))
+    return "확장 프로그램에 연결할 수 없습니다. 메뉴를 다시 열거나 페이지를 새로고침하세요.";
+  if (/message (?:port|channel) closed|port disconnected|asynchronous response|before a response/i.test(message))
+    return "연결이 끊겨 결과를 확인하지 못했습니다. 다시 불러온 뒤 변경 상태를 확인하세요.";
+  if (/cannot access (?:contents|a chrome:)|missing host permission/i.test(message))
+    return "이 페이지에 접근할 수 없습니다. 사이트 관리에서 접근 권한을 확인하세요.";
+  return "작업을 완료하지 못했습니다. 다시 시도하세요.";
+}
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg.action === "resume" && sender.tab && sender.frameId === 0) {
     const id = sender.tab.id;
@@ -1204,15 +1260,15 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (contentTab && (sender.frameId !== 0 || !["restore", "fitAspect", "toggleFullscreen", "tile", "soloAudio", "swapCell", "undoLayout", "reselect", "toggleBgBypass"].includes(msg.action))) return;
   if (msg.action === "recoverWindows") {
     runNative(() => recoverWindows(sender.tab?.incognito === true))
-      .then(respond, error => respond({ok: false, message: error.message, reason: helperReason(error)}));
+      .then(respond, error => respond({ok: false, message: localizeError(error), reason: helperReason(error)}));
     return true;
   }
   if (msg.action === "helperStatus") {
-    probeHelper(sender.tab?.incognito === true).then(respond, error => respond({installed: null, error: error.message}));
+    probeHelper(sender.tab?.incognito === true).then(respond, error => respond({installed: null, error: localizeError(error)}));
     return true;
   }
   if (["siteStatus", "addSite", "removeSite", "editSite", "setSiteEnabled", "grantFailed"].includes(msg.action)) {
-    enqueue(() => manageSite(msg, sender.tab?.incognito)).then(respond, error => respond({ok: false, message: error.message}));
+    enqueue(() => manageSite(msg, sender.tab?.incognito)).then(respond, error => respond({ok: false, message: localizeError(error)}));
     return true;
   }
   enqueue(async () => {
@@ -1231,13 +1287,13 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     }
     return perform(msg.action, id, msg.area, msg.layout, msg.origin, false, msg.expectedBorderless, msg.mode);
   })
-    .then(respond, error => respond({ok: false, message: error.message}));
+    .then(respond, error => respond({ok: false, message: localizeError(error)}));
   return true;
 });
 async function report(tabId, error) {
   try {
     await chrome.action.setBadgeText({tabId, text: "!"});
-    await chrome.action.setTitle({tabId, title: error.message});
+    await chrome.action.setTitle({tabId, title: localizeError(error)});
   } catch (badgeError) {
     // The shortcut may finish after the user has closed its tab.
     if (await chrome.tabs.get(tabId).then(() => true, () => false)) {
@@ -1328,7 +1384,7 @@ chrome.storage.onChanged?.addListener((changes, area) => {
         else if (nativePort) setBorderlessState(true, result.count);
       } catch (error) {
         endHostSession(error.result);
-        siteChanges?.postMessage({type: "coverError", incognito, message: error.message});
+        siteChanges?.postMessage({type: "coverError", incognito, message: localizeError(error)});
       }
     });
   }

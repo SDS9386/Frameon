@@ -397,6 +397,41 @@ async function exercisePlayerTools(context, worker, extensionId) {
     assert.equal(await evaluate('control("more").getAttribute("aria-expanded")'), "false");
     await click("more");
     assert.equal(await evaluate('control("more").getAttribute("aria-expanded")'), "true");
+    const reload = "확장 프로그램이 새로고침되었습니다. 이 페이지를 새로고침한 뒤 다시 시도하세요.";
+    const disconnected = "응답을 받지 못했습니다. 잠시 후 다시 시도하세요.";
+    const bounds = "창 위치를 바꿀 수 없습니다. 창 크기나 화면 경계를 확인한 뒤 다시 시도하세요.";
+    const fallback = "작업을 완료하지 못했습니다. 확장 메뉴에서 다시 시도하세요.";
+    const korean = "같은 모드의 영상 창이 두 개 이상 필요합니다.";
+    for (const [failure, expected] of [
+      ["Extension context invalidated.", reload],
+      ["The message port closed before a response was received.", disconnected],
+      [undefined, "작업을 완료하지 못했습니다."],
+      [{ok:false, message:"Invalid value for bounds"}, bounds],
+      ["Cannot read properties of undefined (reading 'ok')", fallback],
+      ["Receiving end does not exist.", reload],
+      ["The message channel closed.", disconnected],
+      [{ok:false, message:"No window with id: 123."}, fallback],
+      ["Could not establish connection.", reload],
+      ["Port disconnected", disconnected],
+      [{ok:false, message:korean}, korean]
+    ]) {
+      // Replace exactly one outbound call and leave the normal button mock intact.
+      await evaluate(`(() => {
+        const send = chrome.runtime.sendMessage;
+        chrome.runtime.sendMessage = () => {
+          chrome.runtime.sendMessage = send;
+          const failure = ${JSON.stringify(failure)};
+          if (typeof failure === "string") throw new Error(failure);
+          return failure;
+        };
+      })()`);
+      await click("swapCell");
+      assert.deepEqual(await evaluate(`(() => {
+        const notice = barRoot.querySelector("[role=status]");
+        return [panelHost.matches(":popover-open"), notice.hasAttribute("data-error"), notice.textContent];
+      })()`), [true, true, expected]);
+    }
+    console.log("PASS swapCell localizes Chrome errors, safely handles missing replies and preserves Korean notices");
     await click("swapCell");
     assert.deepEqual(await evaluate("sent.at(-1)"), {action: "swapCell"});
     assert.equal(await evaluate('barRoot.querySelector("[role=status]").hasAttribute("data-error")'), true);

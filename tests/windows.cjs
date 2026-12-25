@@ -526,10 +526,12 @@ async function exerciseSites() {
       };
       const register = chrome.scripting.registerContentScripts.bind(chrome.scripting);
       chrome.scripting.registerContentScripts = async scripts => {
-        if (globalThis.rejectRegistration) throw new Error("registration failed");
+        // Keep the diagnostic labels in these localized fixture messages. The
+        // worker tests below cover the same failures without Korean guidance.
+        if (globalThis.rejectRegistration) throw new Error("사이트 등록에 실패했습니다. (registration failed)");
         if (globalThis.concurrentRegistration) {
           await register(scripts);
-          throw new Error("another registration won");
+          throw new Error("다른 요청에서 먼저 등록했습니다. (another registration won)");
         }
         return register(scripts);
       };
@@ -2657,7 +2659,103 @@ async function exerciseStaleCompletions() {
   console.log("PASS stale tab completions cannot inject or restore over a new popup navigation");
 }
 
+async function exerciseOrdinarySwap() {
+  await withWorkerFixture(async ({api, chrome, tab, win, events}) => {
+    const main = {left: 0, top: 0, width: 1920, height: 1040};
+    const other = {left: -1600, top: -240, width: 1600, height: 900};
+    const right = {left: 960, top: 0, width: 960, height: 1040};
+    const remote = {left: -1460, top: -160, width: 720, height: 540};
+    const snapped = {left: -7, top: 0, width: 967, height: 1047};
+    const visible = {left: 0, top: 0, width: 960, height: 1040};
+    const tabs = [tab, {...tab, id: 8, windowId: 3}, {...tab, id: 9, windowId: 4}];
+    const windows = [right, remote, snapped].map((bounds, i) => ({...win, ...bounds, id: tabs[i].windowId}));
+    for (const t of tabs) await api.popupStore.save({tabId: t.id, popup: t.windowId, created: t.id, incognito: false}, false);
+    chrome.tabs.get = async id => ({...tabs.find(t => t.id === id)});
+    chrome.windows.getAll = async () => windows.map((w, i) => ({...w, tabs: [tabs[i]]}));
+    chrome.windows.get = async id => ({...windows.find(w => w.id === id)});
+    chrome.scripting.executeScript = async ({target}) => [{result: target.tabId === 8 ? other : main}];
+    const bounds = () => windows.map(({left, top, width, height}) => ({left, top, width, height}));
+    const swap = tabId => new Promise(resolve => events.receive({action: "swapCell", tabId}, {}, resolve));
+    const writes = [];
+    chrome.windows.update = async (id, patch) => {
+      writes.push(id);
+      const target = windows.find(w => w.id === id);
+      if (patch.left === -7) throw Error("Invalid value for bounds. Bounds must be at least 50% within visible screen space.");
+      return {...Object.assign(target, patch)};
+    };
+    assert.equal((await swap(7)).ok, true);
+    assert.deepEqual(writes, [2, 4]);
+    assert.deepEqual(bounds(), [visible, remote, right]);
+    assert.equal((await api.perform("undoLayout", 7)).message, "2개 중 2개 창을 되돌렸습니다.");
+    assert.deepEqual(bounds(), [right, remote, visible]);
+
+    // A substantial resize on the second write must roll back both windows.
+    // Chrome clips the original Snap frame while restoring the second window.
+    Object.assign(windows[2], snapped);
+    const update = chrome.windows.update;
+    chrome.windows.update = async (id, patch) => {
+      if (id === 4 && patch.left === right.left) return update(id, {...patch, width: 700});
+      if (id === 4 && patch.left === -7) return update(id, visible);
+      return update(id, patch);
+    };
+    assert.equal((await swap(7)).ok, false);
+    assert.deepEqual(bounds(), [right, remote, visible]);
+    assert.equal((await api.perform("status", 7)).canUndoLayout, false);
+    chrome.windows.update = update;
+
+    // Wrap around in creation order, then protect even a one-pixel manual move.
+    assert.equal((await swap(9)).ok, true);
+    windows[0].left++;
+    assert.equal((await api.perform("undoLayout", 9)).message, "2개 중 1개 창을 되돌렸습니다.");
+    assert.deepEqual(bounds(), [{...visible, left: 1}, remote, visible]);
+    Object.assign(windows[0], right);
+    assert.equal((await swap(8)).ok, true);
+    assert.deepEqual(bounds(), [right, visible, remote]);
+    await api.perform("undoLayout", 8);
+    chrome.scripting.executeScript = async () => { throw Error("Cannot access page"); };
+    assert.equal((await swap(7)).ok, true);
+    assert.deepEqual(bounds(), [remote, right, visible]);
+  });
+  console.log("PASS ordinary swap prefers the same monitor, clips Snap edges, protects manual moves and falls back in order");
+
+  await withWorkerFixture(async ({chrome, events, tab}) => {
+    const request = () => new Promise(resolve => events.receive({action: "status", tabId: tab.id}, {}, resolve));
+    for (const [raw, expected] of [
+      ["Invalid value for bounds.", /창.*위치/], ["No tab with id: 7.", /탭/], ["No window with id: 3.", /창/],
+      ["Tabs cannot be edited right now (user may be dragging a tab).", /드래그/],
+      ["Cannot read properties of undefined (reading 'id')", /상태/], ["Unexpected API failure", /다시 시도/]
+    ]) {
+      chrome.tabs.get = async () => { throw Error(raw); };
+      const result = await request();
+      assert.equal(result.ok, false);
+      assert.match(result.message, expected);
+      assert.doesNotMatch(result.message, /[a-z]/i);
+    }
+    const korean = "Chrome에서 탭 주소가 바뀌었습니다.";
+    chrome.tabs.get = async () => { throw Error(korean); };
+    assert.equal((await request()).message, korean);
+  });
+  for (const raw of ["registration failed", "another registration won"]) {
+    await withWorkerFixture(async ({chrome, events, tab, origin, grants, scripts}) => {
+      grants.add(origin);
+      const register = chrome.scripting.registerContentScripts;
+      chrome.scripting.registerContentScripts = async entries => {
+        if (raw === "another registration won") await register(entries);
+        throw Error(raw);
+      };
+      const result = await new Promise(resolve => events.receive({action: "addSite", tabId: tab.id, origin}, {}, resolve));
+      assert.equal(result.ok, false);
+      assert.match(result.message, /[가-힣]/);
+      assert.doesNotMatch(result.message, /[a-z]/i);
+      assert.equal(scripts.size, raw === "another registration won" ? 1 : 0);
+      assert.ok(grants.has(origin));
+    });
+  }
+  console.log("PASS worker replies translate Chrome and JavaScript failures and preserve existing Korean messages");
+}
+
 async function exerciseV2Worker() {
+  await exerciseOrdinarySwap();
   await exerciseStaleCompletions();
   const receive = (events, msg) => new Promise(resolve => events.receive(msg, {}, resolve));
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -2902,7 +3000,7 @@ async function exerciseV2Worker() {
 async function exerciseV2Chrome() {
   const context = await chromium.launchPersistentContext("", {
     channel: "chrome", headless: true, viewport: null, ignoreDefaultArgs: ["--disable-extensions"],
-    args: ["--enable-unsafe-extension-debugging", "--screen-info={1600x900}"]
+    args: ["--enable-unsafe-extension-debugging", "--screen-info={1600x900}{-1024,0 1024x768}"]
   });
   context.setDefaultTimeout(6000);
   try {
@@ -2998,6 +3096,32 @@ async function exerciseV2Chrome() {
     await toolbar.waitForFunction(() => !busy);
     assert.deepEqual(await bounds(), arranged);
     assert.equal(await toolbar.locator("#undo-layout").isDisabled(), true);
+    await worker.evaluate(async id => {
+      const update = chrome.windows.update;
+      const first = (await record(id)).popup;
+      chrome.windows.update = async (windowId, patch) => {
+        if (windowId !== first) return update(windowId, patch);
+        chrome.windows.update = update;
+        throw Error("Invalid value for bounds. Bounds must be at least 50% within visible screen space.");
+      };
+    }, ids[0]);
+    await toolbar.locator("#swap-cell").click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.equal(await toolbar.locator("#status").textContent(), "첫 번째 창을 옮기지 못했습니다.");
+    assert.deepEqual(await bounds(), arranged);
+    assert.equal(await toolbar.locator("#undo-layout").isDisabled(), true);
+    console.log("PASS first swap update rejection shows Korean feedback and leaves both windows and undo history intact");
+    const moveSecond = bounds => worker.evaluate(async ([id, bounds]) =>
+      chrome.windows.update((await record(id)).popup, bounds), [ids[1], bounds]);
+    await moveSecond({...arranged[1], left: -1000});
+    const monitors = await bounds();
+    assert.equal(monitors[1].left, -1000);
+    await op("swapCell");
+    assert.deepEqual(await bounds(), [monitors[2], monitors[1], monitors[0]]);
+    await op("undoLayout");
+    assert.deepEqual(await bounds(), monitors);
+    await moveSecond(arranged[1]);
+    console.log("PASS Chrome swap and undo skip a window on the negative-coordinate monitor");
     const portrait = await worker.evaluate(() => gridCells({left: -1000, top: -100, width: 1000, height: 1600}, {mode: "focus3"}, 3));
     assert.deepEqual(portrait, [
       {left: -1000, top: -100, width: 1000, height: 1040},
