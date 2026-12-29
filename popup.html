@@ -21,9 +21,10 @@
     </div>
     <div id="listening-actions" hidden>
       <button id="solo-audio" aria-pressed="false" disabled>이 창만 듣기</button>
-      <button id="swap-cell" disabled>칸 교환</button>
+      <button id="swap-cell" aria-expanded="false" aria-controls="swap-picker" disabled>칸 교환</button>
       <button id="undo-layout" disabled>배치 되돌리기</button>
     </div>
+    <div id="swap-picker" hidden role="group" aria-label="교환할 창 또는 빈 칸 선택"></div>
     <div id="preset-actions" hidden>
       <select id="layout-preset" aria-label="배치 형식" disabled>
         <option value="auto">자동</option>

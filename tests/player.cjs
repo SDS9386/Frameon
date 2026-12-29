@@ -355,27 +355,31 @@ async function exercisePlayerTools(context, worker, extensionId) {
   }
   console.log("PASS B07 late Twitch identity, custom labels, control insertion and slotted hosts trigger discovery");
 
-  await fixture("custom.example/tools", base, async ({page, player, send, evaluate}) => {
-    assert.deepEqual(await send({action: "reselect"}), {ok: false, message: "영상 창이 열려 있지 않습니다."});
-    await player("open", {soloAudio: true, helper: true, borderless: true, fullscreen: true});
+  async function barControls(page, evaluate) {
     await evaluate(`globalThis.panelHost = document.querySelector("body > div[popover]");
       globalThis.barRoot = chrome.dom.openOrClosedShadowRoot(panelHost);
-      globalThis.control = action => barRoot.querySelector('[data-action="' + action + '"]');
-      globalThis.sent = [];
-      chrome.runtime.sendMessage = async message => {
-        sent.push(message);
-        if (message.action === "soloAudio") return {ok:true, soloAudio:false};
-        return {ok:false, message:"배치할 모니터의 영상 창에서 배치 단축키를 다시 누르세요."};
-      }; 0`);
-    const click = async name => {
+      globalThis.control = (action, filter = "") => barRoot.querySelector('[data-action="' + action + '"]' + filter);
+      globalThis.sent = []; 0`);
+    return async (name, filter = "") => {
       const point = await evaluate(`(() => {
-        const button = control("${name}"), r = button.getBoundingClientRect();
+        const button = control("${name}", ${JSON.stringify(filter)}), r = button.getBoundingClientRect();
         const x = r.left + r.width/2, y = r.top + r.height/2;
         return [x,y,barRoot.elementFromPoint(x,y) === button];
       })()`);
-      assert.ok(point[2], name);
+      assert.ok(point[2], name + filter);
       await page.mouse.click(point[0], point[1]);
     };
+  }
+  await fixture("custom.example/tools", base, async ({page, player, send, evaluate}) => {
+    assert.deepEqual(await send({action: "reselect"}), {ok: false, message: "영상 창이 열려 있지 않습니다."});
+    await player("open", {soloAudio: true, helper: true, borderless: true, fullscreen: true});
+    const click = await barControls(page, evaluate);
+    await evaluate(`chrome.runtime.sendMessage = async message => {
+      if (message.action === "swapTargets") return {ok:true, targets:[{kind:"self"}, {kind:"window", tabId:12}]};
+      sent.push(message);
+      if (message.action === "soloAudio") return {ok:true, soloAudio:false};
+      return {ok:false, message:"배치할 모니터의 영상 창에서 배치 단축키를 다시 누르세요."};
+    }; 0`);
     await player("config", {hideHint: false});
     await page.mouse.move(20, 10);
     assert.deepEqual(await evaluate('["textContent","ariaLabel"].map(k=>control("soloAudio")[k]).concat(control("soloAudio").dataset.active)'),
@@ -418,7 +422,8 @@ async function exercisePlayerTools(context, worker, extensionId) {
       // Replace exactly one outbound call and leave the normal button mock intact.
       await evaluate(`(() => {
         const send = chrome.runtime.sendMessage;
-        chrome.runtime.sendMessage = () => {
+        chrome.runtime.sendMessage = message => {
+          if (message.action === "swapTargets") return send(message);
           chrome.runtime.sendMessage = send;
           const failure = ${JSON.stringify(failure)};
           if (typeof failure === "string") throw new Error(failure);
@@ -433,7 +438,7 @@ async function exercisePlayerTools(context, worker, extensionId) {
     }
     console.log("PASS swapCell localizes Chrome errors, safely handles missing replies and preserves Korean notices");
     await click("swapCell");
-    assert.deepEqual(await evaluate("sent.at(-1)"), {action: "swapCell"});
+    assert.deepEqual(await evaluate("sent.at(-1)"), {action: "swapCell", targetTabId: 12});
     assert.equal(await evaluate('barRoot.querySelector("[role=status]").hasAttribute("data-error")'), true);
     console.log("PASS soloAudio partial config, longest labels, trusted clicks, tool expansion and swapCell errors");
     for (const width of [260, 280, 330, 361]) {
@@ -482,6 +487,151 @@ async function exercisePlayerTools(context, worker, extensionId) {
     assert.equal(await page.locator("body > div[popover]:popover-open").count(), 0);
     assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "hidden");
     console.log("PASS B11 delayed replies and temporary suspension bypass do not cross sessions");
+  });
+  await fixture("custom.example/swap", base, async ({page, player, evaluate}) => {
+    await player("open");
+    const click = await barControls(page, evaluate);
+    await evaluate(`globalThis.picker = barRoot.getElementById("swap-picker");
+      globalThis.grid = {ok:true, borderless:true, cols:2, rows:2, preset:"grid", targets:[
+        {kind:"self", tabId:11, slot:0, position:"좌상", title:"내 방송"},
+        {kind:"empty", tabId:null, slot:1, position:"우상", title:"빈 칸"},
+        {kind:"window", tabId:33, slot:2, position:"좌하", title:"<b>세 번째</b>"},
+        {kind:"window", tabId:44, slot:3, position:"우하", title:"네 번째 방송"}
+      ], otherTargets:[{kind:"window", tabId:55, slot:null, position:"다른 모니터", title:"다섯 번째 방송"}]};
+      globalThis.pair = {ok:true, targets:[grid.targets[0],grid.targets[2]]};
+      globalThis.list = grid;
+      globalThis.pause = "";
+      chrome.runtime.sendMessage = async message => {
+        sent.push(message);
+        if (message.action === pause) return new Promise(resolve => { globalThis.reply = resolve; });
+        return message.action === "swapTargets" ? list : {ok:true};
+      }; 0`);
+    const open = async () => {
+      await page.mouse.move(10, 9);
+      await click("more");
+      await click("swapCell");
+    };
+    const closed = async (folded = true) => {
+      assert.deepEqual(await evaluate(`[picker.hidden, picker.childNodes.length, control("swapCell").getAttribute("aria-expanded"),
+        barRoot.getElementById("tools").hidden, panelHost.inert]`), [true, 0, "false", folded, folded]);
+    };
+    const exchanged = async target => {
+      assert.deepEqual(await evaluate("sent.slice(-2)"), [{action:"swapTargets"}, {action:"swapCell", ...target}]);
+      await closed();
+    };
+    await closed();
+    await page.setViewportSize({width:260, height:300});
+    await open();
+    assert.deepEqual(await evaluate(`(() => {
+      const buttons = [...picker.querySelectorAll("button")];
+      const [a,b,c,d] = buttons.map(button => button.getBoundingClientRect());
+      return [picker.hidden, control("swapCell").getAttribute("aria-expanded"), !!barRoot.activeElement,
+        buttons.length, buttons[0].disabled, buttons[0].dataset.current, buttons[0].innerText,
+        buttons[1].textContent, getComputedStyle(buttons[1]).borderStyle, buttons[2].title, !!picker.querySelector("b"),
+        a.top === b.top && a.left === c.left && b.left === d.left && c.top === d.top && a.right < b.left && a.bottom < c.top,
+        picker.innerText.includes("다른 모니터"), buttons[4].textContent];
+    })()`), [false,"true",false,5,true,"true","좌상 · 현재\n내 방송","우상 · 빈 칸으로 이동","dashed",
+      "<b>세 번째</b>",false,true,true,"다섯 번째 방송"]);
+    for (const width of [150, 220, 260]) {
+      await page.setViewportSize({width, height:300});
+      assert.deepEqual(await evaluate(`[picker.scrollWidth <= picker.clientWidth,
+        getComputedStyle(picker.firstChild).gridTemplateColumns.split(" ").length,
+        panelHost.getBoundingClientRect().bottom <= innerHeight]`), [true, width < 190 ? 1 : 2, true], "width " + width);
+    }
+    await page.mouse.move(80, await evaluate("picker.getBoundingClientRect().bottom - 1"));
+    assert.deepEqual(await evaluate('[panelHost.matches(":popover-open"), picker.hidden]'), [true,false]);
+    await click("swapTarget", '[data-slot="1"]');
+    await exchanged({targetSlot:1});
+    await open();
+    await click("swapTarget", '[data-tab-id="44"]');
+    await exchanged({targetTabId:44});
+    await open();
+    await click("swapTarget", '[data-tab-id="55"]');
+    await exchanged({targetTabId:55});
+    console.log("PASS 2x2 swap picker shows current, empty and remote cells, stays open to its bottom and sends explicit targets");
+
+    await evaluate('list = pair; sent.length = 0');
+    await open();
+    assert.equal(await evaluate("sent.length"), 2);
+    await exchanged({targetTabId:33});
+    await evaluate('list = {ok:true, targets:[grid.targets[0]]}; 0');
+    await open();
+    await closed(false);
+    assert.equal(await evaluate('barRoot.querySelector("[role=status]").textContent'), "교환할 다른 영상 창이 없습니다.");
+    await evaluate('list = {ok:true, targets:[{kind:"window", tabId:null}]}; sent.length = 0');
+    await click("swapCell");
+    assert.deepEqual(await evaluate("sent"), [{action:"swapTargets"}]);
+    assert.equal(await evaluate('barRoot.querySelector("[role=status]").textContent'),
+      "교환할 창 정보를 확인할 수 없습니다. 다시 시도하세요.");
+    await evaluate('list = {ok:true, targets:grid.targets.slice(0,2)}; control("swapCell").focus()');
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await evaluate('[picker.hidden, sent.at(-1), barRoot.activeElement.dataset.action]'),
+      [false,{action:"swapTargets"},"swapCell"]);
+    await page.mouse.move(20, 290);
+    for (const action of ["reselect", "toggleBgBypass", "swapTarget"]) {
+      await page.keyboard.press("Tab");
+      assert.equal(await evaluate("barRoot.activeElement?.dataset.action ?? (panelHost.inert ? 'hidden' : 'none')"), action);
+    }
+    assert.equal(await evaluate("barRoot.activeElement?.dataset.slot"), "1");
+    await page.keyboard.press("Space");
+    await exchanged({targetSlot:1});
+    console.log("PASS single peer swaps immediately, no peer shows notice and a lone empty slot requires keyboard confirmation");
+
+    for (const focus of ["horizontal", "vertical"]) {
+      await evaluate(`list = {ok:true, preset:"focus3", focus:"${focus}", targets:[0,2,3].map(i => {
+        const {kind,...target} = grid.targets[i];
+        return {...target, current:i === 0, empty:false};
+      })}; 0`);
+      await open();
+      assert.deepEqual(await evaluate(`(() => {
+        const [a,b,c] = [...picker.querySelectorAll("button")].map(el => el.getBoundingClientRect());
+        return [picker.querySelector("button").disabled, a.height > b.height && b.left === c.left,
+          a.width > b.width && b.top === c.top];
+      })()`), [true, focus === "horizontal", focus === "vertical"]);
+      await click("swapCell");
+      await closed(false);
+      await click("swapCell");
+      await click("more");
+      assert.deepEqual(await evaluate('[picker.hidden, picker.childNodes.length]'), [true,0]);
+      await click("more");
+      await click("swapCell");
+      await page.mouse.move(20, 290);
+      await closed();
+    }
+    console.log("PASS focus3 orientation, picker toggle, tools collapse and pointer exit release all choices");
+
+    await evaluate('pause = "swapTargets"; sent.length = 0');
+    await open();
+    await click("swapCell");
+    assert.deepEqual(await evaluate("sent"), [{action:"swapTargets"}]);
+    await page.mouse.move(20, 290);
+    await closed();
+    await evaluate('reply(pair); pause = "swapCell"; list = grid; 0');
+    await open();
+    await click("swapTarget", '[data-tab-id="33"]');
+    await click("swapTarget", '[data-tab-id="44"]');
+    assert.deepEqual(await evaluate("sent"), [{action:"swapTargets"}, {action:"swapTargets"}, {action:"swapCell",targetTabId:33}]);
+    await evaluate('reply({ok:false,message:"선택한 창이 닫혔습니다."}); pause = ""; 0');
+    await closed(false);
+    assert.equal(await evaluate('barRoot.querySelector("[role=status]").textContent'), "선택한 창이 닫혔습니다.");
+    await click("swapCell");
+    assert.equal(await evaluate("picker.childElementCount > 0"), true);
+    await player("stop");
+    await closed();
+    assert.equal(await evaluate("picker.isConnected"), false);
+    console.log("PASS duplicate swaps and late automatic swaps are suppressed, errors surface and stop empties the picker");
+
+    await player("open");
+    await barControls(page, evaluate);
+    await evaluate('pause = "swapTargets"; 0');
+    await open();
+    assert.deepEqual(await evaluate("sent"), [{action:"swapTargets"}]);
+    await player("stop");
+    await player("open", {hideHint:true});
+    await evaluate("reply(pair); 0");
+    assert.deepEqual(await evaluate("sent"), [{action:"swapTargets"}]);
+    assert.equal(await page.locator("body > div[popover]:popover-open").count(), 0);
+    console.log("PASS a stale two-window lookup cannot swap or reopen the bar in the next session");
   });
   await fixture("custom.example/choose", base +
     '<section class="video-js"><video width=160 height=90></video></section>' +

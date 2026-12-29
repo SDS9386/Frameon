@@ -4,6 +4,8 @@ const siteButton = $("#site");
 const status = $("#status");
 const list = $("#site-list");
 const registration = $("#registration");
+const swapPicker = $("#swap-picker");
+const swapButton = $("#swap-cell");
 const params = new URLSearchParams(location.search);
 const standalone = params.get("prompt") === "register";
 let site, tabId, editing;
@@ -101,13 +103,14 @@ function updateLayoutButtons() {
   $("#layout-preset").disabled = busy || !tileOpenCount;
   $("#apply-preset").disabled = busy || !tileOpenCount || tileActive;
   $("#solo-audio").disabled = busy || !currentPlayer;
-  $("#swap-cell").disabled = busy || !currentPlayer || tileOpenCount < 2;
+  swapButton.disabled = busy || !currentPlayer || (!tileActive && tileOpenCount < 2);
   $("#undo-layout").disabled = busy || !canUndo || tileActive;
   $("#reselect").disabled = $("#bg-bypass").disabled = busy || !currentPlayer;
   $("#tile-action").disabled = busy || (!tileOpenCount && !tileActive);
 }
 function setBusy(value) {
   busy = value;
+  if (value && swapPicker.hidden === false) closeSwapPicker();
   if (managing() && value) refreshVersion++;
   $("#open-manage").disabled = value;
   $("#add-site").disabled = addInput.disabled = value;
@@ -392,6 +395,12 @@ $("#confirm").addEventListener("click", () => changeCurrentSite(true));
 $("#cancel").addEventListener("click", () => window.close());
 $("#close").addEventListener("click", () => window.close());
 document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.isComposing && !swapPicker.hidden) {
+    event.preventDefault();
+    closeSwapPicker();
+    swapButton.focus();
+    return;
+  }
   if (event.key !== "Escape" || event.isComposing || (!editing && registration.hidden && !standalone)) return;
   event.preventDefault();
   if (busy) return;
@@ -401,6 +410,7 @@ document.addEventListener("keydown", event => {
 
 function showWindowActions(active, fullscreen, openCount, borderless) {
   currentPlayer = active === true;
+  if (swapPicker.hidden === false && (!active || tileActive !== borderless || openCount !== tileOpenCount)) closeSwapPicker();
   $("#player-actions").hidden = !active;
   $("#listening-actions").hidden = !active && !canUndo;
   $("#swap-cell").hidden = $("#solo-audio").hidden = !active;
@@ -436,11 +446,69 @@ function showToggle(result) {
   showWindowActions(result.active, result.fullscreen, result.openCount, result.borderless);
   status.textContent = result.message || (result.count != null ? (result.selected ? "본영상을 다시 선택했습니다. 후보 " + result.count + "개" : "재생할 영상을 찾지 못했습니다.") : "");
 }
-async function windowAction(action, layoutMode) {
+function closeSwapPicker() {
+  swapPicker.hidden = true;
+  swapPicker.replaceChildren();
+  swapButton.setAttribute("aria-expanded", "false");
+}
+function chooseSwapTarget({targets, otherTargets = [], cols, focus, borderless}) {
+  const choices = targets.filter(t => t.kind !== "self").concat(otherTargets);
+  if (!choices.length) throw new Error("교환할 다른 영상 창이 없습니다.");
+  const selection = t => ({targetTabId: t.tabId, targetSlot: t.slot, expectedBorderless: borderless});
+  if (choices.length === 1 && choices[0].kind === "window") return selection(choices[0]);
+  const group = (heading, entries, columns, remote) => {
+    const label = document.createElement("p");
+    label.textContent = heading;
+    const grid = document.createElement("div");
+    grid.className = "swap-grid";
+    grid.style.setProperty("--cols", String(Math.max(1, columns || 1)));
+    if (!remote && focus) grid.dataset.focus = focus;
+    for (const target of entries) {
+      const button = document.createElement("button");
+      const position = document.createElement("span"), name = document.createElement("span");
+      const current = target.kind === "self";
+      const where = remote && target.monitorIndex != null ? "모니터 " + target.monitorIndex : target.position;
+      position.textContent = where + (current ? " · 현재" : "");
+      name.textContent = target.kind === "empty" ? "빈 칸으로 이동" : target.title;
+      button.title = position.textContent + " · " + name.textContent;
+      button.append(position, name);
+      if (current) {
+        button.disabled = true;
+        button.setAttribute("aria-current", "true");
+      } else {
+        if (target.kind === "empty") button.dataset.slot = target.slot;
+        else button.dataset.tabId = target.tabId;
+        button.addEventListener("click", () => windowAction("swapCell", undefined, selection(target)));
+      }
+      grid.append(button);
+    }
+    swapPicker.append(label, grid);
+  };
+  group(choices.some(t => t.kind === "empty") ? "교환할 창 또는 빈 칸 선택" : "교환할 창 선택", targets, focus ? 2 : cols, false);
+  if (otherTargets.length) group("다른 모니터", otherTargets, Math.min(2, otherTargets.length), true);
+  swapPicker.hidden = false;
+  swapButton.setAttribute("aria-expanded", "true");
+  status.textContent = "";
+  swapPicker.querySelector("button:enabled")?.focus();
+}
+async function windowAction(action, layoutMode, selection) {
   if (busy) return;
+  if (action === "swapCell" && !selection && !swapPicker.hidden) {
+    closeSwapPicker();
+    return;
+  }
   setBusy(true);
   try {
     const message = {action, tabId};
+    if (action === "swapCell") {
+      if (!selection) {
+        const result = await chrome.runtime.sendMessage({action: "swapTargets", tabId});
+        if (!result?.ok) throw new Error(result?.message || "교환할 창을 확인하지 못했습니다.");
+        selection = chooseSwapTarget(result);
+        if (!selection) return;
+      }
+      Object.assign(message, selection);
+    }
     if (action === "tile") {
       message.mode = layoutMode;
       if (layoutMode === "borderless") message.expectedBorderless = tileActive;
@@ -452,6 +520,7 @@ async function windowAction(action, layoutMode) {
     status.textContent = describeError(error);
   } finally {
     setBusy(false);
+    if (action === "swapCell" && swapPicker.hidden) swapButton.focus();
   }
 }
 toggle.addEventListener("click", () => windowAction("toggle"));

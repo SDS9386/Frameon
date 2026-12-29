@@ -30,6 +30,7 @@
   let bgBypass = false;
   let pointerInside = false;
   let soloButton, moreButton, bypassButton, tools;
+  let swapButton, swapPicker, pendingSwap;
   let label;
   const observers = new Map();
   const frameListeners = new Set();
@@ -837,8 +838,75 @@
   }
   function setToolsOpen(open) {
     if (!tools || open === !tools.hidden) return;
+    if (!open) setSwapPickerOpen(false);
     tools.hidden = !open;
     moreButton.setAttribute("aria-expanded", String(open));
+  }
+  function setSwapPickerOpen(open) {
+    if (!open) {
+      // Closing the tools cancels a lookup, including its one-click shortcut.
+      // A swap already sent to the worker must still block duplicate clicks.
+      if (pendingSwap?.lookup) pendingSwap = null;
+      swapPicker.replaceChildren();
+    }
+    swapPicker.hidden = !open;
+    swapButton.setAttribute("aria-expanded", String(open));
+  }
+  function targetKind(target) {
+    return target.kind ?? (target.current ? "self" : target.empty ? "empty" : "window");
+  }
+  function swapChoice(target, remote = false) {
+    const {position, title, tabId, slot} = target;
+    const kind = targetKind(target);
+    const button = document.createElement("button");
+    button.type = "button";
+    const current = kind === "self";
+    if (current) {
+      button.disabled = true;
+      button.dataset.current = "true";
+    } else {
+      button.dataset.action = "swapTarget";
+    }
+    if (kind === "empty") {
+      button.dataset.slot = slot;
+      button.textContent = position + " · 빈 칸으로 이동";
+    } else {
+      if (!current) button.dataset.tabId = tabId;
+      if (!remote) {
+        const location = document.createElement("span");
+        location.textContent = position + (current ? " · 현재" : "");
+        button.append(location);
+      }
+      const name = document.createElement("span");
+      name.textContent = title;
+      button.append(name);
+      button.title = title;
+    }
+    return button;
+  }
+  function chooseSwapTarget({targets = [], otherTargets = [], cols = 1, preset, focus}) {
+    const choices = targets.filter(t => targetKind(t) !== "self").concat(otherTargets);
+    if (!choices.length) return showNotice("교환할 다른 영상 창이 없습니다.");
+    // Never let a missing ID fall through to the legacy untargeted swap.
+    for (const choice of choices) {
+      const id = targetKind(choice) === "empty" ? choice.slot : choice.tabId;
+      if (!Number.isSafeInteger(id) || id < 0) throw new Error("교환할 창 정보를 확인할 수 없습니다. 다시 시도하세요.");
+    }
+    if (choices.length === 1 && targetKind(choices[0]) === "window") return {targetTabId: choices[0].tabId};
+
+    clearNotice();
+    const grid = document.createElement("section");
+    grid.style.setProperty("--cols", preset === "focus3" ? 2 : Math.max(1, cols));
+    if (preset === "focus3" && focus) grid.dataset.focus = focus;
+    for (const target of targets) grid.append(swapChoice(target));
+    swapPicker.append(grid);
+    if (otherTargets.length) {
+      const heading = document.createElement("p");
+      heading.textContent = "다른 모니터";
+      swapPicker.append(heading);
+      for (const target of otherTargets) swapPicker.append(swapChoice(target, true));
+    }
+    setSwapPickerOpen(true);
   }
   function toggleBgBypass() {
     bgBypass = !bgBypass;
@@ -863,13 +931,15 @@
     if (visible) return ensurePanelOpen(force);
     pointerInside = false;
     setToolsOpen(false);
-    if (label.textContent !== exitHint) {
-      label.textContent = exitHint;
-      label.removeAttribute("data-error");
-    }
+    clearNotice();
     if (panel.matches(":popover-open")) {
       try { panel.hidePopover(); } catch { /* The site may have removed it. */ }
     }
+  }
+  function clearNotice() {
+    if (!label.hasAttribute("data-error")) return;
+    label.textContent = exitHint;
+    label.removeAttribute("data-error");
   }
   function showNotice(message) {
     label.setAttribute("data-error", "");
@@ -884,8 +954,9 @@
   function hideWhenIdle() {
     if (!pointerInside && !panelRoot?.activeElement) showHint(false);
   }
-  function onPanelFocusOut() {
-    // Moving focus between buttons dispatches focusout before the next focus.
+  function onPanelFocusOut(event) {
+    // A native Tab can run microtasks before focus reaches the next button.
+    if (panelRoot.contains(event.relatedTarget)) return;
     const session = sessionId;
     queueMicrotask(() => { if (session === sessionId) hideWhenIdle(); });
   }
@@ -930,6 +1001,26 @@
         button[data-active="true"], button[aria-expanded=true] {
           color:#ffbea8; background:#593a36; box-shadow:inset 0 0 0 1px #ff9474; }
         #tools { margin-top:2px; }
+        #swap-picker:not([hidden]) { display:block; }
+        #swap-picker { contain:inline-size; box-sizing:border-box; max-height:clamp(42px,100vh - 84px,320px);
+          overflow:auto; overscroll-behavior:contain; pointer-events:auto; direction:ltr;
+          margin-top:2px; padding:6px; font-size:clamp(11px,3vw,12px); border-radius:12px; }
+        #swap-picker section { display:grid; gap:4px; grid-template-columns:repeat(var(--cols),minmax(0,1fr)); }
+        @media (min-width:190px) {
+          #swap-picker [data-focus=horizontal] button:first-child { grid-row:span 2; }
+          #swap-picker [data-focus=vertical] button:first-child { grid-column:span 2; }
+        }
+        #swap-picker button { min-width:0; max-width:100%; padding:5px 7px; background:#ffffff10;
+          border:1px solid #ffffff24; border-radius:8px; text-align:start; }
+        #swap-picker button span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        #swap-picker section span:first-child, #swap-picker p { color:#cabfba; font-size:11px; }
+        #swap-picker [data-current=true] { border-color:#ff9474; background:#593a36; cursor:default; }
+        #swap-picker [data-current=true] span:first-child { color:#ffbea8; }
+        #swap-picker [data-slot] { border-style:dashed; border-color:#ffffff78; text-align:center;
+          white-space:normal; word-break:keep-all; overflow-wrap:anywhere; }
+        #swap-picker button:enabled:is(:hover,:focus-visible) { background:#ffffff26; border-color:#ff9474; }
+        #swap-picker p { margin:7px 3px 0; }
+        #swap-picker > button { max-width:calc(100% - 3px); margin:3px 3px 0 0; border-radius:14px; }
         @media (max-width:440px) {
           div { gap:1px; padding:3px; font-size:11px; }
           button { padding:5px 3px; } div > span { padding:0 2px; }
@@ -950,7 +1041,10 @@
           div > span, [data-action=tile] span { display:none; }
           button { min-width:0; padding:3px 1px; white-space:normal; overflow-wrap:anywhere; }
           #tools button:last-child { grid-column:1/-1; }
+          #swap-picker { max-height:max(42px,100vh - 148px); }
+          #swap-picker section { grid-template-columns:repeat(min(2,var(--cols)),minmax(0,1fr)); }
         }
+        @media (max-width:189px) { #swap-picker section { grid-template-columns:minmax(0,1fr); } }
       `;
       const bar = document.createElement("div");
       bar.setAttribute("role", "group");
@@ -988,10 +1082,17 @@
       moreButton.setAttribute("aria-label", "추가 도구");
       moreButton.setAttribute("aria-controls", tools.id);
       moreButton.setAttribute("aria-expanded", "false");
-      button(tools, "swapCell", "칸 교환");
+      swapPicker = document.createElement("div");
+      swapPicker.id = "swap-picker";
+      swapPicker.hidden = true;
+      swapPicker.setAttribute("role", "group");
+      swapPicker.setAttribute("aria-label", "교환할 영상 창 또는 이동할 빈 칸");
+      swapButton = button(tools, "swapCell", "칸 교환");
+      swapButton.setAttribute("aria-controls", swapPicker.id);
+      swapButton.setAttribute("aria-expanded", "false");
       button(tools, "reselect", "본영상 재선택");
       bypassButton = button(tools, "toggleBgBypass", "이 창 절전 끄기");
-      panelRoot.append(styles, bar, tools, label);
+      panelRoot.append(styles, bar, tools, swapPicker, label);
       panelRoot.addEventListener("focusout", onPanelFocusOut);
     }
     if (!panel.isConnected) document.body?.append(panel);
@@ -1532,6 +1633,7 @@
     panel?.remove();
     panel = panelRoot = tileButton = fullscreenButton = label = null;
     soloButton = moreButton = bypassButton = tools = null;
+    swapButton = swapPicker = pendingSwap = null;
     tileActive = false;
     helperAvailable = null;
     hideHint = false;
@@ -1550,8 +1652,9 @@
       return "창 위치를 바꿀 수 없습니다. 창 크기나 화면 경계를 확인한 뒤 다시 시도하세요.";
     return "작업을 완료하지 못했습니다. 확장 메뉴에서 다시 시도하세요.";
   }
-  async function windowAction(action, fromEscape = false) {
+  async function windowAction(action, fromEscape = false, target) {
     const session = sessionId;
+    let swap;
     try {
       if (action === "more") return setToolsOpen(tools.hidden);
       if (action === "toggleBgBypass") return toggleBgBypass();
@@ -1561,7 +1664,22 @@
         else if (count === 1) showNotice("선택할 수 있는 영상이 하나입니다.");
         return;
       }
-      const command = action === "soloAudio" || action === "swapCell" ? {action} : {action, fromEscape};
+      if (action === "swapCell") {
+        if (!target && !swapPicker.hidden) return setSwapPickerOpen(false);
+        if (pendingSwap) return;
+        pendingSwap = swap = {lookup: !target};
+        if (!target) {
+          const list = await chrome.runtime.sendMessage({action: "swapTargets"});
+          if (session !== sessionId || !active || pendingSwap !== swap) return;
+          if (!list?.ok) throw new Error(list?.message || "작업을 완료하지 못했습니다.");
+          target = chooseSwapTarget(list);
+          if (!target) return;
+          swap.lookup = false;
+        }
+      }
+      const command = {action};
+      if (swap) Object.assign(command, target);
+      else if (action !== "soloAudio") command.fromEscape = fromEscape;
       if (action === "tile") command.expectedBorderless = tileActive;
       const result = await chrome.runtime.sendMessage(command);
       if (session !== sessionId || !active) return;
@@ -1569,9 +1687,16 @@
       setSoloAudioLabel(result.soloAudio);
       if (typeof result.fullscreen === "boolean") setFullscreenLabel(result.fullscreen);
       if (typeof result.borderless === "boolean") setBorderlessLabel(result.borderless);
+      if (swap) showHint(false);
     } catch (error) {
-      if (session !== sessionId || !active || !label) return;
+      if (session !== sessionId || !active || !label || (swap && pendingSwap !== swap)) return;
+      if (swap && !swapPicker.hidden) {
+        if (swapPicker.contains(panelRoot.activeElement)) swapButton.focus();
+        setSwapPickerOpen(false);
+      }
       showNotice(describeError(error));
+    } finally {
+      if (swap && pendingSwap === swap) pendingSwap = null;
     }
   }
   window.addEventListener("keydown", handleEscape, {capture: true, signal: lifetime.signal});
@@ -1594,7 +1719,10 @@
         event.preventDefault();
         event.stopImmediatePropagation();
         if (event.detail > 0) control.blur();
-        windowAction(control.dataset.action);
+        const {action, tabId, slot} = control.dataset;
+        if (action === "swapTarget") {
+          windowAction("swapCell", false, tabId !== undefined ? {targetTabId: Number(tabId)} : {targetSlot: Number(slot)});
+        } else windowAction(action);
       }
       return;
     }

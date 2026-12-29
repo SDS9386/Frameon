@@ -2754,7 +2754,164 @@ async function exerciseOrdinarySwap() {
   console.log("PASS worker replies translate Chrome and JavaScript failures and preserve existing Korean messages");
 }
 
+async function exerciseSwapTargets() {
+  await withWorkerFixture(async ({api, chrome, tab, win, events}) => {
+    const main = {left: 0, top: 0, width: 1600, height: 900};
+    const remote = {left: -1280, top: -60, width: 1280, height: 720};
+    const titles = ["  첫   방송 - YouTube - Chrome", "둘째 - SOOP", "셋째 - Twitch",
+      "넷째 : 치지직", "0123456789abcdefghijk - CHZZK", "시크릿"];
+    const tabs = titles.map((title, i) => ({...tab, id: 7 + i, windowId: 2 + i, title, incognito: i === 5}));
+    const windows = [[800, 451], [0, 0], [800, 0], [0, 450], [-1200, 0], [0, 0]].map(([left, top], i) =>
+      ({...win, left, top, width: 800, height: 450, id: tabs[i].windowId, incognito: tabs[i].incognito}));
+    const save = t => api.popupStore.save({tabId: t.id, popup: t.windowId, created: t.id, incognito: t.incognito}, false);
+    for (const t of tabs) await save(t);
+    chrome.tabs.get = async id => ({...tabs.find(t => t.id === id)});
+    chrome.windows.getAll = async () => windows.map((w, i) => ({...w, tabs: [{...tabs[i]}]}));
+    chrome.windows.get = async id => ({...windows.find(w => w.id === id)});
+    chrome.scripting.executeScript = async ({target}) => [{result: windows[target.tabId - 7].left < -100 ? remote : main}];
+    const update = chrome.windows.update = async (id, patch) => ({...Object.assign(windows[id - 2], patch)});
+    const request = (action, fields = {}, content = false) => new Promise(resolve => {
+      const sender = content ? {tab: tabs[0], frameId: 0, url: tab.url} : {};
+      assert.equal(events.receive({action, tabId: content ? 12 : 7, ...fields}, sender, v => resolve(structuredClone(v))), true);
+    });
+    const list = (content = false) => request("swapTargets", {}, content);
+    const exchange = (fields, content) => request("swapCell", fields, content);
+    const initial = structuredClone(windows);
+    const ordinary = await list(true);
+    assert.deepEqual([ordinary.ok, ordinary.borderless, ordinary.cols, ordinary.rows], [true, false, 2, 2]);
+    assert.deepEqual(ordinary.targets.map(t => [t.tabId, t.kind, t.position, t.title]), [
+      [8, "window", "좌상", "둘째"], [9, "window", "우상", "셋째"], [10, "window", "좌하", "넷째"],
+      [7, "self", "우하", "첫 방송"]
+    ]);
+    assert.deepEqual(ordinary.otherTargets.map(t => [t.tabId, t.title]), [[11, "0123456789abc…"]]);
+    tabs[1].title = "";
+    assert.equal((await list()).targets[0].title, "video.test");
+    delete tabs[1].url;
+    assert.equal((await list()).targets[0].title, "영상 창");
+    Object.assign(tabs[1], {url: tab.url, title: titles[1]});
+    for (const targetTabId of [7, 12, 99]) assert.equal((await exchange({targetTabId})).ok, false);
+    assert.equal((await exchange({targetSlot: 0})).ok, false);
+    assert.deepEqual(windows, initial);
+    assert.equal((await exchange({targetTabId: 11}, true)).message, "0123456789abc… 창과 위치를 교환했습니다.");
+    assert.deepEqual(windows.map(w => w.left), [-1200, 0, 800, 0, 800, 0]);
+    await api.perform("undoLayout", 7);
+    assert.deepEqual(windows, initial);
+    console.log("PASS swapTargets orders a grid, shortens titles, isolates private tabs and honors an explicit remote target");
+
+    // A large displacement is not DWM rounding. A manual move between the
+    // two writes must survive, while the other window rolls back.
+    chrome.windows.update = async (id, patch) =>
+      update(id, id === 2 && patch.left === 0 ? {...patch, left: 13} : patch);
+    assert.equal((await exchange({targetTabId: 8})).ok, false);
+    assert.deepEqual(windows, initial);
+    chrome.windows.update = async (id, patch) => {
+      if (id === 3) windows[0].left = 240;
+      return update(id, patch);
+    };
+    assert.equal((await exchange({targetTabId: 8})).ok, false);
+    assert.equal(windows[0].left, 240);
+    assert.deepEqual(windows[1], initial[1]);
+    Object.assign(windows[0], initial[0]);
+
+    // Chrome reports the DWM frame first, then settles a few pixels farther.
+    for (const delta of [-8, 8, 12]) {
+      chrome.windows.update = async (id, patch) => {
+        const result = await update(id, {...patch, left: patch.left + delta, width: patch.width - delta});
+        windows[id - 2].top += 4;
+        return result;
+      };
+      assert.equal((await exchange({targetTabId: 8})).ok, true);
+      assert.deepEqual(windows.slice(0, 2).map(w => w.left), [delta, 800 + delta]);
+      chrome.windows.update = update;
+      assert.equal((await api.perform("undoLayout", 7)).message, "2개 중 2개 창을 되돌렸습니다.");
+      assert.deepEqual(windows, initial);
+    }
+    for (const state of ["maximized", "fullscreen"]) {
+      windows[0].state = state;
+      assert.equal((await exchange({targetTabId: 8})).ok, true);
+      assert.equal(windows[0].state, "normal");
+      await api.perform("undoLayout", 7);
+      assert.equal(windows[0].state, state);
+      chrome.windows.update = async (id, patch) => {
+        if (id === 3) throw Error("Invalid value for bounds");
+        return update(id, patch);
+      };
+      assert.equal((await exchange({targetTabId: 8})).ok, false);
+      assert.deepEqual(windows[0], {...initial[0], state});
+      chrome.windows.update = update;
+    }
+    windows[0].state = "normal";
+    windows[1].state = "minimized";
+    assert.equal((await exchange({targetTabId: 8})).message, "최소화된 창은 복원한 뒤 교환하세요.");
+    windows[1].state = "normal";
+    assert.deepEqual(windows, initial);
+    console.log("PASS swaps accept 8–12px DWM insets and 4px settling, undo and rollback restore maximized/fullscreen states");
+
+    const calls = [];
+    let version = "2.1.0", tokens, layout;
+    chrome.runtime.connectNative = () => {
+      let reply;
+      return {onMessage: {addListener(fn) { reply = fn; }}, onDisconnect: {addListener() {}}, disconnect() {},
+        postMessage(msg) {
+          calls.push(structuredClone(msg));
+          if (msg.type === "apply") tokens = msg.tokens;
+          if (msg.type === "restore") tokens = null;
+          reply({id: msg.id, ok: true, active: !!tokens, count: tokens?.length || 0, version,
+            ...(msg.type === "slots" ? layout : {})});
+        }};
+    };
+    await events.remove(10);
+    const split = () => request("tile", {mode: "borderless"});
+    assert.equal((await split()).ok, true);
+    await save(tabs[3]); // Opened outside the native session.
+    layout = {cols: 2, rows: 2, preset: "grid",
+      slots: [tokens[0], null, tokens[1], tokens[2]].map((token, slot) =>
+        ({token, slot, current: !slot, sameMonitor: true, left: slot % 2 * 800, top: Math.floor(slot / 2) * 450,
+          width: 800, height: 450})),
+      otherMonitors: [{...remote, token: tokens[3], monitorIndex: 2}]};
+    const native = await list(true);
+    assert.deepEqual([native.borderless, native.cols, native.rows, native.preset], [true, 2, 2, "grid"]);
+    assert.deepEqual(native.targets.map(t => [t.slot, t.kind, t.position, t.tabId]), [
+      [0, "self", "좌상", 7], [1, "empty", "우상", null], [2, "window", "좌하", 8], [3, "window", "우하", 9]
+    ]);
+    assert.deepEqual(native.otherTargets.map(t => [t.monitorIndex, t.tabId]), [[2, 11]]);
+    assert.ok(!JSON.stringify(native).includes("FrameonMark-"));
+    assert.equal(calls.at(-1).fromToken, tokens[0]);
+    assert.equal((await exchange({targetSlot: 1}, true)).message, "선택한 빈 칸으로 이동했습니다.");
+    assert.deepEqual(calls.at(-1), {id: calls.at(-1).id, type: "swap", fromToken: tokens[0], toSlot: 1});
+    for (const [targetTabId, index] of [[8, 1], [11, 3]]) {
+      assert.equal((await exchange({targetTabId, targetSlot: 2}, targetTabId === 11)).ok, true);
+      assert.deepEqual(calls.at(-1), {id: calls.at(-1).id, type: "swap", fromToken: tokens[0], toToken: tokens[index]});
+    }
+    const count = calls.length;
+    assert.match((await exchange({targetTabId: 10})).message, /포함되어 있지 않습니다/);
+    assert.equal((await exchange({targetSlot: -1})).ok, false);
+    const get = chrome.tabs.get;
+    chrome.tabs.get = async id => id === 8 ? {...await get(id), windowId: 123} : get(id);
+    assert.equal((await exchange({targetTabId: 8})).ok, false);
+    chrome.tabs.get = get;
+    assert.equal(calls.length, count);
+    layout.preset = "focus3";
+    layout.slots.pop();
+    assert.deepEqual((await list()).targets.map(t => t.position), ["주 화면", "우상", "우하"]);
+    Object.assign(layout.slots[0], {width: 1000});
+    Object.assign(layout.slots[1], {top: 500, left: 0, width: 500});
+    assert.deepEqual((await list()).targets.map(t => t.position), ["주 화면", "좌하", "우하"]);
+    await split();
+    version = "2.0.2";
+    await events.remove(10);
+    await split();
+    await save(tabs[3]);
+    const legacy = await list();
+    assert.equal(legacy.borderless, true);
+    assert.deepEqual(legacy.targets.concat(legacy.otherTargets).map(t => t.tabId).sort((a,b) => a-b), [7, 8, 9, 11]);
+    await split();
+    console.log("PASS native slots, focus3 labels, empty moves, cross-monitor swaps and legacy token-only fallback");
+  });
+}
+
 async function exerciseV2Worker() {
+  await exerciseSwapTargets();
   await exerciseOrdinarySwap();
   await exerciseStaleCompletions();
   const receive = (events, msg) => new Promise(resolve => events.receive(msg, {}, resolve));
@@ -3014,10 +3171,21 @@ async function exerciseV2Chrome() {
           onDisconnect: {addListener() {}}, onMessage: {addListener(fn) { receive = fn; }},
           postMessage(msg) {
             native.calls.push(msg);
-            if (msg.type === "apply") native.active = true;
+            if (msg.type === "apply") {
+              native.active = true;
+              native.tokens = msg.tokens;
+            }
             if (msg.type === "restore") native.active = false;
-            receive({id: msg.id, ok: true, active: native.active, count: native.active ? 3 : 0,
-              version: "2.0.0", recovered: 2, remaining: 0});
+            if (msg.type === "slots") {
+              const [a, b, c] = native.tokens;
+              return receive({id: msg.id, ok: true, active: true, version: "2.1.0", count: native.tokens.length,
+                preset: "grid", cols: 2, rows: b ? 2 : 1,
+                slots: (b ? [a, null, b, null] : [null, a]).map((token, slot) => ({slot, token, current: token === a, sameMonitor: true,
+                  left: slot % 2 * 800, top: Math.floor(slot / 2) * 450, width: 800, height: 450})),
+                otherMonitors: c ? [{token: c, monitorIndex: 2, left: -1024, top: 0, width: 1024, height: 768}] : []});
+            }
+            receive({id: msg.id, ok: true, active: native.active, count: native.active ? native.tokens.length : 0,
+              version: "2.1.0", recovered: 2, remaining: 0});
           }, disconnect() {}
         };
       };
@@ -3029,6 +3197,7 @@ async function exerciseV2Chrome() {
     for (const name of "ABC") {
       const page = await context.newPage();
       await page.goto("https://www.youtube.com/watch?v=" + name);
+      await page.evaluate(name => { document.title = name + " 아주 긴 방송 제목입니다".repeat(5) + " - YouTube"; }, name);
       ids.push(await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, page.url()));
     }
     for (const phase of ["before", "after"]) {
@@ -3066,8 +3235,8 @@ async function exerciseV2Chrome() {
     const op = (action, tabId = ids[0], mode) => worker.evaluate(([a, id, mode]) =>
       enqueue(() => perform(a, id, undefined, undefined, undefined, false, undefined, mode)), [action, tabId, mode]);
     for (const tabId of ids) await op("toggle", tabId);
-    const bounds = () => worker.evaluate(ids => Promise.all(ids.map(async id =>
-      windowBounds(await chrome.windows.get((await record(id)).popup)))), ids);
+    const bounds = (selected = ids) => worker.evaluate(ids => Promise.all(ids.map(async id =>
+      windowBounds(await chrome.windows.get((await record(id)).popup)))), selected);
     const toolbar = await context.newPage();
     await toolbar.setViewportSize({width: 288, height: 600});
     await toolbar.addInitScript(id => {
@@ -3089,8 +3258,25 @@ async function exerciseV2Chrome() {
     await toolbar.locator("#undo-layout:enabled").waitFor();
     const arranged = await bounds();
     assert.deepEqual(arranged.map(w => [w.width, w.height]), [[1040, 900], [560, 450], [560, 450]]);
-    await toolbar.locator("#swap-cell").click();
+    const swapButton = toolbar.locator("#swap-cell"), picker = toolbar.locator("#swap-picker");
+    const pickTab = id => picker.locator('[data-tab-id="' + id + '"]').click();
+    await swapButton.click();
+    await picker.waitFor();
+    assert.equal(await picker.locator("button:enabled").count(), 2);
+    assert.equal(await picker.locator('[aria-current="true"]:disabled').count(), 1);
+    assert.deepEqual(await overflow(toolbar), {page: 0, controls: []});
+    assert.equal(await swapButton.getAttribute("aria-expanded"), "true");
+    await swapButton.click();
+    assert.equal(await picker.isVisible(), false);
+    await swapButton.click();
+    await picker.waitFor();
+    await toolbar.keyboard.press("Escape");
+    assert.equal(await picker.isVisible(), false);
+    assert.equal(await toolbar.evaluate(() => document.activeElement.id), "swap-cell");
+    await swapButton.click();
+    await pickTab(ids[1]);
     await toolbar.waitForFunction(() => !busy);
+    assert.equal(await picker.isVisible(), false);
     assert.deepEqual(await bounds(), [arranged[1], arranged[0], arranged[2]]);
     await toolbar.locator("#undo-layout").click();
     await toolbar.waitForFunction(() => !busy);
@@ -3105,7 +3291,8 @@ async function exerciseV2Chrome() {
         throw Error("Invalid value for bounds. Bounds must be at least 50% within visible screen space.");
       };
     }, ids[0]);
-    await toolbar.locator("#swap-cell").click();
+    await swapButton.click();
+    await pickTab(ids[1]);
     await toolbar.waitForFunction(() => !busy);
     assert.equal(await toolbar.locator("#status").textContent(), "첫 번째 창을 옮기지 못했습니다.");
     assert.deepEqual(await bounds(), arranged);
@@ -3116,6 +3303,12 @@ async function exerciseV2Chrome() {
     await moveSecond({...arranged[1], left: -1000});
     const monitors = await bounds();
     assert.equal(monitors[1].left, -1000);
+    await swapButton.click();
+    await picker.getByText("다른 모니터").waitFor();
+    await pickTab(ids[1]);
+    await toolbar.waitForFunction(() => !busy);
+    assert.deepEqual(await bounds(), [monitors[1], monitors[0], monitors[2]]);
+    await op("undoLayout");
     await op("swapCell");
     assert.deepEqual(await bounds(), [monitors[2], monitors[1], monitors[0]]);
     await op("undoLayout");
@@ -3176,10 +3369,44 @@ async function exerciseV2Chrome() {
     assert.equal(apply.preset, "focus3");
     assert.equal(commands.at(-1).type, "swap");
     assert.equal(commands.at(-1).fromToken, apply.tokens[0]);
+    await swapButton.click();
+    await picker.locator('[data-slot="1"]').waitFor();
+    assert.deepEqual(await overflow(toolbar), {page: 0, controls: []});
+    assert.equal(await picker.locator(".swap-grid").first().evaluate(grid =>
+      getComputedStyle(grid).gridTemplateColumns.split(" ").length), 2);
+    assert.equal(await picker.locator('button[data-tab-id] span:last-child').first().evaluate(el =>
+      el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === "ellipsis"), true);
+    await picker.locator('[data-slot="1"]').click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.equal(await worker.evaluate(() => nativeV2.calls.at(-1).toSlot), 1);
+    await swapButton.click();
+    await pickTab(ids[2]);
+    await toolbar.waitForFunction(() => !busy);
+    assert.equal(await worker.evaluate(() => nativeV2.calls.at(-1).toToken), apply.tokens[2]);
     await op("tile", ids[0], "borderless");
-    console.log("PASS frameless swap uses the active session token and saved preset");
+    console.log("PASS frameless picker at 288px renders clipped titles, empty cells and remote monitors and routes tokens");
+    await op("restore", ids[2]);
+    const pairIds = ids.slice(0, 2);
+    const pair = await bounds(pairIds);
+    await swapButton.click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.equal(await picker.isVisible(), false);
+    assert.deepEqual(await bounds(pairIds), pair.reverse());
+    console.log("PASS a lone nonempty swap target is selected immediately");
+    await op("restore", ids[1]);
+    await op("tile", ids[0], "borderless");
+    await toolbar.reload();
+    await swapButton.click();
+    await picker.locator('[data-slot="0"]').waitFor();
+    assert.equal(await picker.locator("button:enabled").count(), 1);
+    assert.deepEqual(await overflow(toolbar), {page: 0, controls: []});
+    await picker.locator('[data-slot="0"]').click();
+    await toolbar.waitForFunction(() => !busy);
+    assert.equal(await worker.evaluate(() => nativeV2.calls.at(-1).toSlot), 0);
+    await op("tile", ids[0], "borderless");
+    console.log("PASS a lone frameless window can explicitly move into empty slot zero");
     await toolbar.close();
-    for (const tabId of ids) await op("restore", tabId);
+    await op("restore", ids[0]);
     await exerciseV2Manager(context, worker, url);
   } finally {
     await context.close();
