@@ -1730,7 +1730,7 @@ async function exerciseDisplay() {
     await worker.evaluate(() => pending);
     await page.mouse.move(30, 180);
     assert.equal(await hint(page).count(), 0);
-    await page.mouse.move(30, 12);
+    await page.mouse.move(30, 40);
     await hint(page).waitFor({state: "attached"});
     assert.equal(await miniLabel(tab), "전체화면 해제");
     await op("toggleFullscreen");
@@ -2634,7 +2634,7 @@ async function failedFit({chrome, api, win, tab, events, messages, local}) {
   console.log("PASS D-EXT-14 external fullscreen exit synchronizes the player and previous state");
 }
 async function exerciseHelperCache() {
-  for (const [cached, apiPresent] of [[true, true], [false, true], [true, false]]) {
+  for (const [cached, apiPresent, hidden] of [[true, true, false], [false, true, true], [true, false, false]]) {
     let connections = 0;
     const connectNative = apiPresent ? () => { connections++; throw Error("unexpected native probe"); } : undefined;
     const session = {helperAvailable: cached};
@@ -2642,6 +2642,7 @@ async function exerciseHelperCache() {
       const expected = apiPresent && cached;
       const initial = messages.filter(m => m.method === "config");
       assert.deepEqual(initial.map(m => [m.helper, m.borderless]), [[expected, false]]);
+      assert.equal(initial[0].hideHint, hidden);
       assert.equal(initial[0].suspend, false);
       await api.registerSite(origin);
       const reply = await new Promise(resolve => events.receive({action: "resume"},
@@ -2650,6 +2651,7 @@ async function exerciseHelperCache() {
       await api.waitNative();
       assert.equal(messages.at(-1).method, "start");
       assert.equal(messages.at(-1).helper, expected);
+      assert.equal(messages.at(-1).hideHint, hidden);
       assert.equal(messages.at(-1).suspend, false);
       assert.equal(connections, 0);
       assert.equal(session.helperAvailable, expected);
@@ -2659,9 +2661,12 @@ async function exerciseHelperCache() {
         assert.equal(response.ok, false);
         assert.equal(response.message, "배포 폴더에서 보더리스 도우미 설치.bat를 실행하세요.");
       }
-    }, {session, connectNative, suspend: false});
+    }, {session, connectNative, suspend: false, beforeStartup({local}) {
+      if (hidden) local["hide-top-hint"] = true;
+    }});
   }
   console.log("PASS worker restart and document resume reuse session availability unless the native API is missing");
+  console.log("PASS worker reconciliation and document resume restore both visible and hidden hover preferences");
 }
 async function pendingNative({chrome, api, events, tab, advance}) {
   const calls = [];

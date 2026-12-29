@@ -52,7 +52,7 @@ const popupStore = {
         delete item.preFullscreenState;
         await windowRecords.set({[key(item.tabId)]: item});
       }
-      await player(item.tabId, "config", undefined, undefined, undefined, fullscreen, undefined,
+      await player(item.tabId, "config", undefined, undefined, records["hide-top-hint"] === true, fullscreen, undefined,
         borderlessFor(win.incognito), helperForPlayer(win.incognito), records["suspend-background"] !== false);
     }));
   }

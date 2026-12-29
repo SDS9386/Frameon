@@ -678,7 +678,7 @@ async function exerciseControlInteraction(fixture) {
       await evaluate("globalThis.sent=[];chrome.runtime.sendMessage=async m=>{sent.push(m.action);return {ok:true}};0");
       const hint = page.locator("body>div:popover-open");
       const center = page.viewportSize().width / 2;
-      await page.mouse.move(2, 17);
+      await page.mouse.move(2, 49);
       assert.equal(await hint.count(),0);
       await page.mouse.down();
       await page.mouse.move(2, 6);
@@ -693,10 +693,10 @@ async function exerciseControlInteraction(fixture) {
       assert.equal(await hint.count(),1);
       await page.mouse.move(5, 100);
       assert.equal(await hint.count(),0);
-      await page.mouse.move(5, 16);
+      await page.mouse.move(5, 48);
       assert.equal(await hint.count(),1);
       await page.mouse.move(5, 100);
-      console.log("PASS the mini bar opens in empty toolbar space at y=8 and stays closed over the toolbar button");
+      console.log("PASS the mini bar opens in empty toolbar space through y=48 and stays closed over the toolbar button");
       const labels = ["Mute","Volume","Fullscreen (Settings)","Settings","Theater mode","PiP","자막","화질"];
       for (const label of labels) {
         await page.locator("#action").evaluate((el, label) => { el.ariaLabel = label; }, label);
@@ -791,6 +791,9 @@ async function exerciseAdaptiveLayout(fixture) {
     assert.equal(await evaluate("scans"),0);
     assert.equal(await page.locator("article:popover-open").count(),0);
     assert.ok((await geometry())[3] > 0);
+    await page.mouse.move(30,36);
+    assert.equal(await page.locator("body > div:popover-open").count(),1,"layout rollback keeps the bar available");
+    await page.mouse.move(30,150);
     await sheet("article{display:flex;flex-direction:column}");
     await page.locator("article:popover-open").waitFor();
     assert.deepEqual(await geometry(), [0,0,800,420,true]);
@@ -1020,6 +1023,253 @@ async function exerciseMenuVisibility(fixture) {
     });
 }
 
+async function exerciseHoverBar(fixture) {
+  const css = '<style>article{position:relative;width:480px;height:270px}video{display:block;width:100%;height:100%}' +
+    '#surface{position:absolute;inset:0;width:100%;height:100%;padding:0;border:0}' +
+    '#title{position:absolute;top:0;left:10%;width:80%;height:34px}' +
+    '#share,#close{position:absolute;top:0;width:72px;height:32px}#share{left:0}#close{right:0}</style>';
+  const visible = page => page.locator("body>div[popover]").evaluate(el =>
+    el.matches(":popover-open") && !el.inert && getComputedStyle(el).opacity === "1");
+  for (const [route, attr, surface] of [
+    ["www.youtube.com/watch?v=hint","id=movie_player","div role=button"],
+    ["chzzk.naver.com/live/hint","class=pzp","button"],
+    ["www.twitch.tv/hint","class=video-player","div role=button"],
+    ["play.sooplive.com/hint/123","id=player","button"],
+    ["custom.example/hint","class=video-js role=button","div role=button"]
+  ]) {
+    await fixture(route, css + "<article " + attr + "><video></video><" + surface +
+      " id=surface aria-label=Play></" + surface.split(" ")[0] + ">" +
+      '<a id=title href="#link">방송 제목</a><button id=share><span>Share</span></button>' +
+      '<button id=close aria-label="닫기">×</button></article>',
+      async ({page, player}) => {
+        await page.setViewportSize({width:1280,height:720});
+        await page.mouse.move(32,170);
+        await page.evaluate(() => {
+          window.hits = [];
+          for (const id of ["share","title","close"]) document.getElementById(id).onclick = e => {
+            e.preventDefault();
+            if (e.isTrusted) hits.push(id);
+          };
+        });
+        assert.ok((await player("open",{borderless:true})).ok);
+        for (const x of [35,640,1240]) {
+          await page.mouse.move(x,160);
+          await page.mouse.click(x,20);
+          assert.equal(await visible(page),false,route);
+        }
+        assert.deepEqual(await page.evaluate(() => hits),["share","title","close"]);
+        await page.mouse.move(640,6);
+        assert.equal(await visible(page),true,route);
+        await page.mouse.move(180,12);
+        await page.mouse.move(36,9);
+        assert.equal(await visible(page),true,route);
+        await page.mouse.move(24,200);
+        assert.equal(await visible(page),false);
+        assert.equal(await page.evaluate(() => document.elementFromPoint(16,44).id),"surface");
+        await page.mouse.move(16,44);
+        assert.equal(await visible(page),true,route);
+        await page.mouse.move(16,150);
+        await page.mouse.move(1200,28);
+        assert.equal(await visible(page),true,route);
+      });
+  }
+  console.log("PASS hover over full-size play layers works across five adapters, protects direct site clicks and crosses wide titles");
+
+  const base = css + '<article class=video-js><video controls></video></article>';
+  await fixture("custom.example/shadow-hover", css +
+    '<article class=video-js><video controls></video><section style="position:absolute;inset:0"></section></article>',
+    async ({page,player}) => {
+      const host = page.locator("section");
+      await host.evaluate(el => {
+        el.attachShadow({mode:"open"}).innerHTML = '<div role=button style="position:absolute;inset:0">' +
+          '<button style="position:absolute;top:0;left:40%;width:20%;height:38px"><span>Share</span></button></div>';
+        el.shadowRoot.querySelector("button").onclick = () => { window.hit = true; };
+      });
+      await page.mouse.move(20,150);
+      await player("open");
+      await page.mouse.move(-5,-5);
+      await page.mouse.click(640,20);
+      assert.equal(await page.evaluate(()=>window.hit),true);
+      assert.equal(await visible(page),false);
+      // A non-composed pointerenter on the host may be the only entry signal.
+      const enter = x => host.evaluate((el,x) => el.dispatchEvent(new PointerEvent("pointerenter",
+        {view:window,clientX:x,clientY:30,pointerType:"mouse"})),x);
+      const other = await page.context().newPage();
+      try {
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send("Emulation.setFocusEmulationEnabled",{enabled:false});
+        await other.bringToFront();
+        assert.equal(await page.evaluate(()=>document.hasFocus()),false);
+        await enter(640);
+        assert.equal(await visible(page),false);
+        await enter(20);
+        assert.equal(await visible(page),true);
+        assert.equal(await page.evaluate(()=>document.hasFocus()),false);
+      } finally { await other.close(); }
+      console.log("PASS lone shadow host entry in an unfocused window distinguishes Share from the play surface");
+    });
+
+  await fixture("custom.example/entry", base, async ({page, player, evaluate}) => {
+    await page.mouse.move(20,120);
+    await player("open");
+    await page.waitForTimeout(220);
+    await evaluate(`globalThis.host=document.querySelector("body>div[popover]");
+      globalThis.fire=(type,y,extra={})=>document.querySelector("video").dispatchEvent(
+        new PointerEvent(type,{view:window,clientX:15,clientY:y,pointerType:"mouse",...extra}));
+      globalThis.opened=()=>host.isConnected && !host.inert && host.style.opacity==="1" && host.matches(":popover-open");0`);
+    for (const type of ["pointerenter","pointerover","mouseover"]) {
+      assert.equal(await evaluate('fire("pointermove",150); fire("'+type+'",32);opened()'),true,type);
+      assert.equal(await evaluate('fire("pointercancel",32); fire("pointerout",32);opened()'),true);
+    }
+    await page.mouse.move(10,-1);
+    assert.equal(await visible(page),false);
+    await page.mouse.move(15,28);
+    assert.equal(await visible(page),true);
+    assert.equal(await evaluate('fire("pointermove",120); fire("pointermove",4,{pointerType:"touch"});opened()'),false);
+    assert.equal(await evaluate('fire("pointermove",42,{buttons:1});opened()'),false);
+    await page.setViewportSize({width:200,height:120});
+    await page.mouse.move(15,40);
+    assert.equal(await visible(page),false);
+    await page.mouse.move(15,30);
+    assert.equal(await visible(page),true);
+    await page.setViewportSize({width:1280,height:720});
+    await page.waitForTimeout(260);
+    const costs = await evaluate(`(() => {
+      const proto=Element.prototype, style=CSSStyleDeclaration.prototype;
+      const rect=proto.getBoundingClientRect, get=style.getPropertyValue, query=document.querySelectorAll;
+      let boxes=0, reads=0, scans=0, toggles=0;
+      host.addEventListener("beforetoggle",()=>toggles++);
+      proto.getBoundingClientRect=function(){boxes++;return rect.call(this)};
+      style.getPropertyValue=function(name){if(name==="width")reads++;return get.call(this,name)};
+      document.querySelectorAll=function(s){if(s==="*")scans++;return query.call(this,s)};
+      try {
+        for(let i=0;i<120;i++)fire("pointermove",20+i%25);
+        return [opened(),boxes,reads,scans,toggles];
+      } finally {
+        proto.getBoundingClientRect=rect;style.getPropertyValue=get;delete document.querySelectorAll;
+      }
+    })()`);
+    assert.deepEqual(costs,[true,0,0,0,0]);
+    console.log("PASS fast entry, in-document pointer loss, touch, drag and 120px windows respect the hover band");
+    console.log("PASS 120 moves in the empty hover band cause zero geometry reads, width reads, full scans or popover toggles");
+  });
+
+  await fixture("custom.example/layers", base +
+    '<section id=layer popover=manual style="position:fixed;inset:0;margin:0;width:100%;height:65px"></section>' +
+    '<dialog><button>OK</button></dialog>', async ({page, player, evaluate}) => {
+      await page.mouse.move(20,160);
+      await player("open");
+      await page.mouse.move(20,30);
+      await evaluate(`globalThis.host=document.querySelector("body>div[popover]");
+        globalThis.ui=chrome.dom.openOrClosedShadowRoot(host);
+        globalThis.onTop=()=>{
+          const b=ui.querySelector("button"),r=b.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+          return host.isConnected && !host.inert && host.style.opacity==="1" && host.matches(":popover-open") &&
+            document.elementFromPoint(x,y)===host && ui.elementFromPoint(x,y)===b;
+        };0`);
+      assert.equal(await evaluate("onTop()"),true);
+      for (const damage of ["host.remove()", "host.hidePopover()", "host.removeAttribute('popover')",
+        "host.inert=true", "host.style.opacity='0'"]) {
+        // Same task: a delayed layout refresh cannot mask a broken hover.
+        assert.equal(await evaluate(damage + ';document.querySelector("video").dispatchEvent(' +
+          'new PointerEvent("pointermove",{view:window,clientX:20,clientY:34}));onTop()'),true,damage);
+      }
+      const layer = page.locator("#layer");
+      await layer.evaluate(el=>el.showPopover());
+      assert.equal(await evaluate("onTop()"),false);
+      await page.mouse.move(40,30);
+      assert.equal(await evaluate("onTop()"),true);
+      await layer.evaluate(el=>el.hidePopover());
+      await page.locator("article").evaluate(el=>el.hidePopover());
+      await page.locator("article:popover-open").waitFor();
+      assert.equal(await evaluate("onTop()"),true);
+      for (const role of ["menu","listbox","dialog"]) {
+        await page.mouse.move(20,140);
+        await layer.evaluate((el,role)=>{el.setAttribute("role",role);el.showPopover()},role);
+        await page.mouse.move(20,6);
+        assert.equal(await visible(page),false,role);
+        await layer.evaluate(el=>el.hidePopover());
+      }
+      await page.locator("dialog").evaluate(el=>el.showModal());
+      await page.mouse.move(25,4);
+      assert.equal(await visible(page),false);
+      await page.locator("dialog").evaluate(el=>el.close());
+      await page.mouse.move(30,4);
+      assert.equal(await evaluate("onTop()"),true);
+      console.log("PASS immediate host repair and one-shot top-layer recovery respect menus, modal dialogs and player re-promotion");
+    });
+
+  await fixture("custom.example/scaling",base, async ({page,player}) => {
+    const cdp = await page.context().newCDPSession(page);
+    await player("open",{borderless:true,fullscreen:true});
+    for (const [width,height,deviceScaleFactor] of [[2560,1440,1.5],[1280,720,1.5],[1280,720,1]]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor,mobile:false});
+      assert.deepEqual(await page.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio]),[width,height,deviceScaleFactor]);
+      await page.mouse.move(95,100);
+      await page.mouse.move(95,49);
+      assert.equal(await visible(page),false);
+      await page.mouse.move(95,44);
+      assert.equal(await visible(page),true);
+    }
+    console.log("PASS the hover band uses CSS pixels at 4K 150% and in scaled and unscaled split windows");
+  });
+
+  const frameHTML = '<iframe srcdoc="<style>body{margin:0}button{position:absolute;left:40%;top:0;width:20%;height:38px}</style>' +
+    '<article class=video-js><video width=480 height=270></video><button>Share</button></article>"></iframe>';
+  for (const html of [frameHTML, '<section><template shadowrootmode=open>' + frameHTML + '</template></section>']) {
+    await fixture("custom.example/frame-hover", html, async ({page,player,evaluate}) => {
+      const frame = page.frameLocator("iframe");
+      await frame.locator("button").waitFor();
+      await frame.locator("button").evaluate(el => { el.onclick = () => { el.textContent = "Clicked"; }; });
+      await player("open");
+      await frame.locator("article:popover-open").waitFor();
+      await page.mouse.move(-5,-5);
+      await page.mouse.click(640,20);
+      assert.equal(await visible(page),false,"first frame action");
+      assert.equal(await frame.locator("button").textContent(),"Clicked");
+      await page.mouse.move(20,160);
+      await page.mouse.move(20,38);
+      assert.equal(await visible(page),true,"frame");
+      const [x,y] = await evaluate(`(() => {
+        const h=document.querySelector("body>div[popover]"),ui=chrome.dom.openOrClosedShadowRoot(h);
+        const r=ui.querySelector("[data-action=more]").getBoundingClientRect();
+        return [r.x+r.width/2,r.y+r.height/2];
+      })()`);
+      await page.mouse.move(x,y);
+      assert.equal(await visible(page),true,"crossing out of frame to panel");
+      await page.mouse.click(x,y);
+      assert.equal(await evaluate('chrome.dom.openOrClosedShadowRoot(document.querySelector("body>div[popover]")).querySelector("#tools").hidden'),false);
+      await page.mouse.move(25,180);
+      assert.equal(await visible(page),false,"back to frame");
+    });
+  }
+  console.log("PASS same-origin frames in light and shadow DOM protect Share and allow crossing to the bar");
+
+  await fixture("custom.example/linked-top", css +
+    '<article class=video-js><video width=480 height=270></video><button aria-controls=menu ' +
+    'style="position:absolute;bottom:0">Settings</button></article>' +
+    '<section id=menu hidden role=menu style="position:fixed;top:0;left:25%;width:50%;height:80px">' +
+    '<button>720p</button></section>', async ({page,player,evaluate}) => {
+      await player("open");
+      await page.mouse.move(10,30);
+      const top = () => evaluate(`(() => {
+        const h=document.querySelector("body>div[popover]");
+        const b=chrome.dom.openOrClosedShadowRoot(h).querySelector("button").getBoundingClientRect();
+        return document.elementFromPoint(b.x+b.width/2,b.y+b.height/2)===h;
+      })()`);
+      assert.equal(await top(),true);
+      await page.locator("#menu").evaluate(el=>{ el.hidden=false; });
+      await page.locator("#menu:popover-open").waitFor();
+      assert.equal(await top(),false);
+      await page.mouse.move(15,32);
+      assert.equal(await top(),true);
+      await page.mouse.move(640,3);
+      assert.equal(await visible(page),false);
+      assert.equal(await page.locator("#menu:popover-open").count(),1);
+      console.log("PASS a raised player portal yields the top layer on hover outside it, keeps the edge inside its menu");
+    });
+}
+
 async function exercisePlayerTools(context, worker, extensionId) {
   const base = '<main><article class="video-js"><video width="420" height="240"></video>' +
     '<button id="play">Play</button></article></main><aside>chat</aside>';
@@ -1055,6 +1305,7 @@ async function exercisePlayerTools(context, worker, extensionId) {
   await exerciseAdaptiveLayout(fixture);
   await exerciseControlUpdates(fixture);
   await exerciseMenuVisibility(fixture);
+  await exerciseHoverBar(fixture);
   await exerciseControlInteraction(fixture);
   for (const [route, attr] of [
     ["www.youtube.com/watch?v=A", 'id="movie_player"'], ["chzzk.naver.com/live/a", 'class="pzp"'],
@@ -2606,6 +2857,10 @@ async function run() {
     await toggle();
     await page.evaluate(() => history.pushState({}, "", "/watch?v=two"));
     await settle();
+    await page.mouse.move(20,150);
+    await page.mouse.move(20,42);
+    assert.equal(await hint.count(),1,"the bar remains available during navigation");
+    await page.mouse.move(20,150);
     await evaluate("fullScans = widthReads = 0");
     await page.evaluate(async () => {
       const chat = document.body.appendChild(document.createElement("aside"));

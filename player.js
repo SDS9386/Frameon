@@ -30,6 +30,8 @@
   let sessionId = 0;
   let bgBypass = false;
   let pointerInside = false;
+  let panelCovered = false;
+  const hoverEvents = ["pointermove", "pointerover", "pointerenter", "mouseover"];
   let moreButton, bypassButton, tools;
   let swapButton, swapPicker, pendingSwap, pickerMode;
   let label;
@@ -148,8 +150,8 @@
     root.removeEventListener("fullscreenchange", onFullscreenChange, true);
     root.defaultView?.removeEventListener("resize", onVisualChange);
     root.removeEventListener("slotchange", onSlotChange);
-    root.removeEventListener("pointermove", trackPointer, true);
-    root.removeEventListener("pointerout", leaveDocument, true);
+    for (const type of hoverEvents) root.defaultView?.removeEventListener(type, trackPointer, true);
+    if (root === document) root.removeEventListener("pointerleave", leaveDocument);
     root.removeEventListener("loadedmetadata", onMetadata, true);
     root.removeEventListener("load", onSheetLoad, true);
     if (root.nodeType === Node.DOCUMENT_NODE && root !== document) {
@@ -1024,12 +1026,18 @@
   }
   function onPortalChange(event) {
     const el = event.target;
+    // The top layer is ordered by insertion, not z-index. Remember an
+    // intervening popup once, including our own promoted players and menus.
+    if (event.type === "beforetoggle" && event.newState === "open" && el !== panel &&
+        el.ownerDocument === document && el.hasAttribute("popover") && panel?.matches(":popover-open")) {
+      panelCovered = true;
+    }
     if (linkedMenus.get(el)?.raised) {
       if (event.type === "toggle" && event.newState === "closed") syncMenus();
       return;
     }
     if (el === panel) {
-      if (event.type === "toggle" && event.newState === "closed") setToolsOpen(false);
+      if (event.type === "toggle" && event.newState === "closed" && !el.matches(":popover-open")) setToolsOpen(false);
       return;
     }
     if (!el.matches?.("dialog, [popover]")) return;
@@ -1512,20 +1520,26 @@
     return {ok: true, bgBypass};
   }
   function ensurePanelOpen(force = false) {
-    if (!active || !panel?.isConnected || panel.inert || document.fullscreenElement || (hideHint && !force)) return;
+    if (!active || !panel || panel.inert || document.fullscreenElement || (hideHint && !force)) return;
     try {
+      if (!panel.isConnected) controls();
       if (panel.getAttribute("popover") !== "manual") panel.setAttribute("popover", "manual");
+      const focused = panelCovered && panelRoot.activeElement;
+      if (panelCovered && panel.matches(":popover-open")) panel.hidePopover();
       if (!panel.matches(":popover-open")) panel.showPopover();
+      panelCovered = false;
+      if (focused) focused.focus({preventScroll: true});
     } catch { /* A blocked hint must not interrupt player observation. */ }
   }
   function showHint(visible, force = false) {
     if (!panel || (visible && (document.fullscreenElement || (hideHint && !force)))) return;
     const opacity = visible ? "1" : "0";
-    if (panel.style.opacity !== opacity) {
+    if (panel.style.opacity !== opacity || panel.style.getPropertyPriority("opacity") !== "important") {
       panel.style.setProperty("opacity", opacity, "important");
-      panel.inert = !visible;
     }
+    if (panel.inert === visible) panel.inert = !visible;
     if (visible) return ensurePanelOpen(force);
+    panelCovered = false;
     pointerInside = false;
     setToolsOpen(false);
     clearNotice();
@@ -1557,26 +1571,74 @@
     const session = sessionId;
     queueMicrotask(() => { if (session === sessionId) hideWhenIdle(); });
   }
+  const hintMenu = menuRole + ',dialog,[aria-modal=true],[role=alertdialog],[role^=menuitem],[role=option]';
+  const hintControl = 'button,a[href],input,select,textarea,summary,[contenteditable=true],' +
+    '[role=button],[role=slider],[role=link]';
+  function hoverPath(event) {
+    const path = event.composedPath();
+    let hit = path[0];
+    // pointerenter does not cross a shadow boundary. On a host-only entry
+    // include the actual hit, so a small action still gets the first click.
+    if (event.type === "pointerenter" && hit === event.target && hit.shadowRoot) {
+      while (hit.shadowRoot) {
+        const next = hit.shadowRoot.elementFromPoint(event.clientX, event.clientY);
+        if (next?.getRootNode() !== hit.shadowRoot) break;
+        hit = next;
+      }
+      for (let node = hit; node && node !== event.target; node = composedParent(node)) path.push(node);
+    }
+    // Chrome enters the iframe element before its inner button. Let the
+    // observed child document decide from the actual pointer target.
+    if (hit.localName === "iframe" && observers.has(hit.contentDocument)) return null;
+    return path;
+  }
+  function blocksHint(path, top) {
+    if (path.some(el => el.matches?.(hintMenu) || linkedMenus.get(el)?.visible)) return true;
+    // Let users reach an open bar across title links and gaps between its
+    // buttons. The very edge also works when a site fills the entire header.
+    if (top <= 6 || (!panel.inert && panel.matches(":popover-open") && panel.style.opacity === "1")) return false;
+    return path.some(el => {
+      if (!el.matches?.(hintControl) || discovery?.path?.has(el)) return false;
+      if (!el.matches("button,[role=button]")) return true;
+      // A click-to-play surface can itself be a button. Only measure actual
+      // button candidates on entry, and still protect a small nested action.
+      const {width, height} = el.getBoundingClientRect();
+      const view = el.ownerDocument.defaultView;
+      return width * height < view.innerWidth * view.innerHeight * 0.3;
+    });
+  }
   function trackPointer(event) {
-    if (document.fullscreenElement || !panel) return;
+    if (!active || !panel || document.fullscreenElement || (hideHint && panel.inert) ||
+        event.pointerType === "touch" || event.sourceCapabilities?.firesTouchEvents) return;
+    if (event.type !== "pointermove" && event.relatedTarget) return;
     let top = event.clientY;
-    for (let win = event.view; win && win !== window; win = win.parent) {
+    const view = event.view || event.target.ownerDocument?.defaultView || event.currentTarget;
+    for (let win = view; win && win !== window; win = win.parent) {
       const frame = win.frameElement;
       if (!frame) return;
-      top += frame.getBoundingClientRect().top + frame.clientTop;
+      // Promoted enclosing frames are fixed, borderless and fill the viewport.
+      if (!promoted.has(frame)) top += frame.getBoundingClientRect().top + frame.clientTop;
     }
-    // Let the site's controls receive the first click, even near the top edge.
-    // Once expanded, cover the gap between the edge, tools and target picker.
-    const blocked = event.target !== panel && top <= 16 && event.composedPath().some(el =>
-      el.matches?.('button,a[href],input,select,textarea,summary,[contenteditable=true],[role=button],' +
-        '[role=slider],[role=link],[role=menu],[role=menuitem],[role=listbox],[role=dialog],dialog'));
-    pointerInside = event.pointerType !== "touch" && !event.buttons && !blocked && top >= 0 &&
-      (top <= 16 || (!panel.inert && top <= panel.getBoundingClientRect().bottom + 2));
+    const band = Math.min(48, Math.max(24, window.innerHeight / 4));
+    // On entry Chrome dispatches pointerenter once per ancestor. Only the
+    // actual hit may activate the bar, never a toolbar surrounding a button.
+    if (event.type === "pointerenter" && (top > band || !event.target.matches ||
+        view.document.elementFromPoint(event.clientX, event.clientY) !== event.target)) return;
+    let inside = !event.buttons && top >= 0 &&
+      (top <= band || (!panel.inert && (event.target === panel || top <= panel.getBoundingClientRect().bottom + 2)));
+    if (inside && event.target !== panel) {
+      const path = hoverPath(event);
+      if (!path) return;
+      inside = !blocksHint(path, top);
+    }
+    pointerInside = inside;
     if (pointerInside) showHint(true);
     else if (!panel.inert) hideWhenIdle();
   }
   function leaveDocument(event) {
-    if (!event.relatedTarget) {
+    // A null pointerout target is also common at frame and shadow boundaries.
+    // Only leaving the outer document ends a hover across those boundaries.
+    if (!event.relatedTarget && event.pointerType !== "touch") {
       pointerInside = false;
       hideWhenIdle();
     }
@@ -1879,7 +1941,6 @@
     if (transition !== pendingNavigation) watchNavigation();
     const result = discovery;
     if (requirePlayer && !result.best) throw new Error("영상 창을 여는 동안 플레이어가 사라졌습니다. 다시 시도하세요.");
-    const previous = [...promoted].filter(el => el.matches(":popover-open"));
     // Only external removals should retry a failed promotion. Layout itself can
     // add and remove the attribute synchronously when native showPopover throws.
     waitingPopovers.disconnect();
@@ -1908,9 +1969,6 @@
       if (requirePlayer) throw error;
     }
     controls();
-    if (panel.isConnected && panel.matches(":popover-open") && [...promoted].some(el => !previous.includes(el))) {
-      try { panel.hidePopover(); } catch { /* The site may already have dismissed it. */ }
-    }
     ensurePanelOpen(label.hasAttribute("data-error"));
     syncObservers(result);
   }
@@ -2183,8 +2241,8 @@
     root.defaultView?.addEventListener("resize", onVisualChange);
     if (root.host) root.addEventListener("slotchange", onSlotChange);
     if (root.nodeType === Node.DOCUMENT_NODE) {
-      root.addEventListener("pointermove", trackPointer, {capture: true, passive: true});
-      root.addEventListener("pointerout", leaveDocument, true);
+      for (const type of hoverEvents) root.defaultView?.addEventListener(type, trackPointer, {capture: true, passive: true});
+      if (root === document) root.addEventListener("pointerleave", leaveDocument);
     }
     root.addEventListener("loadedmetadata", onMetadata, true);
     root.addEventListener("load", onSheetLoad, true);
