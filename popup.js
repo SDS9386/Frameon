@@ -102,9 +102,12 @@ function updateLayoutButtons() {
   $("#tile-grid").disabled = busy || !tileOpenCount || tileActive;
   $("#layout-preset").disabled = busy || !tileOpenCount;
   $("#apply-preset").disabled = busy || !tileOpenCount || tileActive;
-  $("#solo-audio").disabled = busy || !currentPlayer;
-  swapButton.disabled = busy || !currentPlayer || (!tileActive && tileOpenCount < 2);
-  $("#undo-layout").disabled = busy || !canUndo || tileActive;
+  const canSwap = currentPlayer && (tileActive || tileOpenCount >= 2);
+  const undoAvailable = canUndo && !tileActive;
+  $("#placement-actions").hidden = !canSwap && !undoAvailable;
+  swapButton.hidden = !canSwap;
+  swapButton.disabled = busy || !canSwap;
+  $("#undo-layout").disabled = busy || !undoAvailable;
   $("#reselect").disabled = $("#bg-bypass").disabled = busy || !currentPlayer;
   $("#tile-action").disabled = busy || (!tileOpenCount && !tileActive);
 }
@@ -398,7 +401,7 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape" && !event.isComposing && !swapPicker.hidden) {
     event.preventDefault();
     closeSwapPicker();
-    swapButton.focus();
+    if (!swapButton.disabled) swapButton.focus();
     return;
   }
   if (event.key !== "Escape" || event.isComposing || (!editing && registration.hidden && !standalone)) return;
@@ -412,8 +415,6 @@ function showWindowActions(active, fullscreen, openCount, borderless) {
   currentPlayer = active === true;
   if (swapPicker.hidden === false && (!active || tileActive !== borderless || openCount !== tileOpenCount)) closeSwapPicker();
   $("#player-actions").hidden = !active;
-  $("#listening-actions").hidden = !active && !canUndo;
-  $("#swap-cell").hidden = $("#solo-audio").hidden = !active;
   if (openCount !== undefined) {
     const tile = $("#tile-action");
     tileOpenCount = openCount;
@@ -423,8 +424,8 @@ function showWindowActions(active, fullscreen, openCount, borderless) {
     $("#screen-scope").hidden = !openCount || tileActive;
     tile.textContent = tileActive ? "프레임리스 해제" : "프레임리스";
     tile.classList.toggle("active", tileActive);
-    updateLayoutButtons();
   }
+  updateLayoutButtons();
   toggle.textContent = active ? "일반 탭으로 복구" : "영상 창 열기";
   $("#window-actions").hidden = !active;
   if (fullscreen !== undefined) $("#fullscreen").textContent = fullscreen ? "전체화면 해제" : "전체화면 (상단 바 숨김)";
@@ -439,8 +440,6 @@ function showToggle(result) {
     timeout: "도우미 응답이 늦습니다. 사이트 관리에서 다시 확인하세요."
   })[result.helperReason] || (result.helperOutdated ? "도우미를 최신 버전으로 업데이트하세요." : "");
   if (result.layoutPreset) setPreset(result.layoutPreset);
-  $("#solo-audio").textContent = result.soloAudio ? "소리 복원" : "이 창만 듣기";
-  $("#solo-audio").setAttribute?.("aria-pressed", String(!!result.soloAudio));
   if (typeof result.bgBypass === "boolean")
     $("#bg-bypass").textContent = result.bgBypass ? "이 창 절전 복원" : "이 창 절전 해제";
   showWindowActions(result.active, result.fullscreen, result.openCount, result.borderless);
@@ -520,7 +519,7 @@ async function windowAction(action, layoutMode, selection) {
     status.textContent = describeError(error);
   } finally {
     setBusy(false);
-    if (action === "swapCell" && swapPicker.hidden) swapButton.focus();
+    if (action === "swapCell" && swapPicker.hidden && !swapButton.disabled) swapButton.focus();
   }
 }
 toggle.addEventListener("click", () => windowAction("toggle"));
@@ -529,7 +528,7 @@ $("#fullscreen").addEventListener("click", () => windowAction("toggleFullscreen"
 $("#tile-grid").addEventListener("click", () => windowAction("tile", "grid"));
 $("#apply-preset").addEventListener("click", () =>
   windowAction("tile", $("#current-monitor").checked ? "preset-current" : "preset"));
-for (const [id, action] of [["solo-audio", "soloAudio"], ["swap-cell", "swapCell"],
+for (const [id, action] of [["swap-cell", "swapCell"],
     ["undo-layout", "undoLayout"], ["reselect", "reselect"], ["bg-bypass", "toggleBgBypass"]]) {
   $("#" + id).addEventListener("click", () => windowAction(action));
 }

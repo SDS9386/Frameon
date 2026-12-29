@@ -22,6 +22,7 @@
     route: /^\//,
     fullscreenButton: "[data-a-target=\"player-fullscreen-button\"]",
     players: ['[data-a-target="video-player"]', ".video-player", ".video-player__container"],
+    controlBars: '.player-controls, [data-a-target="player-controls"], [data-a-target="player-overlay-click-handler"], [data-test-selector="player-controls"]',
     navigationKey(url) {
       const fields = url.hostname === "player.twitch.tv" ? ["channel", "video", "clip"]
         : url.hostname === "clips.twitch.tv" && url.pathname.startsWith("/embed") ? ["clip"] : [];

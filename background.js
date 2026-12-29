@@ -17,7 +17,6 @@ const popupStore = {
     this.track(saved, fullscreen);
   },
   async close(id) {
-    await leaveAudio(id);
     await windowRecords.remove(key(id));
     activeTabsCache?.delete(id);
     for (const [win, entry] of popupWindows) if (entry.tabId === id) popupWindows.delete(win);
@@ -95,7 +94,6 @@ async function floatingFrom(windowId) {
 async function player(tabId, method, documentId, expectedOrigin, hideHint, fullscreen, token, borderless, helper, suspend) {
   const target = documentId ? {documentId} : {frameId: 0};
   const message = {action: "player", method};
-  if (["open", "start", "config"].includes(method)) message.soloAudio = soloOwner(tabId);
   if (token !== undefined) message.token = token;
   if (hideHint !== undefined) message.hideHint = hideHint;
   if (typeof fullscreen === "boolean") message.fullscreen = fullscreen;
@@ -348,11 +346,6 @@ async function openPlayer(tab, expectedOrigin) {
       popup.state === "fullscreen", undefined, borderlessFor(tab.incognito), helperForPlayer(tab.incognito),
       settings["suspend-background"] !== false);
     await checkTarget(tab.id, origin);
-    const audio = audioSessions.get(tab.incognito);
-    if (audio) {
-      await setAudio(tab.id, audio, false, popup.id);
-      await saveAudio(tab.incognito);
-    }
     if (settings["auto-fit-aspect"] !== false && validRatio(metrics?.ratio)) {
       // A failed resize must not undo a successful open.
       await fitWindowToAspect(popup.id, metrics, tab.id).catch(() => {});
@@ -1224,89 +1217,14 @@ async function toggleBorderless(tab, requireHelper = false, expectedBorderless) 
   }
 }
 
-// Session-only, mode-local audio snapshots. A manual mute change opts the tab
-// out for the rest of this solo session, even if the user later toggles it back.
-const audioSessions = new Map();
-function soloOwner(tabId) {
-  for (const session of audioSessions.values()) if (session.target === tabId) return true;
-  return false;
-}
-async function saveAudio(incognito) {
-  const key = modeKey("solo", incognito);
-  const session = audioSessions.get(incognito);
-  if (session) await chrome.storage.session?.set({[key]: session}).catch(() => {});
-  else await chrome.storage.session?.remove(key).catch(() => {});
-}
-async function syncAudio(incognito) {
-  const popups = await openPopups(incognito);
-  await Promise.allSettled(popups.map(({saved}) => player(saved.tabId, "config")));
-}
-async function setAudio(tabId, session, restore = false, popup) {
-  const tab = await chrome.tabs.get(tabId);
-  if (!restore && tab.windowId !== popup) throw new Error("영상 창이 이동했습니다.");
-  const muted = !!tab.mutedInfo?.muted;
-  const entry = session.entries[tabId] ??= {original: muted, expected: muted};
-  if (entry.manual || muted !== entry.expected) {
-    entry.manual = true;
-    return;
-  }
-  const desired = restore ? entry.original : tabId !== session.target;
-  if (muted !== desired) {
-    await chrome.tabs.update(tabId, {muted: desired});
-    entry.expected = desired;
-  }
-}
-async function endSolo(incognito) {
-  const session = audioSessions.get(incognito);
-  if (!session) return;
-  const results = await Promise.allSettled(Object.keys(session.entries).map(id => setAudio(+id, session, true)));
-  audioSessions.delete(incognito);
-  await saveAudio(incognito);
-  await syncAudio(incognito);
-  return results.some(r => r.status === "rejected");
-}
-async function leaveAudio(id) {
-  for (const [incognito, session] of audioSessions) {
-    if (!session.entries[id]) continue;
-    if (session.target === id) await endSolo(incognito);
-    else {
-      await setAudio(id, session, true).catch(() => {});
-      delete session.entries[id];
-      await saveAudio(incognito);
-    }
-  }
-}
-async function soloAudio(tab) {
-  const mode = tab.incognito;
-  const popups = await openPopups(mode);
-  if (!popups.some(p => p.saved.tabId === tab.id)) throw new Error("영상 창에서만 사용할 수 있습니다.");
-  const session = audioSessions.get(mode) ?? {entries: {}};
-  if (session.target === tab.id) {
-    return await endSolo(mode) ? "일부 창의 소리를 복원하지 못했습니다." : "기존 음소거 상태로 복원했습니다.";
-  }
-  session.target = tab.id;
-  audioSessions.set(mode, session);
-  try {
-    for (const {saved} of popups) await setAudio(saved.tabId, session, false, saved.popup);
-    if (session.entries[tab.id].manual) throw new Error("직접 조절한 창입니다. 소리 복원 후 다시 시도하세요.");
-    await saveAudio(mode);
-    await syncAudio(mode);
-  } catch (error) {
-    await endSolo(mode);
-    throw error;
-  }
-  return "이 창만 듣기를 켰습니다.";
-}
-
 async function windowStatus(tab, snapshot) {
   const incognito = tab?.incognito ?? false;
   const popups = snapshot ?? await openPopups(incognito);
   const current = popups.find(({saved}) => saved.tabId === tab?.id);
-  const soloTabId = audioSessions.get(incognito)?.target ?? null;
   const canUndoLayout = !borderlessActive && !restoringHost && !!layoutUndo.get(incognito)?.some(change =>
     popups.some(p => p.saved.tabId === change.saved.tabId && p.win.state === "normal" && sameBounds(p.win, change.written)));
   return {active: !!current, fullscreen: current?.win.state === "fullscreen",
-    soloTabId, soloAudio: soloTabId != null && soloTabId === tab?.id, layoutPreset, canUndoLayout,
+    layoutPreset, canUndoLayout,
     ...diagnostics(incognito),
     openCount: popups.length, borderless: borderlessFor(incognito)};
 }
@@ -1330,8 +1248,7 @@ async function perform(action, tabId, area, layout, expectedOrigin, fromEscape =
   const inPopup = saved && tab.windowId === saved.popup;
   let message = "";
   const snapshot = {currentMonitor: mode === "preset-current"};
-  if (action === "soloAudio") message = await soloAudio(tab);
-  else if (action === "swapCell") {
+  if (action === "swapCell") {
     if (typeof expectedBorderless === "boolean" && expectedBorderless !== borderlessFor(tab.incognito))
       throw new Error("배치 상태가 바뀌었습니다. 교환할 창을 다시 선택하세요.");
     message = await swapCell(tab, targetTabId, targetSlot);
@@ -1439,7 +1356,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   // Both the options page and the standalone confirmation have a sender tab.
   const fromPopup = sender.tab && sender.frameId === 0 && sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL("popup.html");
   const contentTab = fromPopup ? null : sender.tab;
-  if (contentTab && (sender.frameId !== 0 || !["restore", "fitAspect", "toggleFullscreen", "tile", "soloAudio", "swapTargets", "swapCell", "undoLayout", "reselect", "toggleBgBypass"].includes(msg.action))) return;
+  if (contentTab && (sender.frameId !== 0 || !["restore", "fitAspect", "toggleFullscreen", "tile", "swapTargets", "swapCell", "undoLayout", "reselect", "toggleBgBypass"].includes(msg.action))) return;
   if (msg.action === "recoverWindows") {
     runNative(() => recoverWindows(sender.tab?.incognito === true))
       .then(respond, error => respond({ok: false, message: localizeError(error), reason: helperReason(error)}));
@@ -1654,13 +1571,6 @@ async function replaceTab(id, oldId, prompt) {
       (prior.incognito != null && tab.incognito !== prior.incognito)) return forgetRecord(oldId);
   const saved = {...prior, tabId: id};
   // Write the successor first so an interrupted migration retains a return path.
-  const audio = audioSessions.get(win.incognito);
-  if (audio?.entries[oldId]) {
-    audio.entries[id] = audio.entries[oldId];
-    delete audio.entries[oldId];
-    if (audio.target === oldId) audio.target = id;
-    await saveAudio(win.incognito);
-  }
   await popupStore.save(saved, win.state === "fullscreen");
   await forgetRecord(oldId);
   try {
@@ -1703,14 +1613,6 @@ async function handleAttachment(id, info) {
   await finishPlayer(id);
 }
 chrome.tabs.onUpdated.addListener((id, change) => {
-  const mute = change.mutedInfo;
-  if (mute && (mute.reason !== "extension" || mute.extensionId !== chrome.runtime.id)) {
-    for (const [mode, session] of audioSessions) {
-      if (!session.entries[id]) continue;
-      session.entries[id].manual = true;
-      enqueue(() => saveAudio(mode));
-    }
-  }
   if (change.status === "loading" && (accessTab === undefined || accessTab?.id === id)) {
     // On worker wake-up, wait for the session lookup before invalidating the ID.
     return enqueue(async () => {
@@ -2354,7 +2256,7 @@ chrome.permissions.onRemoved.addListener(({origins = []} = {}) => {
 
 enqueue(async () => {
   await restoreGrantIntents();
-  const session = await chrome.storage.session?.get(["accessTab", "helperAvailable", "helperInfo", "layout-undo-regular", "layout-undo-private", "solo-regular", "solo-private"]).catch(() => null);
+  const session = await chrome.storage.session?.get(["accessTab", "helperAvailable", "helperInfo", "layout-undo-regular", "layout-undo-private"]).catch(() => null);
   accessTab = session?.accessTab ?? null;
   // A direct helperStatus request can complete while storage is being read.
   if (!helperInfo.checkedAt && session?.helperInfo) helperInfo = session.helperInfo;
@@ -2369,11 +2271,8 @@ enqueue(async () => {
   for (const incognito of [false, true]) {
     const undo = session?.[modeKey("layout-undo", incognito)];
     if (Array.isArray(undo)) layoutUndo.set(incognito, undo);
-    const audio = session?.[modeKey("solo", incognito)];
-    if (audio?.entries && Number.isInteger(audio.target)) audioSessions.set(incognito, audio);
   }
   await popupStore.reconcile(local);
-  for (const [mode, audio] of audioSessions) if (!activeTabsCache.has(audio.target)) await endSolo(mode);
 });
 
 chrome.runtime.onInstalled.addListener(() => enqueue(async () => {

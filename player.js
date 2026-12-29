@@ -29,7 +29,7 @@
   let sessionId = 0;
   let bgBypass = false;
   let pointerInside = false;
-  let soloButton, moreButton, bypassButton, tools;
+  let moreButton, bypassButton, tools;
   let swapButton, swapPicker, pendingSwap;
   let label;
   const observers = new Map();
@@ -39,7 +39,9 @@
   const attributeFilter = ["controls", "src", "id", ...visibilityAttributes, "popover", ...identityAttributes, "video-id", "is-active"];
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
-  const searchOptions = {...discoveryOptions, attributeFilter: [...attributeFilter, ...(platform.discoveryAttributes || [])]};
+  const controlAttributes = ["aria-label", "title", "role", "type", "aria-controls", "data-control", "data-controls",
+    ...(platform.discoveryAttributes || [])];
+  const searchOptions = {...discoveryOptions, attributeFilter: [...attributeFilter, ...controlAttributes]};
   const playerAttributes = new MutationObserver(onChanges);
   const sheetObserver = new MutationObserver(onSheetChange);
   const sheetSelector = 'style,link[rel~="stylesheet" i]';
@@ -61,7 +63,14 @@
     sheetObserver.observe(sheet, {subtree: true, characterData: true, childList: true,
       attributes: true, attributeFilter: ["rel", "href", "disabled", "media", "type"]});
   }
+  const resizeSignals = new WeakSet();
+  const resizeBefore = new Map();
+  let resizeFrame = 0;
   function onVisualChange(event) {
+    if (resizeSignals.has(event)) return;
+    if (event.type === "resize" && event.isTrusted) {
+      for (const node of resizeBefore.keys()) if (node.ownerDocument.defaultView === event.target) resizeBefore.delete(node);
+    }
     if (event.type !== "resize" && !attributeTargets.has(event.target)) return;
     onSheetChange();
   }
@@ -103,8 +112,16 @@
   let attributeTargets = new Set();
   let rootOptions = searchOptions;
   function handleEscape(event) {
-    if (!active || event.key !== "Escape" || document.fullscreenElement ||
+    if (!active || event.key !== "Escape" || event.isComposing || event.defaultPrevented || document.fullscreenElement ||
         event.target?.ownerDocument?.fullscreenElement) return;
+    if (swapPicker && !swapPicker.hidden) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setSwapPickerOpen(false);
+      swapButton.focus({preventScroll: true});
+      return;
+    }
+    if (siteMenuOpen(event)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!event.repeat) windowAction("restore", true);
@@ -112,6 +129,9 @@
 
   function detachRoot(root, observer) {
     observer.disconnect();
+    if (root.nodeType === Node.DOCUMENT_NODE) {
+      for (const type of menuEvents) root.removeEventListener(type, onMenuInput, true);
+    }
     root.removeEventListener("toggle", onPortalChange, true);
     root.removeEventListener("close", onPortalChange, true);
     root.removeEventListener("beforetoggle", onPortalChange, true);
@@ -156,13 +176,119 @@
     return true;
   }
 
+  const controlsSelector = 'button,[role=button],[role=slider],input[type=range],[data-plyr],[data-control],[aria-controls]';
+  const fullscreenName = /^(?:전체\s*화면(?:\s*(?:모드|(?:으로\s*)?보기|전환|종료|해제))?|(?:(?:enter|exit|toggle)\s+)?full\s*screen)(?:\s*[(（](?:f|f11|esc|escape)[)）]|\s+(?:keyboard\s+shortcut|단축키)\s+f)?$/i;
+  const controlBars = '.control-bar,.control_bar,.controlbar,.controls,.player-controls,.video-controls,' +
+    '[role=toolbar],[data-controls],[class*="control-bar"],[class*="control_bar"]';
+  const controlHints = [controlsSelector, controlBars, platform.controlBars, platform.fullscreenButton].join(",");
+  const boundary = 'html,body,main,nav,aside,header,footer,#app,#root,#__next,[role=main],[role=navigation],' +
+    '[role=complementary],[role=feed],[role=log],[role=list],[role=listitem],ytd-watch-grid,ytd-watch-flexy,' +
+    'ytd-reel-video-renderer,ytm-reel-video-renderer';
+  const unrelated = /(?:^|[\s_-])(?:chat|chatroom|sidebar|comments?|recommend(?:ed|ations?)?|playlist|feed|cards?|ads?|advert(?:ising)?)(?:$|[\s_-])/i;
+  function offTopic(node) {
+    return node.matches(boundary) || unrelated.test(node.id + " " + (node.getAttribute("class") || ""));
+  }
+  function childrenOf(node) {
+    if (node.localName === "slot") {
+      const assigned = node.assignedElements();
+      if (assigned.length) return assigned;
+    }
+    return (node.shadowRoot || node).children;
+  }
+  function controlKind(el) {
+    const label = (el.getAttribute("aria-label") || el.title || "").trim();
+    if (fullscreenName.test(label)) return "screen";
+    const name = [el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("data-plyr"),
+      el.getAttribute("data-control"), el.getAttribute("data-action"), el.getAttribute("data-a-target"),
+      el.getAttribute("class"), !el.childElementCount && el.textContent?.slice(0, 48)].filter(Boolean).join(" ");
+    if (/\b(?:mute|unmute|volume|sound)\b|소리|음소거|음량|볼륨/i.test(name)) return "volume";
+    if (/\b(?:seek|scrub|timeline|progress|time slider)\b|탐색|진행|재생\s*위치/i.test(name)) return "seek";
+    if (/\b(?:settings|speed|quality|captions?|subtitles?|pip)\b|설정|화질|배속|재생\s*속도|자막/i.test(name)) return "options";
+    if (/\b(?:play|pause|playback-toggle)\b|재생|일시\s*정지/i.test(name)) return "play";
+    if (!label && (el.matches(platform.fullscreenButton) || fullscreenName.test(name.trim()))) return "screen";
+  }
+  // Inspect only the sibling branches on this video's composed path. A budget
+  // exhausted by a page shell is not evidence that it is safe to promote it.
+  function controlScope(media, player) {
+    const layers = new Map(), watched = new Set(), parents = new Set();
+    let stage = player, outside = !player || player === media, depth = 0, budget = 240;
+    for (let branch = media, container; (container = parent(branch)); branch = container) {
+      if (outside && (++depth > (player && player !== media ? 2 : 6) || offTopic(container))) break;
+      const bars = [], kinds = new Set();
+      let blocked = false, specificBar = false, linked = false, local = false;
+      function inspect(el, level) {
+        if (--budget < 0 || level > 8) { blocked = true; return false; }
+        if (el === panel || el.localName === "script" || el.localName === "style") return false;
+        if (el.localName === "video" || el.localName === "iframe" ||
+            (offTopic(el) && el.localName !== "footer")) {
+          blocked = true;
+          return false;
+        }
+        const specific = el.matches(platform.controlBars);
+        const bar = specific || el.matches(controlBars);
+        const action = el.matches(controlsSelector) || el.matches(platform.fullscreenButton);
+        if (action || bar || level <= 1) watched.add(el);
+        const kind = action && controlKind(el);
+        if (kind) {
+          kinds.add(kind);
+          if (media.id && el.getAttribute("aria-controls")?.split(/\s+/).includes(media.id)) linked = true;
+        }
+        let found = !!kind;
+        if (!action) {
+          for (const child of childrenOf(el)) {
+            if (budget <= 0) { blocked = true; break; }
+            if (inspect(child, level + 1)) found = true;
+          }
+        }
+        if (el.localName === "footer" && !bar && !local && !linked) blocked = true;
+        if (bar && found) local = true;
+        if (specific) specificBar = true;
+        return found || specific;
+      }
+      parents.add(container);
+      for (const sibling of childrenOf(container)) {
+        if (sibling === branch) continue;
+        if (budget <= 0) { blocked = true; break; }
+        if (inspect(sibling, 0)) bars.push(sibling);
+      }
+      if (outside && blocked) break;
+      const pair = (kinds.has("play") && (kinds.has("volume") || kinds.has("seek"))) ||
+        (kinds.has("volume") && kinds.has("seek"));
+      const clickLayer = media.controls && kinds.has("play") && bars.some(bar => {
+        const view = media.ownerDocument.defaultView;
+        return /^(absolute|fixed)$/.test(view.getComputedStyle(bar).position) &&
+          (view.getComputedStyle(media).pointerEvents === "none" ||
+            bar.getBoundingClientRect().height >= media.getBoundingClientRect().height * .7);
+      });
+      // After finding an inner overlay, only an adapter-specific or explicitly
+      // linked outer bar can justify expanding beyond the identified player.
+      if (bars.length && (!outside || specificBar || linked ||
+          (!layers.size && (pair || kinds.has("screen") || local || clickLayer)))) {
+        // A slot is a projection point, not a box. Slotted media can have
+        // controls in a second slot, or inside an adjacent custom element.
+        if (outside) stage = container.localName === "slot" ? container.getRootNode().host : container;
+        layers.set(container, {branch, bars});
+        if (outside && stage) break;
+      }
+      if (container === player) {
+        outside = true;
+        if (blocked || (layers.size && platform.id === "custom")) break;
+      }
+      if (budget <= 0 && outside) break;
+    }
+    return {stage, layers, watched, parents};
+  }
   function playerForVideo(media) {
-    for (const selector of platform.players) {
+    let player;
+    find: for (const selector of platform.players) {
       for (let node = media; node; node = parent(node)) {
-        if (node.matches(selector)) return node;
+        if (node.matches(selector)) { player = node; break find; }
       }
     }
-    return platform.findPlayer?.(media) || (media.controls ? media : null);
+    if (!player && media.controls) player = media;
+    const scope = controlScope(media, player);
+    if (!scope.stage) return null;
+    return {player: player || scope.stage, scope};
   }
 
   function audioOnly(media) {
@@ -204,20 +330,21 @@
           if (matchesPlatformFrame(el)) add(el, el, enclosing, 0);
         }
         if (el.localName !== "video") continue;
-        const player = playerForVideo(el);
-        if (player) add(el, player, enclosing, audioOnly(el) ? -1 : !el.paused ? 3 : 2);
-        else if (active && platform.playerHint) {
+        const match = playerForVideo(el);
+        if (match) add(el, match.player, enclosing, audioOnly(el) ? -1 : !el.paused ? 3 : 2, match.scope);
+        else if (active && platform.id === "custom") {
           for (let node = parent(el); node && node !== el.ownerDocument.body; node = parent(node)) waitForShadow(node);
         }
       }
     }
-    function add(media, player, enclosing, priority) {
+    function add(media, player, enclosing, priority, scope) {
+      const stage = scope?.stage ?? player;
       const rect = media.getBoundingClientRect();
       const hiddenFrames = enclosing.filter(isCollapsed);
-      const visible = isVisible(media) && isVisible(player) && enclosing.every(isVisible);
+      const visible = isVisible(media) && isVisible(player) && (stage === player || isVisible(stage)) && enclosing.every(isVisible);
       if (rect.width && rect.height && !hiddenFrames.length && visible) {
         const activeReel = !!platform.isActiveReel?.(player);
-        candidates.push({media, player, enclosing, activeReel, priority, opaque: isOpaque(media), area: rect.width * rect.height});
+        candidates.push({media, player, stage, scope, enclosing, activeReel, priority, opaque: isOpaque(media), area: rect.width * rect.height});
       } else if (!selection || matchesSelection({media, player, enclosing})) {
         if (!visible) {
           for (let node = media; node; node = composedParent(node)) hiddenVisibility.add(node);
@@ -332,8 +459,8 @@
       selection.key = next;
     } else {
       const best = discovery?.best;
-      if (!best || (withinPlayer(event.target, best.player) &&
-          [best.media, best.player, ...best.enclosing].some(el => isCollapsed(el) || !isVisible(el)))) discoverSoon();
+      if (!best || (withinPlayer(event.target, best.stage) &&
+          [best.media, best.player, best.stage, ...best.enclosing].some(el => isCollapsed(el) || !isVisible(el)))) discoverSoon();
     }
   }
 
@@ -416,14 +543,18 @@
   }
 
   function targetConnected(best) {
-    if (!best?.player.isConnected || !best.media.isConnected) return false;
+    if (!best?.player.isConnected || !best.stage.isConnected || !best.media.isConnected) return false;
     let doc = document;
     for (const frame of best.enclosing) {
       if (!frame.isConnected || frame.ownerDocument !== doc) return false;
       doc = frame.contentDocument;
     }
-    if (best.player.ownerDocument !== doc) return false;
-    for (let el = best.media; el; el = parent(el)) if (el === best.player) return true;
+    if (best.player.ownerDocument !== doc || best.stage.ownerDocument !== doc) return false;
+    let found = false;
+    for (let el = best.media; el; el = parent(el)) {
+      if (el === best.player) found = true;
+      if (el === best.stage) return found;
+    }
     return false;
   }
 
@@ -476,6 +607,82 @@
   const surfaceSelector = platform.surfaces.join(",");
   const video = longhands({...fill, ...resetTransform, inset: "0", "object-fit": "contain"});
   const rootStyle = longhands({overflow: "hidden"});
+  // Save the site's box model before showPopover changes display and positioning.
+  // A later inline-style repair must not treat our own overrides as site CSS.
+  const boxModels = new WeakMap();
+  function boxModel(node) {
+    let model = boxModels.get(node);
+    if (model) return model;
+    const css = node.ownerDocument.defaultView.getComputedStyle(node);
+    const typed = node.computedStyleMap?.();
+    model = {display: css.display, position: css.position, direction: css.flexDirection,
+      rows: typed?.get("grid-template-rows")?.toString() || css.gridTemplateRows, row: css.gridRowStart,
+      reserved: ["top","bottom"].some(side => {
+        const value = typed?.get(side)?.toString() || node.style[side];
+        return value && value !== "auto" && value !== "0px" && value !== "0%";
+      })};
+    boxModels.set(node, model);
+    return model;
+  }
+  function mediaLayout(best, style) {
+    const {media, stage: target, scope} = best;
+    if (media.localName !== "video") return;
+    boxModel(target);
+    const fills = new Map();
+    for (let node = media; node !== target; node = parent(node)) {
+      if (node.localName === "slot") continue;
+      const box = boxModel(node);
+      const positioned = node.matches(surfaceSelector) || box.position !== "static";
+      const values = node === media ? video : positioned ? surface : wrapper;
+      const shared = scope.layers.has(node) || scope.layers.has(parent(node));
+      if (!shared) fills.set(node, values);
+      else {
+        // A transform can isolate a high-z video from sibling controls. Keep
+        // this stacking context and any space reserved by absolute offsets.
+        const sharedFill = {...wrapper};
+        for (const name of Object.keys(resetTransform)) delete sharedFill[name];
+        if (box.position === "absolute" && box.reserved) sharedFill.height = "auto";
+        if (node === media) sharedFill["object-fit"] = "contain";
+        fills.set(node, sharedFill);
+      }
+    }
+    for (const [layer, {branch, bars}] of scope.layers) {
+      const flow = bars.flatMap(el => el.localName === "slot" ? Array.from(childrenOf(el)) : [el])
+        .filter(el => !/^(absolute|fixed)$/.test(el.ownerDocument.defaultView.getComputedStyle(el).position));
+      if (!flow.length) continue;
+      const container = layer.localName === "slot" ? parent(layer) : layer;
+      let child = branch;
+      while (child?.localName === "slot") child = Array.from(childrenOf(child)).find(el => withinPlayer(media, el));
+      if (!fills.has(child)) continue;
+      const box = boxModel(container);
+      const pathStyle = {...fills.get(child), "min-height": "0"};
+      // An absolute surface cannot participate in the flex/grid track. Only
+      // put it back in flow for a confirmed, non-overlay sibling toolbar.
+      if (/^(absolute|fixed)$/.test(boxModel(child).position)) {
+        Object.assign(pathStyle, longhands({position: "relative", inset: "auto"}));
+      }
+      if (box.display.endsWith("grid")) {
+        const grid = {display: "grid"};
+        const tracks = box.rows.match(/(?:[^\s(]+(?:\([^)]*\))?)/g) || [];
+        const row = Number(boxModel(child).row) || 1 + flow.filter(el =>
+          el.compareDocumentPosition(branch) & Node.DOCUMENT_POSITION_FOLLOWING).length;
+        if (box.rows === "none") {
+          grid["grid-template-rows"] = Array.from({length: flow.length + 1}, (_, i) =>
+            i === row - 1 ? "minmax(0, 1fr)" : "auto").join(" ");
+        } else if (tracks.length >= row && row > 0 && !/repeat\(|\[|subgrid/.test(box.rows)) {
+          tracks[row - 1] = "minmax(0, 1fr)";
+          grid["grid-template-rows"] = tracks.join(" ");
+        }
+        style(container, grid);
+      } else {
+        style(container, {display: "flex", "flex-direction": box.display.endsWith("flex") &&
+          box.direction.startsWith("column") ? box.direction : "column"});
+        Object.assign(pathStyle, {"flex-grow": "1", "flex-shrink": "1", "flex-basis": "0px", height: "0px"});
+      }
+      fills.set(child, pathStyle);
+    }
+    for (const [el, values] of fills) style(el, values);
+  }
   // Sites sometimes clone a styled player while replacing it. A stamp lets us
   // remove only this view's copied attributes/styles before testing visibility.
   const stamp = "data-broadcast-layout-" + crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
@@ -619,6 +826,7 @@
     tokens.delete(el);
     el.removeAttribute(stamp);
     applied.delete(el);
+    boxModels.delete(el);
   }
 
   // Background nodes own just one declaration. Copies carry a session key
@@ -629,6 +837,30 @@
   const bgParents = new Map();
   const openPortals = new Set();
   const portalOwners = new Set();
+  const menuEvents = ["click", "keydown", "contextmenu"];
+  const menuLink = "[aria-controls], [aria-owns], [popovertarget]";
+  const menuRole = '[role="menu"], [role="listbox"], [role="dialog"]';
+  const menuItem = 'button, [role="button"], [role^="menuitem"], [role="option"], [role="slider"], input, select';
+  const menuLinks = new Set();
+  const menuTargetIds = new Set();
+  const linkedMenus = new Map();
+  const menuObserver = new MutationObserver(syncMenus);
+  let menuStage, menuIntent, intentTimer;
+  // Some sites retain an unlinked popup and reveal it by changing a class.
+  // Observe only during the short interval after the user's input, and stop
+  // after the first matching menu or a bounded number of mutations.
+  const intentObserver = new MutationObserver(changes => {
+    for (const {target} of changes) {
+      if (!menuIntent || --menuIntent.budget < 0) return clearMenuIntent();
+      if (target.isConnected && !target.hidden && !inMenuScope(target) &&
+          (target.localName === "div" || target.matches(menuRole))) inspectMenu(target);
+    }
+  });
+  function clearMenuIntent() {
+    intentObserver.disconnect();
+    clearTimeout(intentTimer);
+    menuIntent = null;
+  }
   const bgProperty = "content-visibility";
   const bgSuffix = ";content-visibility:hidden!important;";
   const protectedSiblings = ["script", "style", "link", "meta", "title", "template", "audio", "video", "iframe",
@@ -684,7 +916,7 @@
     const previous = new Set(portalOwners);
     portalOwners.clear();
     for (const el of openPortals) {
-      if (!el.isConnected || !el.matches("dialog[open], :popover-open")) {
+      if (!el.isConnected || !(linkedMenus.get(el)?.visible || el.matches("dialog[open], :popover-open"))) {
         openPortals.delete(el);
         continue;
       }
@@ -697,13 +929,17 @@
     for (const owner of portalOwners) revealBackground(owner);
   }
   function updatePortal(el) {
-    if (!active || el === panel || promoted.has(el)) return;
+    if (!active || el === panel || promoted.has(el) || linkedMenus.has(el)) return;
     if (el.isConnected && el.matches("dialog[open], :popover-open")) openPortals.add(el);
     else openPortals.delete(el);
     refreshPortals();
   }
   function onPortalChange(event) {
     const el = event.target;
+    if (linkedMenus.get(el)?.raised) {
+      if (event.type === "toggle" && event.newState === "closed") syncMenus();
+      return;
+    }
     if (el === panel) {
       if (event.type === "toggle" && event.newState === "closed") setToolsOpen(false);
       return;
@@ -713,11 +949,230 @@
     else updatePortal(el);
   }
   function registerPortal(el) {
+    if (menuStage && el !== panel) inspectMenu(el);
     if (el.localName === "dialog") dialogObserver.observe(el, {attributes: true, attributeFilter: ["open"]});
     if ((el.localName === "dialog" || el.hasAttribute("popover")) && el !== panel &&
         !promoted.has(el) && el.matches("dialog[open], :popover-open")) openPortals.add(el);
   }
+  // Keep site dialogs and site popovers in their native lifecycle. Only a
+  // separately rendered, player-owned menu may borrow our own top-layer slot.
+  function inMenuScope(el) {
+    if (withinPlayer(el, menuStage)) return true;
+    for (const [menu, state] of linkedMenus) if (state.visible && withinPlayer(el, menu)) return true;
+    return false;
+  }
+  function siteMenuOpen(event) {
+    for (const menu of openPortals) {
+      if (menu.isConnected && (linkedMenus.get(menu)?.visible || menu.matches("dialog[open], :popover-open"))) return true;
+    }
+    if (!menuStage) return false;
+    const selector = menuRole + ', [aria-haspopup][aria-expanded="true"]';
+    if (event.composedPath().some(el => el.matches?.(selector))) return true;
+    for (const root of [menuStage, ...discovery.roots]) {
+      if (root !== menuStage && !(root.host && withinPlayer(root.host, menuStage))) continue;
+      for (const el of root.querySelectorAll(selector)) {
+        if (!el.closest('[hidden], [aria-hidden="true"]') && isVisible(el) &&
+            el.ownerDocument.defaultView.getComputedStyle(el).opacity !== "0") return true;
+      }
+    }
+    return false;
+  }
+  function onMenuInput(event) {
+    if (!active || !menuStage || !event.isTrusted || event.target === panel ||
+        (event.type === "keydown" && !["Enter", " ", "ContextMenu"].includes(event.key))) return;
+    clearMenuIntent();
+    const path = event.composedPath();
+    const context = event.type === "contextmenu" || event.key === "ContextMenu";
+    const trigger = context ? path[0] : path.find(el => el.matches?.(menuItem + ", [aria-haspopup], " + menuLink));
+    if (!trigger?.matches || !inMenuScope(trigger)) return;
+    if (trigger.matches(menuLink)) {
+      menuLinks.add(trigger);
+      syncMenus();
+    } else {
+      // Unlabelled portals must appear promptly after a trusted action in the
+      // player. No background polling and no retained reference to the button.
+      menuIntent = {trigger: new WeakRef(trigger), until: performance.now() + 600, budget: 96};
+      intentObserver.observe(trigger.ownerDocument, {subtree: true, attributes: true,
+        attributeFilter: ["hidden", "aria-hidden", "data-state", "class", "style"]});
+      intentTimer = setTimeout(clearMenuIntent, 600);
+    }
+  }
+  function inspectMenu(el) {
+    if (el.matches(menuLink) && inMenuScope(el)) {
+      menuLinks.add(el);
+      syncMenus();
+    }
+    if (linkedMenus.has(el) || (el.id && menuTargetIds.has(el.id))) syncMenus();
+    if (menuIntent && performance.now() > menuIntent.until) clearMenuIntent();
+    if (!menuIntent || linkedMenus.has(el) ||
+        !(el.localName === "div" || el.matches(menuRole))) return;
+    const trigger = menuIntent.trigger.deref();
+    if (!trigger?.isConnected || !inMenuScope(trigger) || trigger.ownerDocument !== el.ownerDocument ||
+        inMenuScope(el) || (!el.matches(menuRole) && !el.querySelector(menuItem)) || !eligibleMenu(el) ||
+        el.ownerDocument.defaultView?.getComputedStyle(el).position !== "fixed") return;
+    clearMenuIntent();
+    linkedMenus.set(el, {trigger});
+    syncMenus();
+  }
+  function menuIds(control) {
+    return ["aria-controls", "aria-owns", "popovertarget"].flatMap(name =>
+      control.getAttribute(name)?.trim().split(/\s+/) || []).filter(Boolean).slice(0, 16);
+  }
+  function linkedMenu(trigger, id) {
+    const direct = trigger.getRootNode().getElementById?.(id) || trigger.ownerDocument.getElementById(id);
+    if (direct) return direct;
+    // A portal may be rendered in another open shadow. Repeated local IDs
+    // cannot establish ownership. Keep the fallback bounded and document-local.
+    let found, checked = 0;
+    for (const root of discovery.roots) {
+      if (!root.host || root.ownerDocument !== trigger.ownerDocument) continue;
+      if (++checked > 32) return;
+      const candidate = root.getElementById(id);
+      if (!candidate) continue;
+      if (found) return;
+      found = candidate;
+    }
+    return found;
+  }
+  function eligibleMenu(el) {
+    if (!el?.style || !el.ownerDocument.defaultView || el === panel || el.matches("body, html, video, iframe, dialog") ||
+        (el.hasAttribute("popover") && !linkedMenus.get(el)?.raised) ||
+        withinPlayer(el, menuStage) || withinPlayer(menuStage, el) ||
+        el.querySelector("video, iframe, [autofocus]")) return false;
+    for (let node = el; node?.nodeType === Node.ELEMENT_NODE; node = parent(node)) {
+      if (node.matches("aside, nav, [role=log], [role=feed], [role=complementary]") ||
+          /(?:^|[\s_-])(?:chat|comments?|ads?|advertisement|recommendations?)(?:$|[\s_-])/i.test(
+            node.id + " " + node.getAttribute("class"))) return false;
+    }
+    return true;
+  }
+  function lowerMenu(el, state) {
+    if (!state.raised) return;
+    if (el.getAttribute("popover") === "manual") el.removeAttribute("popover");
+    state.raised = false;
+    const snapshot = applied.get(el);
+    if (snapshot) {
+      rememberSiteChanges(el, snapshot);
+      undoStyle(el, snapshot, active, true);
+    }
+  }
+  function raiseMenu(el, state) {
+    const view = el.ownerDocument.defaultView;
+    const css = view.getComputedStyle(el);
+    if (css.position !== "fixed" || applied.has(el) || el.hasAttribute("popover")) return;
+    // Undo only changes caused by the browser's default [popover] stylesheet.
+    // Preserve site geometry, without moving the node or losing its listeners.
+    const before = {}, typed = el.computedStyleMap?.();
+    for (const name of ["top", "left", "right", "bottom", "width", "height", "box-sizing",
+        "margin", "border", "padding", "background-color", "color", "overflow"]) {
+      // The resolved CSSOM value of an auto inset is a pixel offset. Retain
+      // auto itself so bottom/right anchored menus follow future resizes.
+      before[name] = typed?.get(name)?.toString() === "auto" ? "auto" : css.getPropertyValue(name);
+    }
+    state.raised = true;
+    try {
+      el.setAttribute("popover", "manual");
+      openPopover(el);
+      for (const name of Object.keys(before)) {
+        if (css.getPropertyValue(name) === before[name] ||
+            (before[name] === "auto" && typed?.get(name)?.toString() === "auto")) delete before[name];
+      }
+      applyStyle(el, longhands(before));
+      applied.get(el).wasPromoted = true;
+    } catch {
+      lowerMenu(el, state);
+      state.blocked = true;
+    }
+  }
+  function syncMenus() {
+    if (!active || !menuStage) return;
+    menuObserver.disconnect();
+    menuTargetIds.clear();
+    const links = new Map(), watched = new Set(), revealed = new Set();
+    for (const trigger of menuLinks) {
+      if (!trigger.isConnected || !trigger.ownerDocument.defaultView || !inMenuScope(trigger)) {
+        menuLinks.delete(trigger);
+        continue;
+      }
+      menuObserver.observe(trigger, {attributes: true,
+        attributeFilter: ["aria-controls", "aria-owns", "popovertarget", "aria-expanded"]});
+      for (const id of menuIds(trigger)) {
+        menuTargetIds.add(id);
+        const el = linkedMenu(trigger, id);
+        if (!el || !eligibleMenu(el)) continue;
+        links.set(el, trigger);
+        if (!linkedMenus.has(el)) linkedMenus.set(el, {trigger, linked: true});
+      }
+    }
+    for (const [el, state] of linkedMenus) {
+      const trigger = links.get(el) || state.trigger;
+      if (!el.isConnected || !trigger.isConnected || !trigger.ownerDocument.defaultView || !inMenuScope(trigger) ||
+          (state.linked && !links.has(el)) || !eligibleMenu(el)) {
+        lowerMenu(el, state);
+        linkedMenus.delete(el);
+        openPortals.delete(el);
+        continue;
+      }
+      state.trigger = trigger;
+      let visible = trigger.getAttribute("aria-expanded") !== "false";
+      for (let node = el; node && node !== el.ownerDocument.body; node = parent(node)) {
+        watched.add(node);
+        if (node.matches('[hidden], [aria-hidden="true"], [data-state="closed"]')) visible = false;
+        // An ancestor suspended by Frameon hides its children's geometry.
+        if (visible && bgStyles.has(node)) {
+          revealed.add(node);
+          revealBackground(node);
+        }
+      }
+      if (state.raised && (!el.matches(":popover-open") || el.getAttribute("popover") !== "manual")) {
+        lowerMenu(el, state);
+        state.blocked = true;
+      }
+      const view = el.ownerDocument.defaultView;
+      visible = visible && isVisible(el) && view.getComputedStyle(el).opacity !== "0";
+      if (visible) {
+        const {width, height} = el.getBoundingClientRect();
+        visible = !!width && !!height && width * height <= view.innerWidth * view.innerHeight * 0.6 &&
+          (el.matches(menuRole) || view.getComputedStyle(el).position === "fixed");
+      }
+      if (!visible) state.blocked = false;
+      if (visible && !state.raised && !state.blocked) raiseMenu(el, state);
+      state.visible = visible && !state.blocked;
+      if (!state.visible) {
+        lowerMenu(el, state);
+        openPortals.delete(el);
+      } else openPortals.add(el);
+    }
+    refreshPortals();
+    // Re-suspend CSS-hidden owners before resuming observation, otherwise our
+    // own content-visibility writes would repeatedly wake a closed menu.
+    for (const owner of revealed) if (!portalOwners.has(owner)) updateSibling(owner);
+    for (const node of watched) menuObserver.observe(node, {attributes: true,
+      attributeFilter: ["hidden", "aria-hidden", "data-state", "style", "class", "popover"]});
+  }
+  function resetMenus() {
+    menuObserver.disconnect();
+    clearMenuIntent();
+    menuStage = null;
+    menuLinks.clear();
+    menuTargetIds.clear();
+    for (const [el, state] of linkedMenus) {
+      lowerMenu(el, state);
+      openPortals.delete(el);
+    }
+    linkedMenus.clear();
+  }
+  function pruneMenus() {
+    // A chat row replacement should never measure every menu again.
+    for (const trigger of menuLinks) {
+      if (!trigger.isConnected || !trigger.ownerDocument.defaultView || !inMenuScope(trigger)) return syncMenus();
+    }
+    for (const [el, {trigger}] of linkedMenus) {
+      if (!el.isConnected || !el.ownerDocument.defaultView || !trigger.isConnected || !inMenuScope(trigger)) return syncMenus();
+    }
+  }
   function syncBackground(best) {
+    if (menuStage && menuStage !== best?.stage) resetMenus();
     const now = performance.now();
     for (const [token, snapshot] of released) {
       if (now < snapshot.expires) break;
@@ -734,7 +1189,7 @@
       for (const el of bgStyles.keys()) revealBackground(el);
       return;
     }
-    for (const target of [...best.enclosing, best.player]) {
+    for (const target of [...best.enclosing, best.stage]) {
       const doc = target.ownerDocument;
       for (let node = target; node && node !== doc.body && node !== doc.documentElement;) {
         const container = node.parentNode;
@@ -749,31 +1204,50 @@
     }
   }
 
-  function layout(best) {
+  function rememberSize(el) {
+    if (resizeBefore.has(el) || !el.isConnected) return;
+    const {width, height} = el.getBoundingClientRect();
+    resizeBefore.set(el, {width, height});
+  }
+  function flushResize() {
+    resizeFrame = 0;
+    const windows = new Set();
+    for (const [node, before] of resizeBefore) {
+      const win = node.ownerDocument.defaultView;
+      if (!node.isConnected || !win || win.closed || win.document !== node.ownerDocument) continue;
+      const {width, height} = node.getBoundingClientRect();
+      if (width !== before.width || height !== before.height) windows.add(win);
+    }
+    resizeBefore.clear();
+    for (const win of windows) {
+      const event = new win.Event("resize");
+      resizeSignals.add(event);
+      win.dispatchEvent(event);
+    }
+  }
+  function layout(best, intermediate = false) {
     const previousTargets = new Set(promoted);
     const desired = new Map();
     function style(el, values) {
       desired.set(el, Object.assign(desired.get(el) || {}, values));
     }
-    const targets = best ? [...best.enclosing, best.player] : [];
-    for (const el of promoted) if (!targets.includes(el)) release(el);
+    const targets = best ? [...best.enclosing, best.stage] : [];
+    if (targets.length !== previousTargets.size || targets.some(el => !previousTargets.has(el))) {
+      for (const el of previousTargets) rememberSize(el);
+      for (const el of targets) rememberSize(el);
+      syncBackground(null);
+    }
     for (const target of targets) {
-      promote(target);
       style(target, stage);
       style(target.ownerDocument.documentElement, rootStyle);
     }
-    if (best) {
-      if (best.media.localName === "video") {
-        for (let node = parent(best.media); node && best.player !== best.media && node !== best.player; node = parent(node)) {
-          const positioned = node.matches(surfaceSelector) ||
-            node.ownerDocument.defaultView.getComputedStyle(node).position !== "static";
-          style(node, positioned ? surface : wrapper);
-        }
-        style(best.media, video);
-      }
-    }
+    if (best) mediaLayout(best, style);
+    for (const el of promoted) if (!targets.includes(el)) release(el);
+    for (const target of targets) promote(target);
+    if (best?.stage === best?.media && best?.media.localName === "video") style(best.media, video);
     // Preserve property priorities and any later inline changes made by the site.
     for (const [el, snapshot] of applied) {
+      if (linkedMenus.get(el)?.raised) continue;
       rememberSiteChanges(el, snapshot);
       const values = desired.get(el);
       if (values && [...snapshot.props.keys()].every(name => name in values)) continue;
@@ -781,6 +1255,7 @@
     }
     for (const [el, values] of desired) applyStyle(el, values);
     syncBackground(best);
+    if (active && !intermediate && resizeBefore.size && !resizeFrame) resizeFrame = requestAnimationFrame(flushResize);
   }
   function applyStyle(el, values) {
     if (!el.style) return;
@@ -827,14 +1302,6 @@
   function setFullscreenLabel(fullscreen) {
     const text = fullscreen ? "전체화면 해제" : "전체화면";
     if (fullscreenButton && fullscreenButton.textContent !== text) fullscreenButton.textContent = text;
-  }
-  function setSoloAudioLabel(enabled) {
-    if (!soloButton || typeof enabled !== "boolean") return;
-    soloButton.textContent = enabled ? "소리 복원" : "소리";
-    if (enabled) soloButton.dataset.active = "true";
-    else delete soloButton.dataset.active;
-    soloButton.title = enabled ? "이전 음소거 복원" : "이 창만 듣기";
-    soloButton.setAttribute("aria-label", soloButton.title);
   }
   function setToolsOpen(open) {
     if (!tools || open === !tools.hidden) return;
@@ -968,9 +1435,13 @@
       if (!frame) return;
       top += frame.getBoundingClientRect().top + frame.clientTop;
     }
-    // Only read geometry when leaving the activation strip of an open bar.
-    pointerInside = event.pointerType !== "touch" && top >= 0 &&
-      (top <= 64 || (!panel.inert && top <= panel.getBoundingClientRect().bottom + 2));
+    // Let the site's controls receive the first click, even near the top edge.
+    // Once expanded, cover the gap between the edge, tools and target picker.
+    const blocked = event.target !== panel && top <= 16 && event.composedPath().some(el =>
+      el.matches?.('button,a[href],input,select,textarea,summary,[contenteditable=true],[role=button],' +
+        '[role=slider],[role=link],[role=menu],[role=menuitem],[role=listbox],[role=dialog],dialog'));
+    pointerInside = event.pointerType !== "touch" && !event.buttons && !blocked && top >= 0 &&
+      (top <= 16 || (!panel.inert && top <= panel.getBoundingClientRect().bottom + 2));
     if (pointerInside) showHint(true);
     else if (!panel.inert) hideWhenIdle();
   }
@@ -1035,12 +1506,13 @@
           button { padding:6px 1px; } div > span { padding:0 1px; }
         }
         @media (max-width:279px) { div { font-size:8px; } }
+        @media (min-width:260px) { [data-action=more] { min-width:24px; } }
         @media (max-width:259px) {
           div { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); box-sizing:border-box;
             width:calc(100vw - 8px); font-size:clamp(8px,7vw,11px); border-radius:10px; }
           div > span, [data-action=tile] span { display:none; }
           button { min-width:0; padding:3px 1px; white-space:normal; overflow-wrap:anywhere; }
-          #tools button:last-child { grid-column:1/-1; }
+          [data-action=more], #tools button:last-child { grid-column:1/-1; }
           #swap-picker { max-height:max(42px,100vh - 148px); }
           #swap-picker section { grid-template-columns:repeat(min(2,var(--cols)),minmax(0,1fr)); }
         }
@@ -1069,8 +1541,6 @@
         row.append(control);
         return control;
       }
-      soloButton = button(bar, "soloAudio", "소리");
-      setSoloAudioLabel(false);
       const fit = button(bar, "fitAspect", "비율", "비율 맞춤");
       fit.setAttribute("aria-label", "비율 맞춤");
       fit.append(document.createElement("span"));
@@ -1107,12 +1577,44 @@
     }
     return false;
   }
+  let controlsDirty = false;
+  const controlObserver = new MutationObserver(checkControls);
+  function checkControls() {
+    if (!active || !discovery?.best?.scope) return;
+    controlsDirty = true;
+    armTimer();
+  }
+  function watchControls(scope) {
+    controlObserver.disconnect();
+    if (!scope) return;
+    for (const el of scope.watched) {
+      controlObserver.observe(el, {attributes: true, attributeFilter: controlAttributes});
+    }
+  }
+  function updateControls(best) {
+    const old = best.scope;
+    if (!old || !targetConnected(best)) return false;
+    const scope = controlScope(best.media, best.player);
+    if (!isVisible(scope.stage)) return false;
+    best.scope = scope;
+    best.stage = scope.stage;
+    watchControls(scope);
+    if (old.stage !== scope.stage || old.layers.size !== scope.layers.size) return true;
+    for (const [node, {branch, bars}] of scope.layers) {
+      const before = old.layers.get(node);
+      if (before?.branch !== branch || before.bars.length !== bars.length ||
+          before.bars.some((el, i) => el !== bars[i])) return true;
+    }
+    return false;
+  }
   function armTimer() {
     if (active && !timer) timer = setTimeout(() => {
       timer = 0;
       let update = refreshPending;
       const best = discovery?.best;
-      if (visibilityDirty && best && ![best.media, best.player, ...best.enclosing].every(isVisible)) {
+      if (controlsDirty && best && !needsDiscovery && updateControls(best)) update = true;
+      controlsDirty = false;
+      if (visibilityDirty && best && ![best.media, best.player, best.stage, ...best.enclosing].every(isVisible)) {
         needsDiscovery = true;
         update = true;
       }
@@ -1146,7 +1648,7 @@
       const previous = transition.previous;
       const best = discovery?.best;
       if (best && best.media === previous.best.media && best.player === previous.best.player &&
-          targetConnected(best) && [best.media, best.player, ...best.enclosing].every(isVisible)) {
+          targetConnected(best) && [best.media, best.player, best.stage, ...best.enclosing].every(isVisible)) {
         selection = previous;
         pendingNavigation = null;
         syncBackground(best);
@@ -1184,7 +1686,7 @@
     selection = pendingNavigation = null;
     clearTimeout(navigationTimer);
     // Measure original sizes, not the outgoing player's full-window rectangle.
-    layout(null);
+    layout(null, true);
     url = navigationKey(new URL(location.href));
     const count = selectMedia(previous);
     refresh();
@@ -1201,7 +1703,7 @@
       const {previous, fromURL} = pendingNavigation;
       const {best} = previous;
       const stillShowing = discovery?.best?.player === best.player && targetConnected(best) &&
-        [best.media, best.player, ...best.enclosing].every(isVisible) &&
+        [best.media, best.player, best.stage, ...best.enclosing].every(isVisible) &&
         !isCollapsed(best.media) && !best.enclosing.some(isCollapsed);
       selection = url === pageURL && (url === fromURL || stillShowing) ? previous : null;
       pendingNavigation = null;
@@ -1265,6 +1767,7 @@
     return false;
   }
   function pruneFrameScope() {
+    pruneMenus();
     for (const el of openPortals) if (!inCurrentScope(el)) openPortals.delete(el);
     for (const root of discovery.roots) {
       if (inCurrentScope(root)) continue;
@@ -1359,6 +1862,11 @@
         onSheetChange();
       }
       if (el === discovery.best?.media) discover = true;
+      if (discovery.best?.scope && el.matches(controlHints)) {
+        for (let p = parent(el); p && p !== el.ownerDocument.body; p = parent(p)) {
+          if (discovery.best.scope.parents.has(p)) { checkControls(); break; }
+        }
+      }
       if (el.localName === "iframe") {
         if (frameNeedsDiscovery(el)) discover = true;
         discovery.frames.add(el);
@@ -1379,7 +1887,7 @@
     return discover;
   }
   function isLateControl(el) {
-    if (!platform.playerHint || !el.matches(platform.playerHint)) return false;
+    if (!el.matches(controlHints)) return false;
     for (let node = parent(el); node && node !== el.ownerDocument.body; node = parent(node)) {
       if (node.querySelector("video") || node.shadowRoot?.querySelector("video")) return true;
     }
@@ -1409,6 +1917,7 @@
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
         removed = true;
         if (direct) siblings.add(node);
+        if (best?.scope?.watched.has(node)) checkControls();
         if (node.matches(sheetSelector) || node.querySelector(sheetSelector)) onSheetChange();
         if (best ? attributeTargets.has(node) : node.matches("video, source, iframe") ||
             node.querySelector("video, source, iframe")) discover = true;
@@ -1416,6 +1925,7 @@
       for (const node of change.addedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
         added.add(node);
+        if (best?.scope?.parents.has(change.target) && node !== panel) checkControls();
         if (direct) siblings.add(node);
       }
     }
@@ -1427,6 +1937,7 @@
       if (inspectBranch(node)) discover = true;
     }
     if (removed && (observers.size > 1 || frameListeners.size)) pruneFrameScope();
+    else if (removed) pruneMenus();
     if ((added.size || removed) && (openPortals.size || portalOwners.size)) refreshPortals();
     for (const node of siblings) updateSibling(node);
     if (discover) return discoverSoon();
@@ -1459,9 +1970,10 @@
         if (identityAttributes.includes(change.attributeName)) return discoverSoon();
         // UI state classes on the selected player/video don't affect their
         // fixed inline layout. Geometry writes are handled by the style branch.
-        if (["src", "controls", "id"].includes(change.attributeName)) schedule();
+        if (change.attributeName === "controls") checkControls();
+        if (["src", "id"].includes(change.attributeName)) schedule();
       } else if (!best && (change.target.matches("video,source") ||
-                 ((["class", "id"].includes(change.attributeName) || platform.discoveryAttributes?.includes(change.attributeName)) &&
+                 ((["class", "id"].includes(change.attributeName) || controlAttributes.includes(change.attributeName)) &&
                    (matchesPlayerContainer(change.target) || isLateControl(change.target))) ||
                  (change.target.localName === "iframe" && frameNeedsDiscovery(change.target)) ||
                  change.attributeName === "video-id" || identityAttributes.includes(change.attributeName))) {
@@ -1472,11 +1984,25 @@
 
   function onSlotChange(event) {
     const slot = event.target;
-    if (!discovery?.best || attributeTargets.has(slot) ||
-        slot.assignedNodes?.().some(node => attributeTargets.has(node))) discoverSoon();
+    const best = discovery?.best;
+    if (!best) return discoverSoon();
+    // slotchange also fires for an unrelated badge assigned alongside the
+    // video. Only a changed composed ancestry invalidates the selection.
+    if (attributeTargets.has(slot) || slot.assignedNodes?.().some(node => attributeTargets.has(node))) {
+      let size = 0;
+      for (let node = best.media; node; node = composedParent(node)) {
+        if (!discovery.path.has(node)) return discoverSoon();
+        size++;
+      }
+      if (size !== discovery.path.size || !targetConnected(best)) return discoverSoon();
+    }
+    if (best.scope?.parents.has(slot) || best.scope?.parents.has(slot.getRootNode().host)) checkControls();
   }
   function observeRoot(root) {
     if (observers.has(root)) return;
+    if (root.nodeType === Node.DOCUMENT_NODE) {
+      for (const type of menuEvents) root.addEventListener(type, onMenuInput, true);
+    }
     root.addEventListener("toggle", onPortalChange, true);
     root.addEventListener("beforetoggle", onPortalChange, true);
     root.addEventListener("close", onPortalChange, true);
@@ -1500,6 +2026,15 @@
     observers.set(root, observer);
   }
   function syncObservers(result) {
+    watchControls(result.best?.scope);
+    if (result.best?.stage && menuStage !== result.best.stage) {
+      menuStage = result.best.stage;
+      for (const root of [menuStage, ...result.roots]) {
+        if (root !== menuStage && !(root.host && withinPlayer(root.host, menuStage))) continue;
+        for (const el of root.querySelectorAll(menuLink)) menuLinks.add(el);
+      }
+      if (menuLinks.size) syncMenus();
+    }
     waitingSizes.disconnect();
     watchVisibility(result.best || (result.hiddenVisibility?.size && selection?.best));
     if (result.best) {
@@ -1517,7 +2052,7 @@
       for (const target of result.hiddenSizes || []) waitingSizes.observe(target);
       const targets = new Set(result.hiddenPopovers);
       if (selection) {
-        targets.add(selection.best.player);
+        targets.add(selection.best.stage);
         for (const frame of selection.best.enclosing) targets.add(frame);
       }
       for (const target of targets) {
@@ -1584,8 +2119,11 @@
     document.title = token + " " + (node?.textContent ?? document.title);
     titleMark = {token, created: node ? null : document.head?.querySelector("title")};
   }
-  function stop() {
+  function stop(event) {
     sessionId++;
+    if (resizeFrame) cancelAnimationFrame(resizeFrame);
+    resizeFrame = 0;
+    resizeBefore.clear();
     unmark();
     active = false;
     window.removeEventListener("pagehide", stop);
@@ -1595,6 +2133,7 @@
     clearTimeout(navigationTimer);
     sheetObserver.disconnect();
     dialogObserver.disconnect();
+    resetMenus();
     openPortals.clear();
     cancelShadowChecks();
     discovery = null;
@@ -1616,6 +2155,8 @@
     observers.clear();
     playerAttributes.disconnect();
     waitingPopovers.disconnect();
+    controlObserver.disconnect();
+    controlsDirty = false;
     waitingSizes.disconnect();
     visibilityObserver.disconnect();
     visibilityTargets.clear();
@@ -1632,7 +2173,7 @@
     panelRoot?.removeEventListener("focusout", onPanelFocusOut);
     panel?.remove();
     panel = panelRoot = tileButton = fullscreenButton = label = null;
-    soloButton = moreButton = bypassButton = tools = null;
+    moreButton = bypassButton = tools = null;
     swapButton = swapPicker = pendingSwap = null;
     tileActive = false;
     helperAvailable = null;
@@ -1640,6 +2181,8 @@
     suspendBg = true;
     bgBypass = false;
     pointerInside = false;
+    if (event?.type === "pagehide") resizeBefore.clear();
+    else flushResize();
   }
   function describeError(error) {
     const message = typeof error === "string" ? error : error?.message || "";
@@ -1679,12 +2222,11 @@
       }
       const command = {action};
       if (swap) Object.assign(command, target);
-      else if (action !== "soloAudio") command.fromEscape = fromEscape;
+      else command.fromEscape = fromEscape;
       if (action === "tile") command.expectedBorderless = tileActive;
       const result = await chrome.runtime.sendMessage(command);
       if (session !== sessionId || !active) return;
       if (!result?.ok) throw new Error(result?.message || "작업을 완료하지 못했습니다.");
-      setSoloAudioLabel(result.soloAudio);
       if (typeof result.fullscreen === "boolean") setFullscreenLabel(result.fullscreen);
       if (typeof result.borderless === "boolean") setBorderlessLabel(result.borderless);
       if (swap) showHint(false);
@@ -1726,13 +2268,21 @@
       }
       return;
     }
-    const button = event.composedPath().find(el => el?.nodeType === Node.ELEMENT_NODE && (
-      el.matches(platform.fullscreenButton) ||
-      (el.matches('button,[role="button"]') &&
-        /^(?:전체\s*화면(?:\s*(?:모드|보기|전환|종료))?|(?:(?:enter|exit|toggle)\s+)?full\s*screen)(?:\s*[(（][^()（）]+[)）])?$/i.test(
-          (el.getAttribute("aria-label") || el.title || "").trim()))
-    ));
-    if (!button) return;
+    const target = discovery?.best?.stage;
+    if (!target) return;
+    const path = event.composedPath();
+    const button = path.find(el => el.matches?.('button,[role=button],input[type=button],a[href]'));
+    if (!button || !withinPlayer(button, target) || button.matches(':disabled,[aria-disabled=true]') ||
+        path.some(el => el !== target && el.matches?.('dialog,[role=dialog],[role=menu],[role=listbox],[role=slider],[role=menuitem]'))) return;
+    const name = (button.getAttribute("aria-label") || button.title || "").trim();
+    // A platform can localize the label. Match the button itself, never a
+    // child icon, and let a conflicting control description take precedence.
+    if (!fullscreenName.test(name)) {
+      if (!button.matches(platform.fullscreenButton)) return;
+      const kind = controlKind(button);
+      if (kind && kind !== "screen") return;
+      if (/극장|영화관|미니|채팅|화면\s*속\s*화면|theat(?:er|re)|mini|chat|picture[\s-]*in[\s-]*picture/i.test(name)) return;
+    }
     windowAction("restore");
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -1781,7 +2331,6 @@
         if (typeof msg.borderless === "boolean" || typeof helper === "boolean") {
           setBorderlessLabel(msg.borderless, helper);
         }
-        setSoloAudioLabel(msg.soloAudio);
       } else if (msg.method === "metrics") result.metrics = measureWindow();
       else if (msg.method === "mark") {
         if (typeof msg.token !== "string" || !/^FrameonMark-[0-9a-f]{16}$/.test(msg.token)) {

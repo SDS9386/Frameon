@@ -1458,6 +1458,92 @@ async function exerciseSites() {
   }
 }
 
+async function exerciseControlWindows(context, worker) {
+  // Observe the real open/restore path in addition to the cold-worker fixture.
+  await worker.evaluate(() => {
+    const {sendMessage, update} = chrome.tabs;
+    const opens = [], mutes = [];
+    chrome.tabs.sendMessage = (id, message, ...rest) => {
+      if (message.method === "open") opens.push(message);
+      return sendMessage(id, message, ...rest);
+    };
+    chrome.tabs.update = (...args) => {
+      if (args.some(arg => arg && typeof arg === "object" && "muted" in arg)) mutes.push(args);
+      return update(...args);
+    };
+    globalThis.finishControlTrace = () => {
+      Object.assign(chrome.tabs, {sendMessage, update});
+      return {opens, mutes};
+    };
+  });
+  for (const dedicated of [true, false]) {
+    const page = await context.newPage();
+    const url = dedicated ? "https://www.youtube.com/watch?v=controls" : "https://custom.example/watch";
+    await page.route("**/*", route => route.fulfill({contentType: "text/html", body: `
+      <style>article{width:320px;height:180px;position:relative}video{width:100%;height:100%}
+      .control-bar{position:absolute;bottom:0;left:0;z-index:2}</style>
+      <article id="${dedicated ? "movie_player" : "media"}"><video></video>
+        <div class="control-bar ${dedicated ? "ytp-chrome-bottom" : ""}">
+          <button>Play</button><button>Mute</button>
+          <button id="settings" onclick="this.nextElementSibling.hidden=false">Settings</button>
+          <div role="menu" hidden><button>Quality</button></div>
+        </div>
+      </article><script>
+        const size = () => document.querySelector(".control-bar").style.width =
+          document.querySelector("article").clientWidth + "px";
+        size();
+        addEventListener("resize", size);
+      </script>`}));
+    await page.goto(url);
+    const tab = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url), url);
+    const op = action => worker.evaluate(([id, action]) => enqueue(() => perform(action, id)), [tab.id, action]);
+    const snapshot = () => worker.evaluate(async id => {
+      const saved = await record(id);
+      return {saved, bounds: windowBounds(await chrome.windows.get(saved.popup))};
+    }, tab.id);
+    const checkNormal = async () => {
+      await page.waitForFunction(() => document.querySelector(".control-bar").offsetWidth === 320);
+      await page.evaluate(dedicated => {
+        const full = document.createElement("button");
+        if (dedicated) full.className = "ytp-fullscreen-button";
+        full.textContent = full.title = "Fullscreen";
+        full.onclick = () => full.dataset.clicked = "true";
+        document.querySelector(".control-bar").append(full);
+      }, dedicated);
+      const full = page.locator("[title=Fullscreen]");
+      await full.click();
+      assert.equal(await full.getAttribute("data-clicked"), "true");
+      await full.evaluate(el => el.remove());
+    };
+    await checkNormal();
+    assert.equal((await op("toggle")).active, true); // probe with no fullscreen button or native controls
+    await page.waitForFunction(() => document.querySelector("article:popover-open") &&
+      innerWidth > 320 && document.querySelector(".control-bar").offsetWidth === innerWidth);
+    const before = await snapshot();
+    await page.locator("#settings").click();
+    await page.locator("[role=menu]").waitFor();
+    assert.deepEqual(await snapshot(), before);
+    await op("restore");
+    await checkNormal();
+    if (!dedicated) {
+      await page.evaluate(() => {
+        document.body.innerHTML = '<section><article><video></video></article>' +
+          '<div class="chat"><button title="Fullscreen chat">Chat</button><input type=range></div></section>';
+      });
+      await assert.rejects(op("toggle"), /플레이어를 찾지 못했습니다/);
+    }
+    assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).windowId, tab.id), tab.windowId);
+    assert.equal((await op("status")).active, false);
+    await page.close();
+  }
+  const {opens, mutes} = await worker.evaluate(() => finishControlTrace());
+  assert.equal(opens.length, 2);
+  assert.ok(opens.every(m => !("soloAudio" in m || "soloTabId" in m)));
+  assert.deepEqual(mutes, []);
+  console.log("PASS dedicated and custom controls resize from 320px and restore, site menus preserve popup and tab fullscreen works");
+  console.log("PASS real open and restore leave audio alone and custom probe rejects unrelated chat controls before moving tabs");
+}
+
 async function exerciseDisplay() {
   // Use native window geometry. An emulated viewport would mask Chrome's popup frame.
   const context = await chromium.launchPersistentContext("", {
@@ -1466,7 +1552,7 @@ async function exerciseDisplay() {
   });
   try {
     context.setDefaultTimeout(5000);
-    const {worker, id} = await require("./player.cjs")(context, ["www.youtube.com"]);
+    const {worker, id} = await require("./player.cjs")(context, ["www.youtube.com", "custom.example"]);
     await context.route("https://www.youtube.com/**", route => route.fulfill({
       contentType: "text/html", body: '<div id="movie_player"><video muted controls></video>' +
         '<button class="ytp-fullscreen-button" style="position:absolute;bottom:10px;z-index:2">Full</button></div><aside>chat</aside>'
@@ -1768,6 +1854,7 @@ async function exerciseDisplay() {
     assert.deepEqual(failed, {active: true, attempts: 1});
     await act("restore");
     console.log("PASS failed auto-fit never rolls back a successfully opened video");
+    await exerciseControlWindows(context, worker);
   } finally {
     await context.close();
   }
@@ -1895,9 +1982,9 @@ async function exerciseNative() {
     await checkLabels("프레임리스");
     const configs = await worker.evaluate(() => helper.configs);
     assert.deepEqual(configs, [true, false].flatMap(borderless => ids.map(tabId => ({
-      tabId, msg: {action: "player", method: "config", borderless, helper: true, soloAudio: false}
+      tabId, msg: {action: "player", method: "config", borderless, helper: true}
     }))));
-    console.log("PASS shortcut ON and OFF send the split and solo labels once to both live video popups");
+    console.log("PASS shortcut ON and OFF send the split label once to both live video popups");
 
     // Dispatch from both real Chrome frames. Observe the inputs at the action boundary,
     // since the native host does not itself consume expectedOrigin.
@@ -2291,7 +2378,7 @@ async function exerciseNative() {
 
 // Deterministic event delivery for interleavings that real Chrome cannot
 // guarantee (in particular onReplaced and the native retry deadline).
-async function withWorkerFixture(test, {popup = true, session = {}, connectNative, suspend} = {}) {
+async function withWorkerFixture(test, {popup = true, session = {}, connectNative, suspend, beforeStartup} = {}) {
   const fs = require("node:fs"), vm = require("node:vm");
   const read = file => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
   const events = {}, timers = new Map(), messages = [], removed = [], scripts = new Map();
@@ -2347,6 +2434,7 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
       async unregisterContentScripts({ids}) { for (const id of ids) scripts.delete(id); }
     }
   };
+  beforeStartup?.({chrome, tab, win, local});
   const api = vm.runInNewContext(read("layout.js") + "\n" + read("background.js") +
     "\n({manageSite, perform, registerSite, siteStatus, normalizeAddress, enqueue, onGrantMessage, popupStore," +
     "activeNative: () => borderlessActive, wait: () => pending," +
@@ -2910,7 +2998,67 @@ async function exerciseSwapTargets() {
   });
 }
 
+// A service worker update may encounter old session data and already injected
+// pages. They must not be able to change tab audio or restore an old mute state.
+async function exerciseRetiredAudio() {
+  const oldKeys = ["solo-regular", "solo-private"];
+  const oldData = Object.fromEntries(oldKeys.map(key => [key, {target: 7,
+    entries: {7: {original: true, expected: false}}}]));
+  const session = structuredClone(oldData);
+  const accesses = [], writes = [];
+  function beforeStartup({chrome, tab, win, local}, incognito) {
+    tab.incognito = win.incognito = local["window-tab-7"].incognito = incognito;
+    for (const method of ["get", "set", "remove"]) {
+      const original = chrome.storage.session[method];
+      chrome.storage.session[method] = async arg => {
+        // get(null) enumerates pending grant intents, even on Chrome 114.
+        const keys = method === "set" ? Object.keys(arg) : [arg].flat();
+        for (const key of keys) if (oldKeys.includes(key)) accesses.push([method, key]);
+        return original(arg);
+      };
+    }
+    chrome.tabs.update = async (...args) => {
+      if (args.some(arg => arg && typeof arg === "object" && "muted" in arg)) writes.push(args);
+    };
+  }
+  for (const incognito of [false, true]) {
+    await withWorkerFixture(async ({api, tab, grants, origin, events, messages, local}) => {
+      grants.add(origin);
+      await api.registerSite(origin);
+      const sender = {tab, frameId: 0, url: tab.url};
+      const legacy = {action: "soloAudio", tabId: tab.id};
+      assert.equal(events.receive(legacy, sender, () => assert.fail("unexpected content reply")), undefined);
+      const reply = await new Promise(resolve => events.receive(legacy, {}, resolve));
+      assert.equal(reply.ok, false);
+      assert.match(reply.message, /알 수 없는 작업/);
+      assert.equal((await new Promise(resolve => events.receive({action: "resume"}, sender, resolve))).ok, true);
+      const status = await api.perform("status", tab.id);
+      assert.equal(status.active, true);
+      for (const method of ["config", "start"]) assert.ok(messages.some(m => m.method === method));
+      for (const obj of [status, ...messages]) {
+        assert.equal("soloAudio" in obj || "soloTabId" in obj, false);
+      }
+      events.update(tab.id, {mutedInfo: {muted: true, reason: "user"}});
+      tab.id = 11;
+      await events.replace(tab.id, 7);
+      assert.ok(local["window-tab-11"]);
+      if (incognito) await events.remove(tab.id);
+      else {
+        tab.windowId = 4;
+        await events.attach(tab.id, {newWindowId: 4});
+      }
+      assert.equal(local["window-tab-11"], undefined);
+    }, {session, beforeStartup: fixture => beforeStartup(fixture, incognito)});
+  }
+  assert.deepEqual(accesses, []);
+  assert.deepEqual(writes, []);
+  for (const key of oldKeys) assert.deepEqual(session[key], oldData[key]);
+  console.log("PASS retired audio requests from old pages and toolbar are rejected without tab writes or session key access");
+  console.log("PASS regular and incognito restart, resume, replacement, drag and removal leave mute state untouched");
+}
+
 async function exerciseV2Worker() {
+  await exerciseRetiredAudio();
   await exerciseSwapTargets();
   await exerciseOrdinarySwap();
   await exerciseStaleCompletions();
@@ -3101,44 +3249,27 @@ async function exerciseV2Worker() {
     assert.equal(api.connected(), false);
   });
   console.log("PASS BG-06/10 manual state, owner failure notice, preset and active/idle recovery lifetime");
-  const audioSession = {};
-  await withWorkerFixture(async ({api, chrome, events, messages, tab, win}) => {
+  await withWorkerFixture(async ({api, chrome, events, tab, win, local}) => {
     const tabs = [tab, {...tab, id: 8, windowId: 3}, {...tab, id: 9, windowId: 4, incognito: true}];
     const windows = [win, {...win, id: 3, left: 0}, {...win, id: 4, incognito: true}];
     for (const t of tabs) {
-      t.mutedInfo = {muted: t.id === 7};
       await api.popupStore.save({tabId: t.id, popup: t.windowId, incognito: t.incognito, created: t.id}, false);
     }
     chrome.tabs.get = async id => structuredClone(tabs.find(t => t.id === id));
-    chrome.tabs.update = async (id, {muted}) => { tabs.find(t => t.id === id).mutedInfo = {muted}; };
     chrome.windows.getAll = async () => windows.map((w, i) => ({...w, tabs: [tabs[i]]}));
     chrome.windows.get = async id => ({...windows.find(w => w.id === id)});
     chrome.scripting.executeScript = async () => [{result: {left: -1920, top: 0, width: 1920, height: 1080}}];
-    messages.length = 0;
-    await api.perform("soloAudio", 7);
-    assert.deepEqual(tabs.map(t => t.mutedInfo.muted), [false, true, false]);
-    assert.deepEqual(messages.filter(m => m.method === "config").map(m => [m.id, m.soloAudio]), [[7, true], [8, false]]);
-    assert.equal((await api.perform("status", 9)).soloTabId, null);
-    for (const muted of [false, true]) {
-      tabs[1].mutedInfo = {muted, reason: "user"};
-      events.update(8, {mutedInfo: tabs[1].mutedInfo});
-    }
-    await api.wait();
-    assert.equal(audioSession["solo-regular"].entries[8].manual, true);
-    await api.perform("soloAudio", 7);
-    assert.deepEqual(tabs.map(t => t.mutedInfo.muted), [true, true, false]);
-    assert.equal(audioSession["solo-regular"], undefined);
     const outside = {...windows[1]};
     const placed = await api.perform("tile", 7, undefined, undefined, undefined, false, undefined, "preset-current");
     assert.match(placed.message, /1개 중 1개/);
     assert.deepEqual(windows[1], outside);
     assert.equal(placed.openCount, 2);
     assert.equal((await api.perform("status", 9)).canUndoLayout, false);
-    await api.perform("soloAudio", 8);
     await events.remove(8);
-    assert.equal(audioSession["solo-regular"], undefined);
-  }, {session: audioSession});
-  console.log("PASS solo/manual mute, current-monitor placement, owner removal and undo are isolated by mode");
+    assert.equal(local["window-tab-8"], undefined);
+    assert.deepEqual([...api.active()], [7, 9]);
+  });
+  console.log("PASS current-monitor placement, tab removal and undo remain isolated by mode");
   const origin = "https://video.test/*", token = "survivor";
   const session = {["frameon-grant-" + token]: {token, origin, expiresAt: Date.now() + 120000}};
   await withWorkerFixture(async ({events}) => {
@@ -3152,6 +3283,30 @@ async function exerciseV2Worker() {
     assert.equal(Object.keys(session).some(name => name.startsWith("frameon-")), false);
   }, {session, popup: false});
   console.log("PASS BG-03 a removal during a pending approval survives service worker replacement");
+}
+
+async function exercisePlacementRow(toolbar) {
+  const row = toolbar.locator("#placement-actions");
+  assert.deepEqual(await row.locator("button").allTextContents(), ["칸 교환", "배치 되돌리기"]);
+  assert.equal(await toolbar.locator("#solo-audio, #listening-actions, #menu [aria-pressed]").count(), 0);
+  const states = await toolbar.evaluate(() => {
+    const row = document.querySelector("#placement-actions");
+    const [swap, undo] = row.children;
+    const state = (active, openCount, canUndoLayout, borderless = false, waiting = false) => {
+      showToggle({ok: true, active, openCount, canUndoLayout, borderless});
+      setBusy(waiting);
+      return [row.offsetWidth, swap.offsetWidth, undo.offsetWidth, swap.disabled, undo.disabled];
+    };
+    const results = [state(true, 1, false), state(false, 2, false), state(false, 2, true),
+      state(true, 1, true), state(true, 1, false, true), state(true, 3, true, false, true),
+      state(true, 3, true), state(true, 3, false)];
+    return results;
+  });
+  const hidden = [0, 0, 0, true, true], undoOnly = [248, 0, 248, true, false];
+  const swapOnly = [248, 121, 121, false, true];
+  assert.deepEqual(states, [hidden, hidden, undoOnly, undoOnly, swapOnly,
+    [248, 121, 121, true, true], [248, 121, 121, false, false], swapOnly]);
+  console.log("PASS 288px placement row hides when empty, stretches undo and preserves equal widths while busy");
 }
 
 async function exerciseV2Chrome() {
@@ -3244,7 +3399,8 @@ async function exerciseV2Chrome() {
       chrome.tabs.query = async () => [{id}];
     }, ids[0]);
     await toolbar.goto(url);
-    await toolbar.locator("#solo-audio:enabled").waitFor();
+    await toolbar.locator("#reselect:enabled").waitFor();
+    await exercisePlacementRow(toolbar);
     const overflow = page => page.evaluate(() => ({
       page: document.documentElement.scrollWidth - innerWidth,
       controls: [...document.querySelectorAll("button,select,main,section,output,dd")]
@@ -3270,13 +3426,19 @@ async function exerciseV2Chrome() {
     assert.equal(await picker.isVisible(), false);
     await swapButton.click();
     await picker.waitFor();
+    assert.equal(await picker.locator("button:enabled:focus").count(), 1);
     await toolbar.keyboard.press("Escape");
     assert.equal(await picker.isVisible(), false);
     assert.equal(await toolbar.evaluate(() => document.activeElement.id), "swap-cell");
-    await swapButton.click();
+    await toolbar.keyboard.press("Tab");
+    assert.equal(await toolbar.evaluate(() => document.activeElement.id), "undo-layout");
+    await toolbar.keyboard.press("Shift+Tab");
+    assert.equal(await toolbar.evaluate(() => document.activeElement.id), "swap-cell");
+    await toolbar.keyboard.press("Enter");
     await pickTab(ids[1]);
     await toolbar.waitForFunction(() => !busy);
     assert.equal(await picker.isVisible(), false);
+    assert.equal(await toolbar.evaluate(() => document.activeElement.id), "swap-cell");
     assert.deepEqual(await bounds(), [arranged[1], arranged[0], arranged[2]]);
     await toolbar.locator("#undo-layout").click();
     await toolbar.waitForFunction(() => !busy);
@@ -3295,6 +3457,7 @@ async function exerciseV2Chrome() {
     await pickTab(ids[1]);
     await toolbar.waitForFunction(() => !busy);
     assert.equal(await toolbar.locator("#status").textContent(), "첫 번째 창을 옮기지 못했습니다.");
+    assert.equal(await toolbar.evaluate(() => document.activeElement.id), "swap-cell");
     assert.deepEqual(await bounds(), arranged);
     assert.equal(await toolbar.locator("#undo-layout").isDisabled(), true);
     console.log("PASS first swap update rejection shows Korean feedback and leaves both windows and undo history intact");
@@ -3344,16 +3507,6 @@ async function exerciseV2Chrome() {
     assert.match(failed, /교환하지 못/);
     assert.deepEqual(await bounds(), beforeFailure);
     console.log("PASS ordinary swap failure rolls back the first window and undo skips a manual move");
-    const muted = () => worker.evaluate(ids => Promise.all(ids.map(async id => (await chrome.tabs.get(id)).mutedInfo.muted)), ids);
-    await worker.evaluate(id => chrome.tabs.update(id, {muted: true}), ids[0]);
-    await toolbar.locator("#solo-audio").click();
-    await toolbar.getByText("소리 복원", {exact: true}).waitFor();
-    assert.deepEqual(await muted(), [false, true, true]);
-    assert.equal((await op("status", ids[1])).soloTabId, ids[0]);
-    await worker.evaluate(id => chrome.tabs.update(id, {muted: false}), ids[1]);
-    await toolbar.locator("#solo-audio").click();
-    await toolbar.waitForFunction(() => !busy);
-    assert.deepEqual(await muted(), [true, false, false]);
     await toolbar.locator("#reselect").click();
     await toolbar.waitForFunction(() => !busy);
     assert.match(await toolbar.locator("#status").textContent(), /본영상/);
@@ -3361,7 +3514,7 @@ async function exerciseV2Chrome() {
     await toolbar.getByText("이 창 절전 복원", {exact: true}).waitFor();
     assert.equal((await op("status")).bgBypass, true);
     assert.equal((await op("toggleBgBypass")).bgBypass, false);
-    console.log("PASS solo audio restores prior mute states and reselect/bypass reach a real player");
+    console.log("PASS toolbar reselect and suspension bypass reach a real player");
     await op("tile", ids[0], "borderless");
     await op("swapCell");
     const commands = await worker.evaluate(() => nativeV2.calls);

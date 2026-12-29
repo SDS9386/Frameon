@@ -7,6 +7,7 @@
     route: location.hostname === "vod.sooplive.com" ? /^\/player\/\d+(?:\/|$)/ : /^\/[\w-]+(?:\/\d+)?\/?$/,
     fullscreenButton: "button.btn_fullScreen_mode",
     players: ["#player"],
+    controlBars: "#playerControl, #controlLayer, .player_ctrl, .player_control, .ctrl_bar",
     navigationKey(url) { return url.pathname; },
     navigationId(url) {
       const id = url.pathname.match(/^\/(?:player|[\w-]+)\/(\d+)(?:\/|$)/);

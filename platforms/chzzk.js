@@ -7,6 +7,7 @@
     route: /^\/(live|video|clips|embed)\//,
     fullscreenButton: ".pzp-pc-fullscreen-button, .fullscreen-button, .fullscreen_button",
     players: [".pzp", ".pzp-pc", ".chzzk_player", "#live_player_layout", '[class*="player_container"]', '[class*="player_wrap"]'],
+    controlBars: ".pzp-pc__bottom, .pzp-pc__top, .pzp-pc__controls, .pzp-pc__control-bar, .pzp-pc__progress",
     navigationKey(url) { return url.pathname; },
     navigationId(url) {
       const vod = url.pathname.match(/^\/video\/(\d+)\/?$/);
