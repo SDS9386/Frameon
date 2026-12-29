@@ -739,6 +739,287 @@ async function exerciseControlInteraction(fixture) {
     });
 }
 
+async function exerciseAdaptiveLayout(fixture) {
+  const css = `<style>
+    body{margin:0} article{position:relative;width:480px;height:270px}
+    video{display:block;width:100%;height:230px}
+    .controls{height:40px;display:flex;align-items:end}
+  </style><style id=layout></style>`;
+  const markup = css + '<article class=video-js><video muted></video>' +
+    '<div class=controls><button id=mute aria-label=Mute>Mute</button></div></article>';
+  await fixture("custom.example/geometry", markup, async ({page, player, evaluate}) => {
+    await page.setViewportSize({width:800, height:460});
+    const sheet = rules => page.locator("#layout").evaluate((el, rules) => { el.textContent = rules; }, rules);
+    const video = page.locator("video");
+    const geometry = () => video.evaluate(el => {
+      const v = el.getBoundingClientRect(), m = document.querySelector("#mute"), r = m.getBoundingClientRect();
+      return [v.x, v.y, v.width, v.height, document.elementFromPoint(r.x+r.width/2,r.y+r.height/2) === m];
+    });
+    await video.evaluate(async el => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 360;
+      canvas.height = 640;
+      el.srcObject = canvas.captureStream(1);
+      canvas.getContext("2d").fillRect(0,0,360,640);
+      await el.play();
+    });
+    await evaluate(`globalThis.scans = 0;
+      const query = document.querySelectorAll;
+      document.querySelectorAll = function(s) { if (s === "*") scans++; return query.call(this,s); }; 0`);
+    for (const direction of ["row","row-reverse"]) {
+      await sheet(`article{display:flex;flex-direction:` + direction + `}
+        video{flex:1;min-width:0;height:100%}.controls{width:120px;height:100%;flex:none}`);
+      assert.ok((await player("open")).ok);
+      await evaluate("scans=0");
+      await page.waitForTimeout(480);
+      assert.deepEqual(await geometry(), [direction === "row" ? 0 : 120,0,680,460,true]);
+      assert.equal(await evaluate("scans"), 0);
+      await player("stop");
+    }
+    await sheet("article{display:grid;grid-template-columns:minmax(0,1fr) 120px}" +
+      "video,.controls{height:100%}");
+    assert.ok((await player("open")).ok);
+    assert.deepEqual(await geometry(), [0,0,680,460,true]);
+    assert.equal(await page.locator("article").evaluate(el => el.style.gridTemplateRows),"");
+    await player("stop");
+
+    // Force an otherwise valid vertical layout to collapse only on promotion.
+    await sheet("article{display:flex;flex-direction:column}article[popover] .controls{height:100%;flex:none}");
+    assert.ok((await player("open")).ok);
+    await evaluate("scans=0");
+    await page.waitForTimeout(520);
+    assert.equal(await evaluate("scans"),0);
+    assert.equal(await page.locator("article:popover-open").count(),0);
+    assert.ok((await geometry())[3] > 0);
+    await sheet("article{display:flex;flex-direction:column}");
+    await page.locator("article:popover-open").waitFor();
+    assert.deepEqual(await geometry(), [0,0,800,420,true]);
+    await player("stop");
+    console.log("PASS A01 row and reversed rails stay visible, self-collapse rolls back once and retries on CSS change");
+
+    for (const centered of [false,true]) {
+      await sheet("video{position:absolute;" + (centered ? "top:50%;left:50%;transform:translate(-50%,-50%);height:100%" :
+        "top:0;bottom:40px;height:calc(100% - 40px)") + "}.controls{position:absolute;bottom:0}");
+      const original = await geometry();
+      assert.ok((await player("open")).ok);
+      assert.deepEqual(await geometry(), [0,0,800,centered ? 460 : 420,true]);
+      await player("stop");
+      assert.deepEqual(await geometry(), original);
+    }
+    console.log("PASS A02 portrait video reserves both insets without treating centered transforms as a bottom bar");
+
+    await sheet(`article{display:grid;grid-template-rows:minmax(0,1fr) 40px}
+      @media(max-width:600px){article{grid-template-rows:minmax(0,1fr) 84px}.controls{height:84px}}`);
+    assert.ok((await player("open")).ok);
+    assert.deepEqual(await geometry(), [0,0,800,420,true]);
+    await page.setViewportSize({width:540,height:460});
+    await page.waitForFunction(() => document.querySelector("video").clientHeight === 376);
+    await video.evaluate(el => { el.style.width = "101px"; });
+    await page.waitForFunction(() => document.querySelector("video").style.width === "100%");
+    assert.deepEqual(await geometry(), [0,0,540,376,true]);
+    await sheet("@media(max-width:600px){.controls{position:absolute;bottom:0}}");
+    await page.waitForFunction(() => document.querySelector("video").clientHeight === 460);
+    await page.setViewportSize({width:800,height:460});
+    await page.waitForFunction(() => document.querySelector("video").clientHeight === 420);
+    assert.deepEqual(await geometry(), [0,0,800,420,true]);
+    await player("stop");
+    assert.equal(await video.evaluate(el => el.style.width), "101px");
+    console.log("PASS A03 viewport and stylesheet changes remeasure grid and overlay layout, preserving site edits");
+
+    await video.evaluate(el => {
+      el.style.removeProperty("width");
+      el.insertAdjacentHTML("beforebegin", '<div id=top class=controls><button>Settings</button></div>');
+    });
+    for (const top of [false,true]) {
+      await sheet((top ? "" : "#top{display:none}") + "article{display:grid;grid-template-rows:" +
+        (top ? "40px " : "") + "minmax(0,calc(50% + 55px)) auto}");
+      assert.ok((await player("open")).ok);
+      assert.deepEqual(await geometry(), [0,top ? 40 : 0,800,top ? 380 : 420,true]);
+      assert.match(await page.locator("article").evaluate(el => el.style.gridTemplateRows), /1fr/);
+      await player("stop");
+    }
+    console.log("PASS A04 hidden flow siblings and nested calc tracks preserve the visible rows");
+  });
+}
+
+async function exerciseControlUpdates(fixture) {
+  const trace = `globalThis.scans=0; globalThis.reads=0;
+    const query=Document.prototype.querySelectorAll, read=CSSStyleDeclaration.prototype.getPropertyValue;
+    Document.prototype.querySelectorAll=function(s){if(s==="*") scans++;return query.call(this,s)};
+    CSSStyleDeclaration.prototype.getPropertyValue=function(s){if(s==="width") reads++;return read.call(this,s)};0`;
+  const css = '<style>article{position:relative;width:480px;height:270px}video{display:block;width:100%;height:230px}</style>';
+  for (const [route, playerAttr, bar] of [
+    ["www.youtube.com/watch?v=budget","id=movie_player","ytp-chrome-bottom"],
+    ["chzzk.naver.com/live/budget","class=pzp","pzp-pc__bottom"],
+    ["www.twitch.tv/budget","class=video-player","player-controls"],
+    ["play.sooplive.com/budget/123","id=player","player_ctrl"],
+    ["custom.example/budget","class=video-js","vjs-control-bar"]
+  ]) {
+    await fixture(route, css + '<section><article ' + playerAttr + '><video id=v></video>' +
+      '<button aria-label=Play style="position:absolute;top:0">Play</button><div id=badge></div></article>' +
+      '<div class="' + bar + '"><button id=m aria-controls=v aria-label=Mute>Mute</button></div></section>',
+      async ({page, player, evaluate}) => {
+        assert.ok((await player("open")).ok);
+        await page.locator("section:popover-open").waitFor();
+        await page.waitForTimeout(200);
+        await evaluate(trace);
+        await page.evaluate(() => {
+          const badge = document.querySelector("#badge");
+          badge.innerHTML = "<i></i>".repeat(241) + "<button>Like</button>";
+          document.querySelector("#m").parentElement.classList.toggle("hovered");
+        });
+        await page.waitForTimeout(320);
+        assert.equal(await page.locator("section:popover-open").count(),1,route);
+        assert.equal(await page.locator("#m").evaluate(el => {
+          const r = el.getBoundingClientRect();
+          return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2) === el;
+        }),true,route);
+        assert.deepEqual(await evaluate("[scans,reads]"),[0,0],route);
+        if (route === "custom.example/budget") {
+          // Exhaust the entire budget before the scan can reach the outer
+          // layer. A real removal must still win over the cached relationship.
+          await page.locator("#badge").evaluate(el => el.after(el.cloneNode(true),el.cloneNode(true)));
+          await page.waitForTimeout(320);
+          assert.equal(await page.locator("section:popover-open").count(),1);
+          assert.deepEqual(await evaluate("[scans,reads]"),[0,0]);
+        }
+        await page.locator("#m").evaluate(el => el.parentElement.remove());
+        await page.locator("article:popover-open").waitFor();
+      });
+  }
+  console.log("PASS A05 A06 bounded badge scans keep five linked outer controls, release actual removals and cost zero width reads");
+
+  await fixture("custom.example/explicit", css + '<section><article class=video-js><video id=v></video>' +
+    '<button aria-label=Play style="position:absolute;top:0">Play</button></article>' +
+    '<div><button aria-controls=v>🔈</button></div></section>', async ({page, player}) => {
+      assert.ok((await player("open")).ok);
+      await page.locator("section:popover-open button[aria-controls=v]").click();
+      await player("stop");
+      await page.locator("button[aria-controls=v]").evaluate(el => { el.parentElement.className = "sidebar"; });
+      assert.ok((await player("open")).ok);
+      assert.equal(await page.locator("article:popover-open").count(),1);
+      console.log("PASS A06 explicit video IDs alone identify outer controls without including a sidebar");
+    });
+
+  await fixture("custom.example/late-class", css + '<article><video controls></video>' +
+    '<div id=late style="position:absolute;bottom:0"><button>🔈</button></div></article>',
+    async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      await page.locator("video:popover-open").waitFor();
+      await page.waitForTimeout(200);
+      await evaluate(trace);
+      const late = page.locator("#late");
+      await late.evaluate(el => { el.className = "hovered"; });
+      await page.waitForTimeout(240);
+      assert.deepEqual(await evaluate("[scans,reads]"),[0,0]);
+      await late.evaluate(el => { el.className = "vjs-control-bar"; });
+      await page.locator("article:popover-open").waitFor();
+      await late.locator("button").click();
+      assert.equal(await evaluate("scans"),0);
+      console.log("PASS A14 a late adapter class alone recovers controls while cosmetic classes cost zero reads");
+    });
+
+  await fixture("custom.example/text", css + '<article><video></video>' +
+    '<button id=full style="position:absolute;bottom:0">전체화면</button></article>',
+    async ({page, player, evaluate}) => {
+      const button = page.locator("#full");
+      await button.evaluate(el => { window.hits = 0; el.onclick = () => hits++; });
+      await button.click();
+      assert.ok((await player("open")).ok);
+      await evaluate('globalThis.sent=[];chrome.runtime.sendMessage=async m=>{sent.push(m.action);return {ok:true}};0');
+      await button.click();
+      await button.evaluate(el => { el.textContent = "Fullscreen"; });
+      await button.click();
+      await button.evaluate(el => { el.innerHTML = "<span>Fullscreen</span>"; });
+      await button.click();
+      assert.deepEqual(await evaluate("sent"),["restore","restore"]);
+      assert.equal(await page.evaluate(() => hits),2);
+      console.log("PASS A11 exact leaf captions restore only the active player and nested icons stay native");
+    });
+}
+
+async function exerciseMenuVisibility(fixture) {
+  const base = '<article class=video-js style="position:relative"><video width=420 height=240></video>' +
+    '<button id=settings aria-label=Settings style="position:absolute;left:0;bottom:0">Settings</button>';
+  const capture = 'globalThis.sent=[];chrome.runtime.sendMessage=async m=>{sent.push(m.action);return {ok:true}};0';
+  await fixture("custom.example/esc", base.replace("id=settings","id=settings aria-haspopup=menu aria-expanded=true") +
+    '<div id=off role=menu style="position:absolute;left:-3000px;top:64px"><button>SD</button></div>' +
+    '<div style="opacity:0"><div role=menu style="position:absolute;top:120px"><button>HD</button></div></div>' +
+    '</article><div id=tip role=tooltip popover=manual><button>Close</button></div>',
+    async ({page, player, evaluate}) => {
+      await evaluate(capture);
+      assert.ok((await player("open")).ok);
+      await page.evaluate(() => {
+        document.querySelector("#tip").showPopover();
+        document.querySelector("#settings").focus();
+      });
+      const escape = async count => {
+        await page.keyboard.press("Escape");
+        assert.deepEqual(await evaluate("sent"),Array(count).fill("restore"));
+      };
+      await escape(1);
+      await page.locator("#off").evaluate(el => { el.style.left = "20px"; });
+      await escape(1);
+      await page.locator("#off").evaluate(el => { el.hidden = true; });
+      await escape(2);
+      console.log("PASS A07 stale ARIA, tooltips, transparent ancestors and offscreen menus yield Esc to restore");
+    });
+
+  const menu = '<section id=owner><div id=quality role=menu style="position:fixed;left:120px;top:110px;' +
+    'width:150px;height:85px;border-left:5px solid red"><button>HD</button></div></section>';
+  await fixture("custom.example/fade", base.replace("id=settings","id=settings aria-controls=quality") +
+    '</article><style>#quality,#owner{transition:opacity .15s}</style>' + menu,
+    async ({page, player, evaluate}) => {
+      await evaluate(capture);
+      const geometry = () => page.locator("#quality").evaluate(el => {
+        const css = getComputedStyle(el), r = el.getBoundingClientRect();
+        return [r.width,r.height,css.borderTopWidth,css.borderRightWidth,css.borderBottomWidth,css.borderLeftWidth,
+          css.borderLeftStyle,css.borderLeftColor];
+      });
+      const original = await geometry();
+      assert.deepEqual(original,[155,85,"0px","0px","0px","5px","solid","rgb(255, 0, 0)"]);
+      for (const target of ["#quality","#owner"]) {
+        assert.ok((await player("open")).ok);
+        await page.locator("#quality:popover-open").waitFor();
+        assert.deepEqual(await geometry(),original);
+        await page.keyboard.press("Escape");
+        assert.deepEqual(await evaluate("sent"),[]);
+        await page.locator(target).evaluate(el => { el.style.opacity = 0; });
+        await page.waitForFunction(() => !document.querySelector("#quality").hasAttribute("popover") &&
+          getComputedStyle(document.querySelector("#owner")).contentVisibility === "hidden");
+        await page.keyboard.press("Escape");
+        assert.deepEqual(await evaluate("sent.splice(0)"),["restore"]);
+        await player("stop");
+        await page.locator(target).evaluate(async el => {
+          el.style.opacity = 1;
+          await Promise.all(el.getAnimations().map(a => a.finished));
+        });
+        assert.deepEqual(await geometry(),original);
+      }
+      console.log("PASS A08 A12 fading menus and ancestors release their portals, asymmetric borders round trip");
+    });
+
+  await fixture("custom.example/notifications", base + "</article><section id=alerts></section><section id=portals></section>",
+    async ({page, player}) => {
+      assert.ok((await player("open")).ok);
+      await page.locator("#settings").evaluate(el => {
+        el.onclick = () => {
+          document.querySelector("#alerts").innerHTML = ["status","alert","tooltip"].map(role =>
+            '<div role="' + role + '" style="position:fixed;left:80px;top:60px"><button>Dismiss</button></div>').join("");
+          setTimeout(() => {
+            document.querySelector("#portals").innerHTML =
+              '<div role=menu style="position:fixed;left:200px;top:120px"><button>HD</button></div>';
+          },75);
+        };
+      });
+      await page.locator("#settings").click();
+      await page.locator("#portals :popover-open button").click();
+      assert.equal(await page.locator("#alerts :popover-open").count(),0);
+      assert.equal(await page.locator("#alerts").evaluate(el => getComputedStyle(el).contentVisibility),"hidden");
+      console.log("PASS A09 fixed notifications cannot claim input intended for the next unlinked menu");
+    });
+}
+
 async function exercisePlayerTools(context, worker, extensionId) {
   const base = '<main><article class="video-js"><video width="420" height="240"></video>' +
     '<button id="play">Play</button></article></main><aside>chat</aside>';
@@ -771,6 +1052,9 @@ async function exercisePlayerTools(context, worker, extensionId) {
     }
   }
   await exerciseControlSurfaces(fixture);
+  await exerciseAdaptiveLayout(fixture);
+  await exerciseControlUpdates(fixture);
+  await exerciseMenuVisibility(fixture);
   await exerciseControlInteraction(fixture);
   for (const [route, attr] of [
     ["www.youtube.com/watch?v=A", 'id="movie_player"'], ["chzzk.naver.com/live/a", 'class="pzp"'],
@@ -1217,14 +1501,51 @@ async function exercisePlayerTools(context, worker, extensionId) {
     await page.mouse.move(80, await evaluate("picker.getBoundingClientRect().bottom - 1"));
     assert.deepEqual(await evaluate('[panelHost.matches(":popover-open"), picker.hidden]'), [true,false]);
     await click("swapTarget", '[data-slot="1"]');
-    await exchanged({targetSlot:1});
+    await exchanged({targetSlot:1, expectedBorderless:true});
     await open();
     await click("swapTarget", '[data-tab-id="44"]');
-    await exchanged({targetTabId:44});
+    await exchanged({targetTabId:44, expectedBorderless:true});
     await open();
     await click("swapTarget", '[data-tab-id="55"]');
-    await exchanged({targetTabId:55});
+    await exchanged({targetTabId:55, expectedBorderless:true});
     console.log("PASS 2x2 swap picker shows current, empty and remote cells, stays open to its bottom and sends explicit targets");
+
+    await player("config", {borderless:true});
+    await open();
+    assert.equal(await evaluate("picker.hidden"),false);
+    await player("config", {borderless:false});
+    await closed(false);
+    assert.equal(await evaluate("barRoot.activeElement?.dataset.action"),"swapCell");
+    await evaluate('pause = "swapTargets"; sent.length = 0');
+    await click("swapCell");
+    await player("config", {borderless:true});
+    await evaluate('reply({...pair,borderless:false}); pause = ""; 0');
+    await closed(false);
+    assert.equal(await evaluate("barRoot.activeElement?.dataset.action"),"swapCell");
+    assert.deepEqual(await evaluate("sent"),[{action:"swapTargets"}]);
+    await player("config", {borderless:false});
+    await evaluate('list = {...pair,borderless:false}; 0');
+    await click("swapCell");
+    await exchanged({targetTabId:33, expectedBorderless:false});
+    console.log("PASS A10 mode changes cancel an open picker and late lookups, automatic swaps bind to their mode");
+
+    await page.setViewportSize({width:200,height:120});
+    await player("config", {borderless:true, fullscreen:true});
+    await evaluate('list = {...grid,otherTargets:[]}; 0');
+    await page.mouse.move(2,25);
+    await open();
+    assert.deepEqual(await evaluate(`[picker.hidden,picker.getBoundingClientRect().top >= 0,
+      picker.clientHeight > 0 && picker.scrollHeight > picker.clientHeight,
+      panelHost.getBoundingClientRect().bottom <= innerHeight]`),[false,true,true,true]);
+    await page.mouse.move(80,await evaluate("picker.getBoundingClientRect().bottom - 4"));
+    await page.mouse.wheel(0,300);
+    await page.waitForTimeout(200);
+    assert.equal(await evaluate("picker.scrollTop > 0"),true);
+    await click("swapTarget",'[data-tab-id="44"]');
+    await exchanged({targetTabId:44, expectedBorderless:true});
+    await page.setViewportSize({width:260,height:300});
+    await player("config", {borderless:false, fullscreen:false});
+    console.log("PASS A13 a 200x120 window exposes scrollable tools and clickable lower swap targets");
 
     await evaluate('list = pair; sent.length = 0');
     await open();
@@ -1286,7 +1607,8 @@ async function exercisePlayerTools(context, worker, extensionId) {
     await open();
     await click("swapTarget", '[data-tab-id="33"]');
     await click("swapTarget", '[data-tab-id="44"]');
-    assert.deepEqual(await evaluate("sent"), [{action:"swapTargets"}, {action:"swapTargets"}, {action:"swapCell",targetTabId:33}]);
+    assert.deepEqual(await evaluate("sent"), [{action:"swapTargets"}, {action:"swapTargets"},
+      {action:"swapCell",targetTabId:33,expectedBorderless:true}]);
     await evaluate('reply({ok:false,message:"선택한 창이 닫혔습니다."}); pause = ""; 0');
     await closed(false);
     assert.equal(await evaluate('barRoot.querySelector("[role=status]").textContent'), "선택한 창이 닫혔습니다.");
@@ -2477,7 +2799,13 @@ async function run() {
         for (const name of el.getAttributeNames()) if (name.startsWith("data-broadcast-layout-")) el.removeAttribute(name);
       }
     });
-    await exitPopup();
+    // The earlier portal is visible again after the stop/start round trip.
+    // Esc belongs to that menu. Restore via the shortcut with the menu open
+    // so the leak check still covers a live portal whose stamps were removed.
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#release-portal:popover-open").count(), 1);
+    await toggle();
+    assert.equal(await page.locator("body > div[popover]").count(), 0);
     await setBody("");
     for (let i = 0; i < 3; i++) await devtools.send("HeapProfiler.collectGarbage");
     assert.equal(await evaluate("refs.filter(ref => ref.deref()).length"), 0);
@@ -3042,4 +3370,6 @@ async function run() {
   }
 }
 
-if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) run().then(() => {
+  console.log("DONE tests/player.cjs");
+}).catch(error => { console.error(error); process.exitCode = 1; });

@@ -1383,6 +1383,35 @@ async function exerciseSites() {
     await p.close();
     console.log("PASS client and worker reject malformed, restricted, wildcard, duplicate and unchanged edits before permission requests");
 
+    p = await manage(b.id);
+    await p.bringToFront();
+    await p.evaluate(() => {
+      chrome.permissions.request = () => {
+        window.activation = navigator.userActivation.isActive;
+        return new Promise((resolve, reject) => {
+          window.answer = fail => fail ? reject(Error("Permissions request failed.")) : resolve(false);
+        });
+      };
+    });
+    for (const scenario of ["add", "edit", "other-focus"]) {
+      if (scenario === "edit") await p.locator(".edit").first().click();
+      const retry = p.locator(scenario === "add" ? "#add-input" : "#site-list input[type=text]");
+      await retry.fill("denied.example");
+      await retry.press("Enter");
+      assert.equal(await retry.isDisabled(), true);
+      await p.waitForFunction(() => document.activeElement === document.body);
+      if (scenario === "other-focus") await p.locator("#auto-fit-aspect").focus();
+      await p.evaluate(s => answer(s === "edit"), scenario);
+      await idle(p);
+      assert.equal(await p.evaluate(() => activation), true);
+      assert.equal(await retry.inputValue(), "denied.example");
+      assert.equal(await (scenario === "other-focus" ? p.locator("#auto-fit-aspect") : retry)
+        .evaluate(el => el === document.activeElement), true);
+      assert.match(await text(p), scenario === "edit" ? /작업을 완료하지 못했습니다/ : /취소했습니다/);
+    }
+    await p.close();
+    console.log("PASS A15 deferred denial and errors restore the address field without stealing focus or exposing English");
+
     for (const mode of ["deny", "reject", "existing", "late-grant", "disconnect"]) {
       const before = ["existing", "late-grant"].includes(mode) ? [custom, idn, other].sort() : [custom, other];
       await setGrants(mode === "late-grant" ? [custom, other] : before);
@@ -2482,7 +2511,7 @@ async function earlyGrant({chrome, api, origin, grants, removed, events, read}) 
   resume();
   await turn();
   await nodes.get("#site").click();
-  assert.equal(nodes.get("#status").textContent, "fixture reject");
+  assert.equal(nodes.get("#status").textContent, "작업을 완료하지 못했습니다. 다시 시도하세요.");
   assert.ok(grants.has(origin));
   assert.deepEqual(removed, []);
   console.log("PASS D-EXT-01 a permission event before the first toolbar reply protects the existing grant");
@@ -3784,4 +3813,6 @@ async function run() {
   }
 }
 
-run().catch(error => { console.error(error); process.exitCode = 1; });
+run().then(() => {
+  console.log("DONE tests/windows.cjs");
+}).catch(error => { console.error(error); process.exitCode = 1; });

@@ -31,7 +31,7 @@ function describeError(error) {
     return "확장 프로그램에 연결할 수 없습니다. 메뉴를 다시 열거나 페이지를 새로고침하세요.";
   if (/message (?:port|channel) closed|port disconnected|asynchronous response|before a response/i.test(message))
     return "연결이 끊겨 결과를 확인하지 못했습니다. 다시 불러온 뒤 변경 상태를 확인하세요.";
-  return message || "작업을 완료하지 못했습니다. 다시 시도하세요.";
+  return /[가-힣]/.test(message) ? message : "작업을 완료하지 못했습니다. 다시 시도하세요.";
 }
 
 const grantChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("frameon-grants") : null;
@@ -316,6 +316,9 @@ function restoreListFocus(origin, index) {
 async function changeSite(msg, open = false, source) {
   if (busy) return;
   const focusIndex = source && document.activeElement === source ? site.sites.findIndex(s => s.origin === msg.origin) : -1;
+  // Disabling a focused field while Chrome asks for access can blur it.
+  let retryInput = managing() && (msg.action === "addSite" ? addInput :
+    msg.action === "editSite" ? list.querySelector('input[type="text"]') : null);
   setBusy(true);
   status.textContent = "";
   const origin = msg.newOrigin || msg.origin;
@@ -351,6 +354,7 @@ async function changeSite(msg, open = false, source) {
     }
     const result = await sendChange(msg);
     if (!result.ok) throw new Error(result.message);
+    retryInput = null;
     showSite(result, managing() && !!editing && msg.action !== "editSite");
     focusEdited = managing() && msg.action === "editSite";
     if (managing() && msg.action === "addSite") addInput.value = "";
@@ -375,7 +379,9 @@ async function changeSite(msg, open = false, source) {
     }
     setBusy(false);
     if (targetGone) window.close();
-    if (focusEdited) {
+    if (retryInput?.isConnected && document.activeElement === document.body && document.hasFocus()) {
+      retryInput.focus();
+    } else if (focusEdited) {
       const row = [...list.children].find(item => item.dataset.origin === origin);
       const button = row?.querySelector(".edit");
       button?.focus({preventScroll: true});
