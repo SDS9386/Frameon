@@ -841,6 +841,9 @@ function sourceToken(tab, popups) {
     throw new Error("분할을 다시 적용한 뒤 교환하세요.");
   return fromToken;
 }
+function supportsSlots() {
+  return !/^(?:1\.|2\.0\.)/.test(hostVersion);
+}
 async function nativeSwapTargets(tab, popups) {
   const fromToken = sourceToken(tab, popups);
   const byToken = new Map();
@@ -850,7 +853,7 @@ async function nativeSwapTargets(tab, popups) {
   }
   const fallback = () => popupTargets(tab, [...byToken.values()], true);
   // Older hosts support token swaps, but cannot enumerate empty cells.
-  if (/^(?:1\.|2\.0\.)/.test(hostVersion)) return fallback();
+  if (!supportsSlots()) return fallback();
   let result;
   try { result = await sendHost({type: "slots", fromToken}); }
   catch (error) {
@@ -863,6 +866,8 @@ async function nativeSwapTargets(tab, popups) {
     throw new Error("프레임리스 분할이 종료되었습니다.");
   }
   if (!Array.isArray(result.slots) || !result.slots.length) return fallback();
+  // A picker read can finish reconciliation after a timed-out state probe.
+  retainSlotTokens(result, fromToken);
   const {cols, rows, preset} = result;
   const slots = result.slots.slice().sort((a, b) => a.slot - b.slot);
   const focus = preset === "focus3" && slots.length === 3 ? focusOrientation(slots) : null;
@@ -967,6 +972,50 @@ function setBorderlessState(active, count, incognito = borderlessIncognito) {
   // with open/start so a late response cannot overwrite the latest state.
   if (changed && !helperSyncQueued) enqueue(() => syncBorderless(incognito)).catch(() => {});
 }
+// A count alone cannot identify a lost window. Accept only a complete subset
+// of this session's tokens. Never infer membership from window or slot order.
+function retainHostTokens(tokens, count) {
+  if (!Array.isArray(tokens) || tokens.length !== count) return false;
+  const live = new Set(tokens);
+  const lost = [...nativeTokens].filter(([, token]) => !live.has(token));
+  if (nativeTokens.size - lost.length !== count) return false;
+  for (const [id] of lost) nativeTokens.delete(id);
+  return true;
+}
+function retainSlotTokens(result, fromToken) {
+  if (borderlessCount >= nativeTokens.size || !Array.isArray(result.slots) ||
+      (result.count != null && result.count !== borderlessCount)) return;
+  const cells = result.slots.concat(result.otherMonitors || []);
+  const tokens = cells.map(cell => cell?.token).filter(Boolean);
+  if (tokens.includes(fromToken)) retainHostTokens(tokens, borderlessCount);
+}
+async function refreshHostTokens(port, count) {
+  // Count-only hosts enumerate the whole session from any surviving window.
+  // If the first window was dropped, try the next only on an explicit reply.
+  for (const fromToken of nativeTokens.values()) {
+    if (nativePort !== port || !borderlessActive || borderlessCount !== count || nativeTokens.size <= count) return;
+    let result;
+    try { result = await sendHost({type: "slots", fromToken}); }
+    catch (error) {
+      if (error.result?.active === true) continue;
+      if (error.result?.active === false && nativePort === port && borderlessActive) endHostSession(error.result);
+      return;
+    }
+    if (nativePort !== port || !borderlessActive || borderlessCount !== count) return;
+    if (result.active === false) return endHostSession(result);
+    retainSlotTokens(result, fromToken);
+    return;
+  }
+}
+function updateActiveHost(result) {
+  if (!borderlessActive || !Number.isSafeInteger(result.count) || result.count < 1) return;
+  const {count} = result;
+  const decreased = count < borderlessCount;
+  setBorderlessState(true, count);
+  if (count >= nativeTokens.size || retainHostTokens(result.tokens, count) || !decreased || !supportsSlots()) return;
+  const port = nativePort;
+  runNative(() => refreshHostTokens(port, count));
+}
 // The host can finish restoring detached HWNDs after the visible split
 // ends. Keep this port exclusive until the last retry or a single deadline.
 let restoringHost = null;
@@ -1020,8 +1069,10 @@ function connectHost() {
   });
   port.onMessage.addListener(result => {
     if (port !== nativePort) return;
-    if (Number.isInteger(result.pendingRestore)) pendingHostWindows = Math.max(0, result.pendingRestore);
     const request = hostRequests.get(result.id);
+    // An expired read can still reply on a live port. Discard all its fields.
+    if (!request && result.event !== "state") return;
+    if (Number.isInteger(result.pendingRestore)) pendingHostWindows = Math.max(0, result.pendingRestore);
     if (request) {
       clearTimeout(request.timer);
       hostRequests.delete(result.id);
@@ -1031,13 +1082,13 @@ function connectHost() {
         error.result = result;
         request.reject(error);
       }
-    } else if (result.event === "state") {
+    } else {
       const mode = borderlessIncognito;
-      if (!result.active && mode != null && result.message) {
+      if (mode != null && result.message && (result.active === false || result.count < borderlessCount)) {
         enqueue(() => showHostFailure(mode, result.message)).catch(() => {});
       }
-      if (!result.active) endHostSession(result);
-      else if (borderlessActive) setBorderlessState(true, result.count);
+      if (result.active === false) endHostSession(result);
+      else if (result.active === true) updateActiveHost(result);
     }
   });
   return port;
@@ -1047,7 +1098,15 @@ async function sendHost(payload, timeoutMs = 3000) {
   const id = ++nextHostId;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
+      if (port !== nativePort || !hostRequests.has(id)) return;
       const error = helperError(new Error("프레임리스 도우미가 응답하지 않습니다."));
+      // Closing a live port makes the host restore every window. A delayed
+      // read says nothing about the layout or an outstanding restore retry.
+      if ((borderlessActive || restoringHost) && (payload.type === "ping" || payload.type === "slots")) {
+        hostRequests.delete(id);
+        reject(error);
+        return;
+      }
       rememberHelper(null, error.reason);
       setHelperAvailable(null);
       disconnectHost(error);
@@ -1067,8 +1126,10 @@ async function pingHost() {
     return result;
   } catch (error) {
     const failure = helperError(error);
-    rememberHelper(null, failure.reason);
-    setHelperAvailable(failure.reason === "missing" ? false : null);
+    if (!borderlessActive && !restoringHost) {
+      rememberHelper(null, failure.reason);
+      setHelperAvailable(failure.reason === "missing" ? false : null);
+    }
     throw failure;
   }
 }
@@ -1080,19 +1141,22 @@ async function checkHost(incognito) {
   restoreMode = incognito;
   try {
     const result = await pingHost();
-    if (!result.active && result.pendingRestore > 0) waitForHostRestore(result);
-    else if (borderlessActive) setBorderlessState(result.active === true, result.count);
+    if (result.active === false) endHostSession(result);
+    else if (result.active === true) updateActiveHost(result);
     return {installed: true, version: result.version, outdated: isOutdated(result.version)};
   } catch (error) {
-    return {installed: error.reason === "missing" ? false : null, version: null, outdated: false,
+    if (error.result?.active === false) endHostSession(error.result);
+    return {installed: error.reason === "missing" ? false : null, version: hostVersion, outdated: isOutdated(hostVersion),
       reason: error.reason, error: localizeError(error)};
   } finally {
     if (!borderlessActive && !restoringHost && nativePort) disconnectHost();
   }
 }
 async function probeHelper(incognito = false) {
-  helperProbe ??= runNative(() => checkHost(incognito)).finally(() => { helperProbe = null; });
-  const result = await helperProbe;
+  // A concurrent probe from the other mode must not inherit a stalled read.
+  const cached = restoringHost || (borderlessActive && !borderlessFor(incognito));
+  if (!cached) helperProbe ??= runNative(() => checkHost(incognito)).finally(() => { helperProbe = null; });
+  const result = cached ? {installed: true, version: hostVersion} : await helperProbe;
   const active = borderlessFor(incognito);
   const info = diagnostics(incognito);
   return {...result, ...info, outdated: info.helperOutdated, reason: result.reason ?? info.helperReason,
@@ -1474,19 +1538,24 @@ chrome.storage.onChanged?.addListener((changes, area) => {
     const next = changes["layout-preset"].newValue;
     layoutPreset = presets.has(next) ? next : "auto";
   }
-  if (changes["borderless-cover-taskbar"]) {
-    const coverTaskbar = changes["borderless-cover-taskbar"].newValue !== false;
+  const cover = changes["borderless-cover-taskbar"];
+  if (cover && cover.oldValue !== (cover.newValue !== false)) {
+    const coverTaskbar = cover.newValue !== false, port = nativePort;
     runNative(async () => {
-      if (!borderlessActive) return;
+      if (!borderlessActive || nativePort !== port) return;
       const incognito = borderlessIncognito;
+      let result;
       try {
-        const result = await sendHost({type: "setCoverTaskbar", coverTaskbar});
-        if (!result.active) endHostSession(result);
-        else if (nativePort) setBorderlessState(true, result.count);
+        result = await sendHost({type: "setCoverTaskbar", coverTaskbar});
       } catch (error) {
-        endHostSession(error.result);
+        result = error.result;
         siteChanges?.postMessage({type: "coverError", incognito, message: localizeError(error)});
       }
+      if (nativePort !== port || !borderlessFor(incognito)) return;
+      // Failure to change the setting can leave the previous layout intact.
+      // Older hosts can omit active but still report the tracked window count.
+      if (result?.active === true || (result?.active == null && result?.count > 0)) updateActiveHost(result);
+      else endHostSession(result);
     });
   }
   const hint = changes["hide-top-hint"];

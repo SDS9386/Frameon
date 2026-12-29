@@ -2144,6 +2144,29 @@ async function exerciseNative() {
     assert.equal(await cover.isChecked(), false);
     assert.equal((await state()).connected, true);
     console.log("PASS helper probes close idle ports, preserve active ports, and synchronize taskbar settings live");
+    const held = await worker.evaluate(() => {
+      helper.mode = "slow";
+      helper.held = nativePort;
+      return [...nativeTokens];
+    });
+    assert.equal(held.length, 2);
+    const delayed = await manager.evaluate(() => chrome.runtime.sendMessage({action: "helperStatus"}));
+    assert.deepEqual([delayed.reason, delayed.installed, delayed.version, delayed.active, delayed.count],
+      ["timeout", null, "1.9.0", true, 2]);
+    assert.match(delayed.error, /응답하지 않습니다/);
+    assert.equal(await cachedHelper(), true);
+    assert.deepEqual(await worker.evaluate(() => {
+      const ping = helper.calls.at(-1);
+      helper.receive({id: ping.id, ok: true, active: false, count: 0, pendingRestore: 3, version: "stale"});
+      helper.mode = "normal";
+      return [ping.type, nativePort === helper.held, hostRequests.size, borderlessActive, borderlessCount,
+        [...nativeTokens], diagnostics(false).pendingRestore, hostVersion];
+    }), ["ping", true, 0, true, 2, held, 0, "1.9.0"]);
+    await checkLabels("프레임리스 해제");
+    const rechecked = await manager.evaluate(() => chrome.runtime.sendMessage({action: "helperStatus"}));
+    assert.deepEqual([rechecked.installed, rechecked.version, rechecked.reason, rechecked.active], [true, "1.9.0", null, true]);
+    assert.equal(await worker.evaluate(() => nativePort === helper.held), true);
+    console.log("PASS E-1 a 3000ms active helperStatus timeout expires only its ping and ignores a late reply");
     await worker.evaluate(() => helper.receive({event: "state", active: true, count: 1}));
     assert.equal((await state()).count, 1);
     assert.equal((await state()).connected, true);
@@ -2419,7 +2442,7 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
   const local = {"saved-sites": [origin]};
   if (typeof suspend === "boolean") local["suspend-background"] = suspend;
   if (popup) local["window-tab-7"] = {tabId: 7, popup: 2, origin: 1, incognito: false, created: 1};
-  const sibling = test === coldReplacement ? {...tab, id: 9, windowId: 3} : null;
+  const sibling = [coldReplacement, nativeStateChanges].includes(test) ? {...tab, id: 9, windowId: 3} : null;
   if (sibling) local["window-tab-9"] = {tabId: 9, popup: 3, origin: 1, beforeIds: [7], after: 7};
   const store = data => ({
     async get(keys) {
@@ -2464,12 +2487,17 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
     }
   };
   beforeStartup?.({chrome, tab, win, local});
+  const notices = [];
+  class BroadcastChannel {
+    constructor(name) { this.name = name; }
+    postMessage(value) { if (this.name === "frameon-sites") notices.push(structuredClone(value)); }
+  }
   const api = vm.runInNewContext(read("layout.js") + "\n" + read("background.js") +
     "\n({manageSite, perform, registerSite, siteStatus, normalizeAddress, enqueue, onGrantMessage, popupStore," +
     "activeNative: () => borderlessActive, wait: () => pending," +
     "active: () => [...activeTabsCache], connected: () => !!nativePort, draining: () => !!restoringHost," +
-    "waitNative: () => nativePending})",
-    {chrome, importScripts() {}, URL, URLSearchParams, btoa, crypto,
+    "waitNative: () => nativePending, tokens: () => [...nativeTokens], nativeCount: () => borderlessCount})",
+    {chrome, importScripts() {}, URL, URLSearchParams, btoa, crypto, BroadcastChannel,
       setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); }});
   const advance = async ms => {
     for (const [fn, delay] of [...timers]) if (delay <= ms && timers.delete(fn)) await fn();
@@ -2477,7 +2505,7 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
   };
   try {
     await api.wait();
-    await test({chrome, api, tab, win, local, origin, grants, events, messages, scripts, removed, advance, read});
+    await test({chrome, api, tab, win, local, origin, grants, events, messages, notices, scripts, removed, advance, read});
   } finally {
     timers.clear();
   }
@@ -2669,6 +2697,105 @@ async function pendingNative({chrome, api, events, tab, advance}) {
   assert.equal(api.connected(), false);
   assert.equal(disconnected, 2);
   console.log("PASS native restore retries keep the inactive port exclusive until completion or the 2500ms deadline");
+}
+
+async function nativeStateChanges({chrome, api, tab, events, advance, notices}) {
+  const calls = [];
+  let receive, drop, tokens, coverResult, delaySlots, lateId, closed = 0;
+  chrome.runtime.connectNative = () => ({
+    onMessage: {addListener(fn) { receive = fn; }},
+    onDisconnect: {addListener(fn) { drop = fn; }},
+    disconnect() { closed++; },
+    postMessage({id, type, ...payload}) {
+      calls.push({type, ...payload});
+      if (type === "apply") tokens = [...payload.tokens];
+      if (type === "setCoverTaskbar") return receive({id, ...coverResult});
+      if (type === "slots") {
+        if (delaySlots) { lateId = id; return; }
+        if (payload.fromToken === tokens[0]) return receive({id, ok: false, active: true, count: 1});
+        return receive({id, ok: true, active: true, count: 1, cols: 2, rows: 1,
+          slots: [{slot: 0, token: null}, {slot: 1, token: tokens[1]}]});
+      }
+      const active = type === "apply";
+      receive({id, ok: true, active, version: "2.2.1", count: active ? tokens.length : 0});
+    }
+  });
+  const tile = () => api.perform("tile", tab.id);
+  const snapshot = () => [api.activeNative(), api.connected(), api.nativeCount(), structuredClone(api.tokens()), closed];
+  const changeCover = async (newValue, result) => {
+    coverResult = result;
+    events.storage({"borderless-cover-taskbar": {oldValue: !newValue, newValue}}, "local");
+    await api.waitNative();
+    assert.equal(calls.at(-1).type, "setCoverTaskbar");
+    assert.equal(calls.at(-1).coverTaskbar, newValue);
+  };
+  assert.equal((await tile()).borderless, true);
+  const original = snapshot();
+  assert.deepEqual(original, [true, true, 2, [[2, tokens[0]], [3, tokens[1]]], 0]);
+  const message = "작업 표시줄 영역을 변경할 수 없습니다.";
+  await changeCover(false, {ok: false, active: true, count: 2, message});
+  assert.deepEqual(snapshot(), original);
+  assert.deepEqual(notices.splice(0), [{type: "coverError", incognito: false, message}]);
+  await changeCover(true, {ok: false, active: false, count: 0, message});
+  assert.deepEqual(snapshot(), [false, false, 0, [], 1]);
+  assert.deepEqual(notices.splice(0), [{type: "coverError", incognito: false, message}]);
+  console.log("PASS E-3 coverError preserves a live session and releases an inactive one");
+
+  await tile();
+  const partial = "한 창을 프레임리스 분할에서 제외했습니다.";
+  receive({event: "state", active: true, count: 1, pendingRestore: 1, message: partial});
+  await api.waitNative();
+  await api.wait();
+  assert.deepEqual(calls.slice(-2), tokens.map(fromToken => ({type: "slots", fromToken})));
+  assert.deepEqual(snapshot(), [true, true, 1, [[3, tokens[1]]], 1]);
+  assert.deepEqual(notices.splice(0), [{type: "hostError", incognito: false, message: partial}]);
+  await assert.rejects(api.perform("swapTargets", tab.id), /분할을 다시 적용/);
+  const other = await new Promise(resolve => events.receive({action: "helperStatus"},
+    {tab: {incognito: true}, frameId: 0, url: chrome.runtime.getURL("popup.html")}, resolve));
+  assert.deepEqual([other.active, other.count, other.pendingRestore], [false, 0, 0]);
+  assert.equal((await api.perform("status", tab.id)).pendingRestore, 1);
+  const failure = "창 순서를 유지하지 못했습니다.";
+  receive({event: "state", active: false, count: 0, pendingRestore: 1, message: failure});
+  await advance(2499);
+  assert.deepEqual(snapshot(), [false, true, 0, [], 1]);
+  assert.deepEqual(notices.splice(0), [{type: "hostError", incognito: false, message: failure}]);
+  receive({event: "state", active: false, count: 0, pendingRestore: 0});
+  assert.deepEqual(snapshot(), [false, false, 0, [], 2]);
+  console.log("PASS E-2 count-only state retains the surviving token and isolates failure and restore diagnostics");
+
+  const staleDrop = drop, staleReply = receive;
+  await tile();
+  staleDrop();
+  staleReply({event: "state", active: false, count: 0, message: failure});
+  const before = calls.length;
+  receive({event: "state", active: true, count: 1, tokens: [tokens[0]]});
+  await api.waitNative();
+  assert.deepEqual(snapshot(), [true, true, 1, [[2, tokens[0]]], 2]);
+  assert.equal(calls.length, before);
+  await tile();
+  await api.wait();
+  assert.deepEqual(snapshot(), [false, false, 0, [], 3]);
+  assert.deepEqual(notices, []);
+  await tile();
+  delaySlots = true;
+  receive({event: "state", active: true, count: 1});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(lateId);
+  await advance(3000);
+  await api.waitNative();
+  receive({id: lateId, ok: true, active: false, pendingRestore: 2});
+  assert.deepEqual(snapshot(), [true, true, 1, [[2, tokens[0]], [3, tokens[1]]], 3]);
+  delaySlots = false;
+  assert.equal((await api.perform("swapTargets", 9)).targets[1].kind, "self");
+  assert.deepEqual(snapshot(), [true, true, 1, [[3, tokens[1]]], 3]);
+  assert.equal((await api.perform("status", 9)).pendingRestore, 0);
+  console.log("PASS E-2 a delayed slots reply cannot tear down the port and a fresh picker reconciles surviving tokens");
+  drop();
+  await api.wait();
+  assert.deepEqual(snapshot(), [false, false, 0, [], 4]);
+  assert.deepEqual(notices.map(n => [n.type, n.incognito]), [["hostError", false]]);
+  assert.match(notices[0].message, /연결이 종료/);
+  console.log("PASS E-2 token snapshots and intentional release stay silent, only the live port reports a disconnect");
 }
 
 async function failedNativeRestore({chrome, api, tab, events, advance}) {
@@ -3697,7 +3824,7 @@ async function run() {
   await exerciseV2Worker();
   await exerciseV2Chrome();
   for (const test of [earlyGrant, grantGeneration, promptWindows]) await withWorkerFixture(test, {popup: false});
-  for (const test of [coldReplacement, failedFit, pendingNative, failedNativeRestore]) await withWorkerFixture(test);
+  for (const test of [coldReplacement, failedFit, pendingNative, failedNativeRestore, nativeStateChanges]) await withWorkerFixture(test);
   await exerciseHelperCache();
   await exerciseNative();
   await exerciseDisplay();
