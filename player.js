@@ -42,7 +42,8 @@
   const attributeFilter = ["controls", "src", "id", ...visibilityAttributes, "popover", ...identityAttributes, "video-id", "is-active"];
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
-  const controlAttributes = ["aria-label", "title", "role", "type", "aria-controls", "data-control", "data-controls",
+  const linkAttributes = ["aria-controls", "aria-owns", "popovertarget"];
+  const controlAttributes = ["aria-label", "title", "role", "type", ...linkAttributes, "data-control", "data-controls",
     ...(platform.discoveryAttributes || [])];
   const searchOptions = {...discoveryOptions, attributeFilter: [...attributeFilter, ...controlAttributes]};
   const playerAttributes = new MutationObserver(onChanges);
@@ -223,9 +224,14 @@
     }
     return (node.shadowRoot || node).children;
   }
+  function buttonCaption(el) {
+    if (el.childElementCount || !el.matches("button,[role=button]")) return "";
+    const text = el.textContent;
+    return text.length <= 48 ? text.trim() : "";
+  }
   function controlKind(el) {
     const label = (el.getAttribute("aria-label") || el.title || "").trim();
-    if (fullscreenName.test(label)) return "screen";
+    if (fullscreenName.test(label || buttonCaption(el))) return "screen";
     const name = [el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("data-plyr"),
       el.getAttribute("data-control"), el.getAttribute("data-action"), el.getAttribute("data-a-target"),
       el.getAttribute("class"), !el.childElementCount && el.textContent?.slice(0, 48)].filter(Boolean).join(" ");
@@ -501,7 +507,7 @@
 
   function onMetadata(event) {
     if (!active) return;
-    if (pendingNavigation && event.target.localName === "video" && playerForVideo(event.target)) return discoverSoon();
+    if (pendingNavigation && event.target.localName === "video" && navigationIdentity(event.target)) return discoverSoon();
     if (!selection) return;
     if (selection.best.media === event.target) {
       const next = identity(selection.best);
@@ -579,7 +585,19 @@
 
   function chooseTarget(result) {
     if (pendingNavigation) return navigationTarget(result);
-    if (!selection) return result.best;
+    if (!selection) {
+      // On first open a playing sidebar preview can outrank a paused VOD.
+      // Break ties within the top visibility/reel group, without reordering
+      // the list used for explicit cycling or promoting audio-only streams.
+      const {best, candidates} = result;
+      const expected = candidates.length > 1 && platform.navigationId?.(new URL(location.href));
+      if (expected) {
+        const exact = candidates.find(c => c.opaque === best.opaque && c.activeReel === best.activeReel &&
+          c.priority >= 0 && identity(c).contentId === expected);
+        if (exact) return exact;
+      }
+      return best;
+    }
     const old = selection.best;
     const exact = result.candidates.find(c => c.player === old.player && c.media === old.media);
     if (exact && sameVideo(exact)) return exact;
@@ -682,12 +700,13 @@
     const css = node.ownerDocument.defaultView.getComputedStyle(node);
     const typed = node.computedStyleMap?.();
     const inset = side => typed?.get(side)?.toString() || node.style[side] || "auto";
-    const top = inset("top"), bottom = inset("bottom");
+    const top = inset("top"), bottom = inset("bottom"), left = inset("left"), right = inset("right");
+    const reserved = (a, b) => a !== "auto" && b !== "auto" &&
+      [a, b].some(value => value !== "0px" && value !== "0%");
     model = {display: css.display, position: css.position, direction: css.flexDirection,
       rows: typed?.get("grid-template-rows")?.toString() || css.gridTemplateRows, row: css.gridRowStart,
       columns: typed?.get("grid-template-columns")?.toString() || css.gridTemplateColumns,
-      top, bottom, reserved: top !== "auto" && bottom !== "auto" &&
-        [top, bottom].some(value => value !== "0px" && value !== "0%")};
+      top, bottom, left, right, reserveHeight: reserved(top, bottom), reserveWidth: reserved(left, right)};
     boxModels.set(node, model);
     return model;
   }
@@ -704,6 +723,13 @@
     }
     if (start < value.length) tracks.push(value.slice(start));
     return tracks;
+  }
+  function layerBars(bars) {
+    return bars.flatMap(el => el.localName === "slot" ? Array.from(childrenOf(el)) : [el]);
+  }
+  function inFlow(el) {
+    const css = el.ownerDocument.defaultView?.getComputedStyle(el);
+    return !!css && css.display !== "none" && !/^(absolute|fixed)$/.test(css.position);
   }
   function mediaLayout(best, style) {
     const {media, stage: target, scope} = best;
@@ -722,20 +748,18 @@
         // this stacking context and any space reserved by absolute offsets.
         const sharedFill = {...wrapper};
         for (const name of Object.keys(resetTransform)) delete sharedFill[name];
-        if (box.position === "absolute" && box.reserved) {
-          // A replaced element with auto height uses its intrinsic aspect ratio.
-          sharedFill.height = node === media ? "calc(100% - (" + box.top + ") - (" + box.bottom + "))" : "auto";
+        if (box.position === "absolute") {
+          // An auto-sized replaced element uses its intrinsic aspect ratio.
+          const space = (a, b) => node === media ? "calc(100% - (" + a + ") - (" + b + "))" : "auto";
+          if (box.reserveHeight) sharedFill.height = space(box.top, box.bottom);
+          if (box.reserveWidth) sharedFill.width = space(box.left, box.right);
         }
         if (node === media) sharedFill["object-fit"] = "contain";
         fills.set(node, sharedFill);
       }
     }
     for (const [layer, {branch, bars}] of scope.layers) {
-      const flow = bars.flatMap(el => el.localName === "slot" ? Array.from(childrenOf(el)) : [el])
-        .filter(el => {
-          const css = el.ownerDocument.defaultView.getComputedStyle(el);
-          return css.display !== "none" && !/^(absolute|fixed)$/.test(css.position);
-        });
+      const flow = layerBars(bars).filter(inFlow);
       if (!flow.length) continue;
       const container = layer.localName === "slot" ? parent(layer) : layer;
       let child = branch;
@@ -878,16 +902,40 @@
       else el.style.removeProperty(name);
     }
   }
+  // A site can hold a detached clone beyond the short released-snapshot
+  // cache. Carry the restoration data on the clone instead of retaining
+  // every past player in memory for the duration of a long broadcast.
+  function stampedStyle(data) {
+    try {
+      const [raw, written, wasPromoted, changes] = JSON.parse(data);
+      if ((raw !== null && typeof raw !== "string") || typeof written !== "string" ||
+          typeof wasPromoted !== "boolean" || !Array.isArray(changes)) return;
+      const edits = new Map(changes);
+      for (const [name, edit] of edits) {
+        if (typeof name !== "string" || (edit !== null && (typeof edit?.value !== "string" ||
+            !["", "important"].includes(edit.priority)))) return;
+      }
+      const css = document.createElement("div").style;
+      css.cssText = written;
+      const expected = declarations(css);
+      return {raw, written, wasPromoted, edits, expected, props: expected};
+    } catch { return; }
+  }
   function cleanCopy(el) {
-    const token = el.getAttribute(stamp);
+    const data = el.getAttribute(stamp);
+    const split = data.indexOf(":");
+    if (split < 0) return;
+    const token = data.slice(0, split);
     const original = originals.get(token);
     if (el === original) return;
-    const snapshot = applied.get(original) || released.get(token);
+    // The same token can span several layouts. Compare site edits against
+    // the exact declarations copied with this node, even if the source is live.
+    const snapshot = stampedStyle(data.slice(split + 1)) || applied.get(original) || released.get(token);
     if (!snapshot) return;
     const copy = {...snapshot, edits: new Map(snapshot.edits)};
     rememberSiteChanges(el, copy);
     restoreStyle(el, copy);
-    if ((promoted.has(original) || snapshot.wasPromoted) && el.getAttribute("popover") === "manual") el.removeAttribute("popover");
+    if ((snapshot.wasPromoted ?? promoted.has(original)) && el.getAttribute("popover") === "manual") el.removeAttribute("popover");
     el.removeAttribute(stamp);
   }
   function cleanShadowCopies(root) {
@@ -1120,6 +1168,13 @@
       const view = node.ownerDocument.defaultView, r = node.getBoundingClientRect();
       if (!view || !r.width || !r.height || r.right <= 0 || r.bottom <= 0 ||
           r.left >= view.innerWidth || r.top >= view.innerHeight) return false;
+      // An external role alone cannot make a menu behind the top layer
+      // interactive. Only hit-test unraised links when handling Escape.
+      if (node === el && linkedMenus.has(el) && !linkedMenus.get(el).raised) {
+        const x = (Math.max(0, r.left) + Math.min(view.innerWidth, r.right)) / 2;
+        const y = (Math.max(0, r.top) + Math.min(view.innerHeight, r.bottom)) / 2;
+        if (!withinPlayer(el.getRootNode().elementFromPoint(x, y), el)) return false;
+      }
     }
     return true;
   }
@@ -1190,7 +1245,7 @@
     else queueMicrotask(claim);
   }
   function menuIds(control) {
-    return ["aria-controls", "aria-owns", "popovertarget"].flatMap(name =>
+    return linkAttributes.flatMap(name =>
       control.getAttribute(name)?.trim().split(/\s+/) || []).filter(Boolean).slice(0, 16);
   }
   function linkedMenu(trigger, id) {
@@ -1239,7 +1294,9 @@
   function raiseMenu(el, state) {
     const view = el.ownerDocument.defaultView;
     const css = view.getComputedStyle(el);
-    if (css.position !== "fixed" || applied.has(el) || el.hasAttribute("popover")) return;
+    const absolute = css.position === "absolute" && state.linked;
+    if ((!absolute && css.position !== "fixed") || applied.has(el) || el.hasAttribute("popover")) return;
+    const originalBox = absolute && el.getBoundingClientRect();
     // Undo only changes caused by the browser's default [popover] stylesheet.
     // Preserve site geometry, without moving the node or losing its listeners.
     const before = {}, typed = el.computedStyleMap?.();
@@ -1257,12 +1314,25 @@
         if (css.getPropertyValue(name) === before[name] ||
             (before[name] === "auto" && typed?.get(name)?.toString() === "auto")) delete before[name];
       }
+      // A positioned ancestor is no longer the containing block in the top
+      // layer. Use the actual displacement to retain margins and transforms.
+      if (absolute) Object.assign(before, {position: "fixed", inset: "0 auto auto 0"});
       applyStyle(el, longhands(before));
+      if (absolute) {
+        const box = el.getBoundingClientRect(), zoom = el.currentCSSZoom || 1;
+        applyStyle(el, {left: (originalBox.left - box.left) / zoom + "px",
+          top: (originalBox.top - box.top) / zoom + "px"});
+      }
       applied.get(el).wasPromoted = true;
     } catch {
       lowerMenu(el, state);
       state.blocked = true;
     }
+  }
+  function triggerPriority(el) {
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return -1;
+    const expanded = el.getAttribute("aria-expanded");
+    return expanded === "true" ? 2 : expanded === "false" ? 0 : 1;
   }
   function syncMenus() {
     if (!active || !menuStage) return;
@@ -1275,12 +1345,13 @@
         continue;
       }
       menuObserver.observe(trigger, {attributes: true,
-        attributeFilter: ["aria-controls", "aria-owns", "popovertarget", "aria-expanded"]});
+        attributeFilter: [...linkAttributes, "aria-expanded", "hidden", "aria-hidden"]});
       for (const id of menuIds(trigger)) {
         menuTargetIds.add(id);
         const el = linkedMenu(trigger, id);
         if (!el || !eligibleMenu(el)) continue;
-        links.set(el, trigger);
+        const other = links.get(el);
+        if (!other || triggerPriority(trigger) > triggerPriority(other)) links.set(el, trigger);
         if (!linkedMenus.has(el)) linkedMenus.set(el, {trigger, linked: true});
       }
     }
@@ -1448,7 +1519,6 @@
       const value = String(++nextStamp);
       tokens.set(el, value);
       originals.set(value, el);
-      el.setAttribute(stamp, value);
     }
     for (const [name, value] of Object.entries(values)) {
       const current = el.style.getPropertyValue(name);
@@ -1460,6 +1530,10 @@
     }
     snapshot.written = el.style.cssText;
     snapshot.expected = declarations(el.style);
+    const backup = JSON.stringify([snapshot.raw, snapshot.written,
+      promoted.has(el) || !!linkedMenus.get(el)?.raised, [...snapshot.edits]]);
+    const data = tokens.get(el) + ":" + backup;
+    if (el.getAttribute(stamp) !== data) el.setAttribute(stamp, data);
   }
 
   const exitHint = "Esc";
@@ -1571,6 +1645,17 @@
     syncBackground(discovery?.best);
     return {ok: true, bgBypass};
   }
+  function syncPanelZoom() {
+    const body = document.body;
+    if (!body) return;
+    // vw/vh and the breakpoints already account for tab zoom and DPI.
+    // Cancel only the CSS zoom inherited through the panel's ancestors.
+    const zoom = body.currentCSSZoom || ((parseFloat(getComputedStyle(document.documentElement).zoom) || 1) *
+      (parseFloat(getComputedStyle(body).zoom) || 1));
+    if (zoom !== 1 || panel.style.zoom && panel.style.zoom !== "initial") {
+      panel.style.setProperty("zoom", String(1 / zoom), "important");
+    }
+  }
   function ensurePanelOpen(force = false) {
     if (!active || !panel || panel.inert || document.fullscreenElement || (hideHint && !force)) return;
     try {
@@ -1585,6 +1670,7 @@
   }
   function showHint(visible, force = false) {
     if (!panel || (visible && (document.fullscreenElement || (hideHint && !force)))) return;
+    if (visible && panel.inert) syncPanelZoom();
     const opacity = visible ? "1" : "0";
     if (panel.style.opacity !== opacity || panel.style.getPropertyPriority("opacity") !== "important") {
       panel.style.setProperty("opacity", opacity, "important");
@@ -1671,8 +1757,11 @@
     for (let win = view; win && win !== window; win = win.parent) {
       const frame = win.frameElement;
       if (!frame) return;
-      // Promoted enclosing frames are fixed, borderless and fill the viewport.
-      if (!promoted.has(frame)) {
+      // A promoted frame fills its parent, but its CSS pixels may still
+      // differ from the parent's. Older Chrome lacks currentCSSZoom.
+      if (promoted.has(frame)) {
+        top *= frame.currentCSSZoom || (win.innerHeight ? win.parent.innerHeight / win.innerHeight : 1);
+      } else {
         const rect = frame.getBoundingClientRect(), height = frame.offsetHeight;
         top = rect.top + (top + frame.clientTop) * (height ? rect.height / height : 1);
       }
@@ -1832,6 +1921,7 @@
       panelRoot.addEventListener("click", handlePanelClick, true);
     }
     if (!panel.isConnected) document.body?.append(panel);
+    if (!panel.inert) syncPanelZoom();
   }
 
   function styleNeedsRepair(el) {
@@ -1848,8 +1938,27 @@
   function checkControls(changes) {
     const scope = discovery?.best?.scope;
     if (!active || !scope) return;
-    if (changes?.every(({attributeName, target}) => (attributeName === "class" || attributeName === "id") &&
-        scope.dedicated.has(target) === target.matches(adapterControls))) return;
+    if (changes) {
+      let inspect = false, newLink = false;
+      for (const {attributeName: name, target} of changes) {
+        if (linkAttributes.includes(name) && menuStage && !menuLinks.has(target) &&
+            target.matches(menuLink) && inMenuScope(target)) {
+          menuLinks.add(target);
+          newLink = true;
+        }
+        // Auto-hiding bars can change flow without changing the control tree.
+        // A cosmetic class or animated opacity must not reapply the layout.
+        if (scope.barFlow.has(target) && scope.barFlow.get(target) !== inFlow(target)) layoutDirty = true;
+        if (name === "hidden" || name === "style") continue;
+        if ((name === "class" || name === "id") && scope.dedicated.has(target) === target.matches(adapterControls)) continue;
+        inspect = true;
+      }
+      if (newLink) syncMenus();
+      if (!inspect) {
+        if (layoutDirty) armTimer();
+        return;
+      }
+    }
     controlsDirty = true;
     armTimer();
   }
@@ -1857,7 +1966,16 @@
     controlObserver.disconnect();
     if (!scope) return;
     const nearAttributes = [...controlAttributes, "class", "id"];
+    const barAttributes = [...nearAttributes, "hidden", "style"];
+    scope.barFlow = new Map();
+    for (const {bars} of scope.layers.values()) {
+      for (const bar of layerBars(bars)) {
+        scope.barFlow.set(bar, inFlow(bar));
+        controlObserver.observe(bar, {attributes: true, attributeFilter: barAttributes});
+      }
+    }
     for (const el of scope.watched) {
+      if (scope.barFlow.has(el)) continue;
       controlObserver.observe(el, {attributes: true, attributeFilter: scope.nearby.has(el) ? nearAttributes : controlAttributes});
     }
   }
@@ -2190,7 +2308,7 @@
       }
       if (el.localName === "video" || el.localName === "source") {
         const media = el.localName === "source" ? el.parentElement : el;
-        if (!best || (pendingNavigation && media?.localName === "video" && playerForVideo(media))) discover = true;
+        if (!best || (pendingNavigation && media?.localName === "video" && navigationIdentity(media))) discover = true;
       } else if (!best && isLateControl(el)) discover = true;
       const root = el.shadowRoot;
       if (root) {
@@ -2215,8 +2333,24 @@
   }
 
   function navigationIdentity(el) {
-    return attributeTargets.has(el) || el.matches("video, iframe") ||
-      el.matches(platform.players.join(",")) ||
+    if (attributeTargets.has(el)) return true;
+    if (el.localName === "video") {
+      const match = playerForVideo(el);
+      if (!match) return false;
+      // Native controls alone don't make a chat clip a navigation target.
+      // Keep adapter players and explicit selection eligible in any branch.
+      if (discovery?.best && match.player === el && !el.matches(platform.players.join(","))) {
+        // A same-origin frame can sit inside the chat in an outer document.
+        for (let node = composedParent(el); node && node !== document.body; node = composedParent(node)) {
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          if (node.matches("aside,nav,[role=complementary],[role=navigation],[role=log]") ||
+              unrelated.test(controlName(node))) return false;
+        }
+      }
+      return true;
+    }
+    if (el.localName === "iframe") return matchesPlatformFrame(el);
+    return el.matches(platform.players.join(",")) ||
       (platform.identityContainer && el.matches(platform.identityContainer));
   }
   function onChanges(changes) {
@@ -2273,6 +2407,8 @@
     if (discover) return discoverSoon();
     for (const change of changes) {
       if (best && change.type === "attributes" && attributeTargets.has(change.target)) {
+        if (panel && !panel.inert && (change.target === document.body || change.target === document.documentElement) &&
+            (change.attributeName === "style" || change.attributeName === "class")) syncPanelZoom();
         visibilityDirty = true;
         armTimer();
       }
@@ -2280,7 +2416,8 @@
         if (panel && !panel.isConnected) schedule();
       } else if (pendingNavigation && ((["is-active", "video-id", ...identityAttributes].includes(change.attributeName) &&
                   navigationIdentity(change.target)) ||
-                 (change.attributeName === "controls" && change.target.localName === "video" && change.target.controls) ||
+                 (change.attributeName === "controls" && change.target.localName === "video" &&
+                  change.target.controls && navigationIdentity(change.target)) ||
                  (["class", "id"].includes(change.attributeName) && !attributeTargets.has(change.target) &&
                    change.target.matches(platform.players.join(",")) && change.target.querySelector("video")))) {
         return discoverSoon();
@@ -2613,10 +2750,7 @@
     if (!button || !withinPlayer(button, target) || button.matches(':disabled,[aria-disabled=true]') ||
         path.some(el => el !== target && el.matches?.('dialog,[role=dialog],[role=menu],[role=listbox],[role=slider],[role=menuitem]'))) return;
     let name = (button.getAttribute("aria-label") || button.title || "").trim();
-    if (!name && !button.childElementCount && button.matches("button,[role=button]") &&
-        button.textContent.length <= 48 && discovery.best.scope?.watched.has(button)) {
-      name = button.textContent.trim();
-    }
+    if (!name && discovery.best.scope?.watched.has(button)) name = buttonCaption(button);
     // A platform can localize the label. Match the button itself, never a
     // child icon, and let a conflicting control description take precedence.
     if (!fullscreenName.test(name)) {
@@ -2682,7 +2816,8 @@
         mark(msg.token);
       } else if (msg.method === "unmark") unmark();
       else if (msg.method === "stop") stop();
-      else if (msg.method !== "ready") throw new Error("알 수 없는 플레이어 작업입니다.");
+      else if (msg.method === "ready") result.instance = stamp;
+      else throw new Error("알 수 없는 플레이어 작업입니다.");
       respond({...result, active, bgBypass});
     } catch (error) { respond({ok: false, message: error.message}); }
   }
@@ -2698,6 +2833,7 @@
   }
   function onRemove(msg, sender, respond) {
     if (sender.id !== chrome.runtime.id || msg.action !== "disableSite") return;
+    if (msg.instance && msg.instance !== stamp) return;
     if (msg.origin !== siteOrigin && !(Array.isArray(msg.origins) && msg.origins.includes(siteOrigin))) return;
     disableSite();
     respond({disabled: true, origin: siteOrigin});

@@ -7,6 +7,34 @@ const popupWindows = new Map();
 const replacing = new Map();
 const returnMoves = new Map();
 const restoring = new Set();
+// Only the newest completed document may restart or close its popup.
+const completions = new Map();
+// The popup owns this record until it returns, restarts or navigates. Its
+// lifetime is independent of which writer takes over automatic registration.
+const pendingSiteTabs = new Map();
+const cleanupTabKey = id => "pending-site-tab-" + id;
+// Navigation can itself wake the worker, before storage.session replies.
+let changedBeforeCleanup = new Set();
+function forgetCleanup(id) {
+  changedBeforeCleanup?.add(id);
+  const entry = pendingSiteTabs.get(id);
+  pendingSiteTabs.delete(id);
+  if (entry?.persisted) chrome.storage.session?.remove(cleanupTabKey(id)).catch(() => {});
+}
+function resumeInterrupted(origin) {
+  let found = false;
+  for (const [id, entry] of pendingSiteTabs) {
+    if (entry.origin !== origin || !(entry.wasActive || entry.disabled)) continue;
+    found = true;
+    if (entry.restart) continue;
+    // Replacing the entry also cancels an in-flight return. The same
+    // transition covers a failed return recovered from storage.session.
+    const next = {...entry, restart: true};
+    pendingSiteTabs.set(id, next);
+    if (entry.persisted) chrome.storage.session?.set({[cleanupTabKey(id)]: next}).catch(() => {});
+  }
+  return found;
+}
 const popupStore = {
   track(saved, fullscreen) {
     activeTabsCache?.add(saved.tabId);
@@ -18,6 +46,7 @@ const popupStore = {
   },
   async close(id) {
     await windowRecords.remove(key(id));
+    forgetCleanup(id);
     activeTabsCache?.delete(id);
     for (const [win, entry] of popupWindows) if (entry.tabId === id) popupWindows.delete(win);
   },
@@ -30,6 +59,7 @@ const popupStore = {
     if (!windows) return;
     const live = new Map(windows.map(w => [w.id, w]));
     activeTabsCache = new Set();
+    const interrupted = [];
     await Promise.allSettled(saved.map(async item => {
       const win = live.get(item.popup);
       const tab = win?.tabs?.find(t => t.id === item.tabId);
@@ -47,7 +77,14 @@ const popupStore = {
       const fullscreen = win.state === "fullscreen";
       this.track(item, fullscreen);
       const ready = await player(item.tabId, "ready");
-      if (!ready.active || (await chrome.tabs.get(item.tabId)).windowId !== win.id) return;
+      if (!ready.active) {
+        // A worker may stop between saving a newly opened popup and sending open.
+        if (tab.status === "complete" && !completions.has(tab.id)) {
+          interrupted.push([item, watchCompletion(tab.id)]);
+        }
+        return;
+      }
+      if ((await chrome.tabs.get(item.tabId)).windowId !== win.id) return;
       await player(item.tabId, "unmark").catch(() => {});
       if (!fullscreen && "preFullscreenState" in item) {
         delete item.preFullscreenState;
@@ -56,6 +93,12 @@ const popupStore = {
       await player(item.tabId, "config", undefined, undefined, records["hide-top-hint"] === true, fullscreen, undefined,
         borderlessFor(win.incognito), helperForPlayer(win.incognito), records["suspend-background"] !== false);
     }));
+    // Restoring multiple tabs can change their shared source window's order.
+    for (const [item, watch] of interrupted) {
+      try { await syncPopupDocument(item, watch.current); }
+      catch (error) { if (watch.current()) await report(item.tabId, error); }
+      finally { watch.finish(); }
+    }
   }
 };
 let pending = Promise.resolve();
@@ -63,6 +106,11 @@ let pending = Promise.resolve();
 let registeredCache = null;
 let activeTabsCache = null;
 let retryReconcile = false;
+let retryRevocations = false;
+// The same origin can be revoked again while an earlier return awaits Chrome.
+// Only the queue turn that observed that generation may finish its cleanup.
+const pendingRevocations = new Map();
+const cleanupKey = "pending-site-cleanup";
 const pendingPrompts = new Map();
 function rememberPrompt(tab, origin) {
   for (const [id, item] of pendingPrompts) if (item.expiresAt <= Date.now()) pendingPrompts.delete(id);
@@ -79,16 +127,19 @@ let promptWindowId = null;
 function enqueue(task) {
   const result = pending.then(async () => {
     if (retryReconcile) await reconcilePopups();
+    if (retryRevocations) await reconcileRevocations();
     return task();
   });
   pending = result.catch(() => {});
   return result;
 }
-async function reconcilePopups(records) {
+async function reconcilePopups() {
   try {
-    await popupStore.reconcile(records ?? await windowRecords.get(null));
+    const records = await windowRecords.get(null);
+    layoutPreset = presets.has(records["layout-preset"]) ? records["layout-preset"] : "auto";
+    await popupStore.reconcile(records);
   } catch {
-    // A transient windows.getAll failure leaves the cache unknown.
+    // Either initial snapshot can fail before the popup cache is known.
   }
   retryReconcile = activeTabsCache === null;
 }
@@ -120,10 +171,11 @@ async function player(tabId, method, documentId, expectedOrigin, hideHint, fulls
   if (expectedOrigin && result.customOrigin !== expectedOrigin) throw addressChanged();
   return result;
 }
-async function startPlayer(saved, origin, documentId) {
+async function startPlayer(saved, origin, documentId, current) {
   if ((await chrome.tabs.get(saved.tabId)).windowId !== saved.popup) return;
   const [win, settings] = await Promise.all([chrome.windows.get(saved.popup),
     chrome.storage.local.get(["hide-top-hint", "suspend-background"])]);
+  if (current && !current()) return;
   await player(saved.tabId, "start", documentId, origin, settings["hide-top-hint"] === true, win.state === "fullscreen",
     undefined, borderlessFor(win.incognito), helperForPlayer(win.incognito), settings["suspend-background"] !== false);
 }
@@ -147,7 +199,7 @@ async function installPlayer(tabId, origin) {
     if (!frame?.documentId || siteOrigin(frame.result) !== origin) throw addressChanged();
     await chrome.scripting.executeScript({target: {tabId, documentIds: [frame.documentId]}, files: filesForOrigin(origin)});
     await checkTarget(tabId, origin);
-    return await player(tabId, "ready", frame.documentId, origin);
+    return {...await player(tabId, "ready", frame.documentId, origin), documentId: frame.documentId};
   } catch (error) {
     // A same-frame navigation can win while Chrome dispatches the files. Clean
     // up only an unregistered receiver, never another enabled site's player.
@@ -197,7 +249,7 @@ function outsideGroup(tabs, index) {
 }
 
 function beginReturn(id, windowId) {
-  const guard = {windowId, arrived: false, manual: null};
+  const guard = {windowId, attachments: [], manual: null, moved: false};
   returnMoves.set(id, guard);
   return guard;
 }
@@ -206,15 +258,60 @@ async function atDestination(id, windowId) {
   return current.windowId === windowId && !returnMoves.get(id)?.manual ? current : null;
 }
 
-async function returnToWindow(id, windowId, saved) {
-  beginReturn(id, windowId);
+async function respectPriorDrag(id, windowId, moved) {
+  const guard = returnMoves.get(id);
+  const moves = guard.attachments;
+  const arrival = moves.at(-1);
+  // A drag into our destination turns the queued cross-window move into
+  // a reorder. Only the drag emits onAttached, at the user's chosen index.
+  const reordered = moves.length === 1 && arrival.newWindowId === windowId &&
+    moved?.windowId === windowId && arrival.newPosition !== moved.index;
+  const prior = reordered ? arrival : moves.at(-2);
+  // Only compensate our first arrival, never a later move back by the user.
+  if (!prior || arrival.newWindowId !== windowId || moves.find(m => m.newWindowId === windowId) !== arrival) return;
+  guard.manual = prior;
+  const target = await chrome.windows.get(prior.newWindowId).catch(() => null);
+  if (target?.type !== "normal") return;
+  const latest = await chrome.tabs.get(id);
+  if (moves.at(-1) !== arrival || latest.windowId !== windowId || (!reordered && latest.index !== arrival.newPosition) ||
+      (moved && (moved.windowId !== windowId || moved.index !== latest.index || moved.pinned !== latest.pinned))) return;
+  await chrome.tabs.move(id, {windowId: target.id, index: prior.newPosition});
+}
+async function moveForReturn(id, windowId, index) {
+  const guard = returnMoves.get(id);
+  // A drag to the exact return index produces the same onAttached and
+  // move result as a normal return. Queue a read as Chrome serializes the
+  // destination, immediately before the native move. Use the snapshot even
+  // when its reply arrives last. A read started by onAttached is too late.
+  let snapshot;
+  const moved = await chrome.tabs.move(id, {
+    windowId,
+    get index() {
+      if (guard.restorePin) snapshot ??= chrome.tabs.get(id).catch(() => null);
+      return index;
+    }
+  });
+  if (guard.moved) return;
+  guard.moved = true;
+  if (guard.restorePin) {
+    const before = await snapshot;
+    if (before?.windowId === windowId && !guard.manual) {
+      guard.manual = {newWindowId: windowId, newPosition: before.index};
+    }
+  }
+  await respectPriorDrag(id, windowId, moved);
+}
+async function returnToWindow(id, windowId, saved, isCurrent) {
+  const guard = beginReturn(id, windowId);
+  guard.restorePin = saved.pinned;
   const tabs = await chrome.tabs.query({windowId});
   if ((await chrome.tabs.get(id)).windowId !== saved.popup) throw new Error("탭이 다른 창으로 이동했습니다.");
+  if (isCurrent && !isCurrent()) throw addressChanged();
   let index = originalIndex(tabs, saved);
   const groupId = saved.groupId ?? -1;
   if (groupId !== -1 && tabs.some(t => t.groupId === groupId)) {
     // Chrome rejects ungrouped insertions in the middle of a group.
-    await chrome.tabs.move(id, {windowId, index: -1});
+    await moveForReturn(id, windowId, -1);
     if (!await atDestination(id, windowId)) throw new Error("탭이 다른 창으로 이동했습니다.");
     const joined = await chrome.tabs.group({groupId, tabIds: [id]}).then(() => true, () => false);
     if (joined) {
@@ -232,12 +329,13 @@ async function returnToWindow(id, windowId, saved) {
   }
   index = outsideGroup(tabs, index);
   try {
-    await chrome.tabs.move(id, {windowId, index});
+    await moveForReturn(id, windowId, index);
     return index;
   } catch {
     // Group boundaries may have changed between the query and the move.
     if ((await chrome.tabs.get(id)).windowId !== saved.popup) throw new Error("탭이 다른 창으로 이동했습니다.");
-    await chrome.tabs.move(id, {windowId, index: -1});
+    if (isCurrent && !isCurrent()) throw addressChanged();
+    await moveForReturn(id, windowId, -1);
   }
 }
 
@@ -246,20 +344,20 @@ async function finishPlayer(id, alreadyStopped = false) {
   await forgetRecord(id);
   return cleaned;
 }
-async function restore(tab, saved, alreadyStopped = false) {
+async function restore(tab, saved, alreadyStopped = false, isCurrent) {
   if (restoring.has(tab.id)) return;
   restoring.add(tab.id);
-  try { return await restoreTab(tab, saved, alreadyStopped); }
+  try { return await restoreTab(tab, saved, alreadyStopped, isCurrent); }
   finally { restoring.delete(tab.id); returnMoves.delete(tab.id); }
 }
-async function restoreTab(tab, saved, alreadyStopped) {
+async function restoreTab(tab, saved, alreadyStopped, isCurrent) {
   if (tab.windowId !== saved.popup) return finishPlayer(tab.id, alreadyStopped);
   const origin = saved.origin == null ? null : await chrome.windows.get(saved.origin).catch(() => null);
   let destination;
   let restoreIndex;
   if (origin?.type === "normal") {
     try {
-      restoreIndex = await returnToWindow(tab.id, origin.id, saved);
+      restoreIndex = await returnToWindow(tab.id, origin.id, saved, isCurrent);
       destination = origin.id;
     } catch (error) {
       const current = await chrome.tabs.get(tab.id).catch(() => null);
@@ -271,10 +369,12 @@ async function restoreTab(tab, saved, alreadyStopped) {
   if (destination === undefined) {
     const current = await chrome.tabs.get(tab.id);
     if (current.windowId !== saved.popup) return finishPlayer(tab.id, alreadyStopped);
+    if (isCurrent && !isCurrent()) return;
     const guard = beginReturn(tab.id, null);
     const win = await chrome.windows.create({tabId: tab.id, type: "normal", focused: true, incognito: tab.incognito});
     destination = win.id;
     guard.windowId = destination;
+    await respectPriorDrag(tab.id, destination, win.tabs?.find(t => t.id === tab.id));
   }
   const cleaned = await finishPlayer(tab.id, alreadyStopped);
   const arrived = await atDestination(tab.id, destination);
@@ -741,7 +841,13 @@ async function tile(tab, area, layout, snapshot = {}) {
     if (placed) changes.push(placed);
   }
   // Reuse the final live snapshot for both success counts and the toolbar.
-  const popups = await openPopups(tab.incognito);
+  let popups;
+  try { popups = await openPopups(tab.incognito); }
+  catch (error) {
+    // Successful writes remain undoable even when the final read fails.
+    if (changes.length) await rememberLayout(tab.incognito, changes);
+    throw error;
+  }
   snapshot.popups = popups;
   const live = new Set(popups.map(({saved}) => saved.tabId));
   const remaining = changes.filter(({saved}) => live.has(saved.tabId));
@@ -835,10 +941,11 @@ async function recoverWindows(incognito) {
       throw new Error("도우미를 최신 버전으로 다시 설치하세요.");
     rememberHelper(result.version);
     setHelperAvailable(true);
-    if (restoringHost && !result.remaining) disconnectHost();
-    else if (restoringHost) restoringHost.count = result.remaining;
+    // remaining can include hidden windows outside this port's retry queue.
+    if (!borderlessActive) endHostSession(result);
     return {...result, ...diagnostics(incognito)};
   } catch (error) {
+    if (!borderlessActive && error.result) endHostSession(error.result);
     if (!error.result) {
       rememberHelper(null, helperReason(error));
       setHelperAvailable(helperReason(error) === "missing" ? false : null);
@@ -936,11 +1043,16 @@ async function swapNative(tab, targetTabId, targetSlot) {
   if (request.toSlot != null) return "선택한 빈 칸으로 이동했습니다.";
   return result.message || "같은 모니터의 다음 창과 교환했습니다.";
 }
+function notifyHostError(type, incognito, message) {
+  const active = borderlessFor(incognito);
+  siteChanges?.postMessage({type, incognito, message, active, count: active ? borderlessCount : 0,
+    pendingRestore: diagnostics(incognito).pendingRestore});
+}
 async function showHostFailure(mode, failure) {
   const message = localizeError(failure);
   const popups = await openPopups(mode);
   await Promise.allSettled(popups.map(({saved}) => report(saved.tabId, new Error(message))));
-  siteChanges?.postMessage({type: "hostError", incognito: mode, message});
+  notifyHostError("hostError", mode, message);
 }
 
 
@@ -1033,6 +1145,18 @@ function updateActiveHost(result) {
 // The host can finish restoring detached HWNDs after the visible split
 // ends. Keep this port exclusive until the last retry or a single deadline.
 let restoringHost = null;
+let splitRollback = null;
+async function finishSplitRollback() {
+  const targets = splitRollback;
+  splitRollback = null;
+  if (targets) await restoreSplitWindows(targets);
+}
+async function settlePriorSplit() {
+  if (restoringHost) await restoringHost.done;
+  // A layout command may already own the queue and be waiting for the port.
+  // Let it finish the previous rollback before taking a new window snapshot.
+  if (splitRollback) await finishSplitRollback();
+}
 function waitForHostRestore(result) {
   if (!Number.isInteger(result?.pendingRestore) || result.pendingRestore <= 0 || !nativePort) return false;
   if (borderlessActive) restoreMode = borderlessIncognito;
@@ -1051,6 +1175,10 @@ function endHostSession(result) {
 }
 function disconnectHost(error = new Error("프레임리스 도우미 연결이 종료되었습니다.")) {
   if (restoringHost) {
+    if (restoringHost.rollback) {
+      splitRollback = restoringHost.rollback;
+      enqueue(finishSplitRollback);
+    }
     clearTimeout(restoringHost.timer);
     restoringHost.finish();
     restoringHost = null;
@@ -1198,6 +1326,8 @@ async function restoreSplitWindows(targets) {
 }
 async function restoreSplitWindow({saved, win, origState, origPreFullscreen, normal}) {
   if (origState === "normal" && origPreFullscreen === undefined) return;
+  const latest = await record(saved.tabId);
+  if (borderlessActive || latest?.popup !== win.id) return;
   const tab = await chrome.tabs.get(saved.tabId);
   if (tab.windowId !== win.id) return;
   const current = await chrome.windows.get(win.id);
@@ -1205,14 +1335,14 @@ async function restoreSplitWindow({saved, win, origState, origPreFullscreen, nor
   if (current.state !== "normal" || !sameBounds(current, normal)) return;
   if (current.state !== origState) await chrome.windows.update(win.id, {state: origState});
   if (origPreFullscreen !== undefined) {
-    saved.preFullscreenState = origPreFullscreen;
-    await windowRecords.set({[key(tab.id)]: saved});
+    latest.preFullscreenState = origPreFullscreen;
+    await windowRecords.set({[key(tab.id)]: latest});
   }
-  await syncFullscreen(saved, origState === "fullscreen");
+  await syncFullscreen(latest, origState === "fullscreen");
 }
 async function toggleBorderless(tab, requireHelper = false, expectedBorderless) {
   const incognito = tab?.incognito ?? false;
-  if (restoringHost) await restoringHost.done;
+  await settlePriorSplit();
   if (typeof expectedBorderless === "boolean" && expectedBorderless !== borderlessFor(incognito)) return "";
   if (borderlessActive) {
     if (!borderlessFor(incognito)) throw new Error("다른 창 모드에서 프레임리스 분할이 사용 중입니다.");
@@ -1290,7 +1420,10 @@ async function toggleBorderless(tab, requireHelper = false, expectedBorderless) 
           : failedResult;
         endHostSession(result);
       }
-      await restoreSplitWindows(changed);
+      // The native windows can still have temporary split bounds. Restore
+      // Chrome's state only after the port has finished restoring the frames.
+      if (restoringHost && changed.length) restoringHost.rollback = changed;
+      else await restoreSplitWindows(changed);
     }
   }
 }
@@ -1300,7 +1433,8 @@ async function windowStatus(tab, snapshot) {
   const popups = snapshot ?? await openPopups(incognito);
   const current = popups.find(({saved}) => saved.tabId === tab?.id);
   const canUndoLayout = !borderlessActive && !restoringHost && !!layoutUndo.get(incognito)?.some(change =>
-    popups.some(p => p.saved.tabId === change.saved.tabId && p.win.state === "normal" && sameBounds(p.win, change.written)));
+    popups.some(p => p.saved.tabId === change.saved.tabId && p.win.id === change.saved.popup &&
+      p.win.state === "normal" && sameBounds(p.win, change.written)));
   return {active: !!current, fullscreen: current?.win.state === "fullscreen",
     layoutPreset, canUndoLayout,
     ...diagnostics(incognito),
@@ -1352,7 +1486,7 @@ async function perform(action, tabId, area, layout, expectedOrigin, fromEscape =
   } else if (action === "tile") {
     if (mode === "grid" || mode === "preset" || mode === "preset-current") {
       if (borderlessActive) throw new Error("먼저 프레임리스 분할을 해제하세요.");
-      if (restoringHost) await restoringHost.done;
+      await settlePriorSplit();
       message = await tile(tab, undefined, mode === "grid" ? undefined : layoutFor(layoutPreset), snapshot);
     } else if (mode === "borderless") {
       message = await runNative(() => toggleBorderless(tab, true, expectedBorderless));
@@ -1559,18 +1693,19 @@ chrome.storage.onChanged?.addListener((changes, area) => {
     runNative(async () => {
       if (!borderlessActive || nativePort !== port) return;
       const incognito = borderlessIncognito;
-      let result;
+      let result, failure;
       try {
         result = await sendHost({type: "setCoverTaskbar", coverTaskbar});
       } catch (error) {
         result = error.result;
-        siteChanges?.postMessage({type: "coverError", incognito, message: localizeError(error)});
+        failure = localizeError(error);
       }
-      if (nativePort !== port || !borderlessFor(incognito)) return;
-      // Failure to change the setting can leave the previous layout intact.
-      // Older hosts can omit active but still report the tracked window count.
-      if (result?.active === true || (result?.active == null && result?.count > 0)) updateActiveHost(result);
-      else endHostSession(result);
+      if (nativePort === port && borderlessFor(incognito)) {
+        // Older hosts can omit active but still report the tracked window count.
+        if (result?.active === true || (result?.active == null && result?.count > 0)) updateActiveHost(result);
+        else endHostSession(result);
+      }
+      if (failure) notifyHostError("coverError", incognito, failure);
     });
   }
   const hint = changes["hide-top-hint"];
@@ -1609,6 +1744,8 @@ chrome.windows?.onRemoved?.addListener(id => {
   for (const item of pendingPrompts.values()) if (item.windowId === id) forgetPrompt(item);
 });
 chrome.tabs.onReplaced?.addListener((id, oldId) => {
+  completions.delete(oldId);
+  forgetCleanup(oldId);
   applyingTabs?.delete(oldId);
   replacing.set(oldId, id);
   const prompt = pendingPrompts.get(oldId);
@@ -1663,19 +1800,15 @@ async function replaceTab(id, oldId, prompt) {
     for (const change of replaced) change.saved.tabId = id;
     await rememberLayout(win.incognito, undo);
   }
-  try {
-    const ready = await inject(id, siteOrigin(tab.url));
-    if (!ready.active) await startPlayer(saved, ready.customOrigin);
-  } catch (error) {
-    // A replacement still loading gets its eligibility check on complete.
-    const current = await chrome.tabs.get(id);
-    if (current.status === "loading") return;
-    await player(id, "stop").catch(() => {});
-    await restore(current, saved, true);
-    throw error;
-  }
+  // A completion queued during migration already owns this document.
+  if (completions.has(id)) return;
+  const watch = watchCompletion(id);
+  try { await syncPopupDocument(saved, watch.current); }
+  finally { watch.finish(); }
 }
 chrome.tabs.onRemoved.addListener(id => {
+  completions.delete(id);
+  forgetCleanup(id);
   applyingTabs?.delete(id);
   pendingPrompts.delete(id);
   return enqueue(async () => {
@@ -1685,11 +1818,12 @@ chrome.tabs.onRemoved.addListener(id => {
 });
 chrome.tabs.onAttached.addListener((id, info) => {
   applyingTabs?.delete(id);
+  forgetCleanup(id);
   opening.get(id)?.push(info);
   const guard = returnMoves.get(id);
   if (guard) {
-    if (guard.arrived || (guard.windowId != null && guard.windowId !== info.newWindowId)) guard.manual = info;
-    else guard.arrived = true;
+    if (guard.attachments.length || (guard.windowId != null && guard.windowId !== info.newWindowId)) guard.manual = info;
+    guard.attachments.push(info);
   }
   return enqueue(() => handleAttachment(id, info));
 });
@@ -1702,7 +1836,44 @@ async function handleAttachment(id, info) {
   if (current.windowId === saved.popup) return;
   await finishPlayer(id);
 }
+function watchCompletion(id) {
+  const watch = {
+    current: () => completions.get(id) === watch,
+    finish() { if (watch.current()) completions.delete(id); }
+  };
+  completions.set(id, watch);
+  return watch;
+}
+async function syncPopupDocument(saved, current) {
+  const id = saved.tabId;
+  const stillHere = tab => current() && tab?.windowId === saved.popup && tab.status !== "loading" &&
+    (saved.incognito == null || saved.incognito === tab.incognito);
+  if (!stillHere(await chrome.tabs.get(id).catch(() => null))) return;
+  try {
+    const ready = await inject(id);
+    if (!ready.active && current()) await startPlayer(saved, ready.customOrigin, undefined, current);
+  } catch (error) {
+    // The next navigation may already have completed while ready was pending.
+    if (!stillHere(await chrome.tabs.get(id).catch(() => null))) return;
+    try {
+      // Stop a live receiver, but don't reload a new unsupported document just
+      // because it never had one.
+      const stopped = await player(id, "stop").catch(() => null);
+      if (!current()) return;
+      const remaining = stopped || await player(id, "ready").catch(() => null);
+      const target = await chrome.tabs.get(id).catch(() => null);
+      if (!stillHere(target)) return;
+      await restore(target, saved, !remaining?.active, current);
+    } catch (restoreError) {
+      if (current()) await report(id, restoreError);
+      return;
+    }
+    if (current()) await report(id, error);
+  }
+}
 chrome.tabs.onUpdated.addListener((id, {status}) => {
+  if (status === "loading" || status === "complete") forgetCleanup(id);
+  if (status === "loading") completions.delete(id);
   if (status === "loading" && (accessTab === undefined || accessTab?.id === id)) {
     // On worker wake-up, wait for the session lookup before invalidating the ID.
     return enqueue(async () => {
@@ -1712,35 +1883,14 @@ chrome.tabs.onUpdated.addListener((id, {status}) => {
   if (status !== "complete") return;
   // A normal tab's completion must not follow a queued toggle into its new popup.
   if (accessTab !== undefined && accessTab?.id !== id && activeTabsCache?.has(id) === false && !replacing.has(id)) return;
+  const watch = watchCompletion(id);
   enqueue(async () => {
-    if (accessTab?.id === id && !accessTab.loaded) await rememberAccessTab({id, loaded: true});
-    if (activeTabsCache?.has(id) === false && !replacing.has(id)) return;
-    const saved = await record(id);
-    if (!saved) return;
-    // A newer navigation owns its own completion, even if it starts during injection.
-    const current = await chrome.tabs.get(id).catch(() => null);
-    if (!current || current.windowId !== saved.popup || current.status === "loading" ||
-        (saved.incognito != null && saved.incognito !== current.incognito)) return;
     try {
-      const ready = await inject(id);
-      if (ready.active) return;
-      await startPlayer(saved, ready.customOrigin);
-    } catch (error) {
-      const latest = await chrome.tabs.get(id).catch(() => null);
-      if (!latest || latest.windowId !== saved.popup || latest.status === "loading") return;
-      try {
-        // Even an unregistered document may have a live receiver. Stop it, but
-        // don't reload an unsupported navigation just because there was none.
-        const stopped = await player(id, "stop").catch(() => null);
-        const remaining = stopped || await player(id, "ready").catch(() => null);
-        const target = await chrome.tabs.get(id).catch(() => null);
-        if (!target || target.windowId !== saved.popup || target.status === "loading") return;
-        await restore(target, saved, !remaining?.active);
-      } catch (restoreError) {
-        return report(id, restoreError);
-      }
-      return report(id, error);
-    }
+      if (accessTab?.id === id && !accessTab.loaded) await rememberAccessTab({id, loaded: true});
+      if (!watch.current() || (activeTabsCache?.has(id) === false && !replacing.has(id))) return;
+      const saved = await record(id);
+      if (saved) await syncPopupDocument(saved, watch.current);
+    } finally { watch.finish(); }
   });
 });
 
@@ -1824,48 +1974,107 @@ async function siteRegistered(origin) {
   else registeredCache?.delete(origin);
   return scripts.length > 0;
 }
-async function unregisterSite(origin, batch) {
+async function unregisterSite(origin, epoch) {
   // Prevent new documents from starting while existing tabs are being cleaned up.
   await chrome.scripting.unregisterContentScripts({ids: [siteId(origin)]});
   registeredCache?.delete(origin);
-  if (batch) batch.add(origin);
-  else await disableOpenTabs(origin);
+  if (epoch === undefined) return disableOpenTabs(origin);
+  if (!pendingRevocations.has(origin)) pendingRevocations.set(origin, epoch);
 }
 async function disableOpenTabs(origin) {
   const granted = await chrome.permissions.contains({origins: [origin]});
   return disableMatchingTabs(new Set([origin]), granted ? {url: origin} : {});
 }
-async function disableMatchingTabs(origins, query = {}) {
-  if (!origins.size) return;
+async function disableMatchingTabs(origins, query = {}, epoch = permissionEpoch) {
+  if (!origins.size) return "";
+  // onAdded runs synchronously while this queue is awaiting Chrome. Check
+  // each origin again at dispatch and through restore's final move guard.
+  const valid = origin => origins.has(origin) && !(pendingRevocations.get(origin) > epoch) &&
+    !(managedGrants.get(origin)?.approvalEpoch > epoch);
   // Revoked URLs may already be hidden. Each top document checks its own
   // exact origin. Keep the scalar shape for an old single-site receiver.
-  const tabs = await chrome.tabs.query(query);
-  const addresses = [...origins];
-  const replies = await Promise.all(tabs.map(tab => {
-    const known = addresses.length === 1 ? addresses[0] : siteOrigin(tab.url);
-    const origin = origins.has(known) ? known : undefined;
+  const tabs = await chrome.tabs.query(query).catch(() => chrome.tabs.query(query));
+  const addresses = [...origins.keys()].filter(valid);
+  if (!addresses.length) return "";
+  const disable = (tab, document) => {
+    const known = document?.origin ?? siteOrigin(tab.url);
+    if (known && !valid(known)) return;
+    const remaining = known ? [known] : addresses.filter(valid);
+    if (!remaining.length) return;
+    const origin = remaining.length === 1 ? remaining[0] : undefined;
     const message = {action: "disableSite", origin};
-    if (addresses.length > 1) message.origins = addresses;
+    if (document?.instance) message.instance = document.instance;
+    if (!origin) message.origins = remaining;
     return chrome.tabs.sendMessage(tab.id, message, {frameId: 0})
-      .then(reply => reply?.disabled && origins.has(reply.origin ?? origin), () => false);
-  }));
-  for (const [i, tab] of tabs.entries()) {
-    if (!replies[i]) continue;
-    const saved = await record(tab.id);
+      .then(reply => reply?.disabled && valid(reply.origin ?? origin) ? reply.origin ?? origin : null, () => null);
+  };
+  const records = await popupRecords();
+  await Promise.all(tabs.filter(tab => !records[key(tab.id)]).map(tab => disable(tab)));
+  let incomplete = false;
+  for (const tab of tabs) {
+    const saved = records[key(tab.id)];
     if (!saved) continue;
-    const current = await chrome.tabs.get(tab.id).catch(() => null);
-    if (!current || current.windowId !== saved.popup ||
-        (current.url && !origins.has(siteOrigin(current.url)))) continue;
+    const previous = pendingSiteTabs.get(tab.id);
+    if (previous && (previous.popup !== saved.popup || previous.created !== saved.created)) {
+      forgetCleanup(tab.id);
+      continue;
+    }
+    if (previous && (previous.restart || !valid(previous.origin))) continue;
+    const document = previous ?? {tabId: tab.id, popup: saved.popup, created: saved.created, origin: siteOrigin(tab.url)};
+    pendingSiteTabs.set(tab.id, document);
+    const current = () => pendingSiteTabs.get(tab.id) === document && (!document.origin || valid(document.origin));
+    const eligible = t => current() && t?.windowId === saved.popup && t.status !== "loading" &&
+      (saved.incognito == null || t.incognito === saved.incognito) &&
+      (!t.url || (valid(siteOrigin(t.url)) && (!document.origin || siteOrigin(t.url) === document.origin)));
+    let retryReturn = false;
     try {
-      await restore(current, saved, true);
+      if (!eligible(tab)) continue;
+      // Capture the match before disableSite removes both listeners. On a
+      // retry, a new receiver supersedes the journal, even at the same URL.
+      const ready = await player(tab.id, "ready").catch(() => null);
+      if (!current() || (ready && (!valid(ready.customOrigin) || (document.origin && ready.customOrigin !== document.origin) ||
+          (previous && previous.instance !== ready.instance)))) continue;
+      // The pre-dispatch journal identifies a recipient, not a completed
+      // shutdown. Retry that exact instance even if this ready reply was lost.
+      if (!document.disabled || ready) {
+        document.origin = ready?.customOrigin ?? document.origin;
+        document.instance = ready?.instance ?? document.instance;
+        // The receiver can disappear before its reply is recorded. On
+        // reapproval a live player will report active and skip the restart.
+        document.wasActive = ready?.active ?? document.wasActive ?? true;
+        if (origins === pendingRevocations && document.origin && !document.persisted) {
+          document.persisted = true;
+          await chrome.storage.session?.set({[cleanupKey]: [...origins.keys()], [cleanupTabKey(tab.id)]: document}).catch(() => {});
+          if (!current()) continue;
+        }
+        let reply = await disable(tab, document);
+        if (!current()) continue;
+        document.origin ??= reply;
+        if (!valid(document.origin)) continue;
+        if (!reply) reply = await disable(tab, document);
+        if (!reply) {
+          const live = await player(tab.id, "ready").catch(() => null);
+          if (!current() || (live && (live.customOrigin !== document.origin || live.instance !== document.instance))) continue;
+          if (live) throw new Error("영상 창 기능을 끄지 못했습니다.");
+        }
+        document.disabled = !!reply;
+      }
+      const latest = await chrome.tabs.get(tab.id);
+      if (eligible(latest)) await restore(latest, saved, true, current);
     } catch (error) {
-      // A closed tab needs no action; other tabs still need cleanup.
+      if (!current()) continue;
+      incomplete = true;
+      retryReturn = true;
       await report(tab.id, error).catch(() => {});
+    } finally {
+      if (!retryReturn && pendingSiteTabs.get(tab.id) === document) forgetCleanup(tab.id);
     }
   }
+  return incomplete ? " 일부 영상 창을 복구하지 못했습니다. 해당 창에서 다시 복구하세요." : "";
 }
 async function rollbackGrant(expected, newlyGranted) {
-  if (newlyGranted !== true || !expected || siteOrigin(expected) !== expected) return;
+  if (grantSnapshotPending || newlyGranted !== true || !expected || siteOrigin(expected) !== expected) return;
+  const removedAt = recentRevocations.get(expected);
   if (await siteRegistered(expected)) return;
   // A second editor can already have approval but not yet have sent its write.
   if (!await restoreGrantIntents(expected)) return;
@@ -1875,7 +2084,8 @@ async function rollbackGrant(expected, newlyGranted) {
   }
   if (await siteRegistered(expected)) return;
   const state = managedGrants.get(expected);
-  if (state?.removal || state?.approval > 1 || state?.rollback || (state?.pending && !state.tokens.size)) return;
+  if (recentRevocations.get(expected) !== removedAt || state?.removal || state?.approval > 1 ||
+      state?.rollback || (state?.pending && !state.tokens.size)) return;
   if (state?.tokens.size) {
     state.rollback = true;
     await chrome.storage.session?.set({[rollbackKey(expected)]: expected}).catch(() => {});
@@ -1925,9 +2135,9 @@ async function removeSiteAccess(origin) {
 }
 async function dropSite(origin) {
   try {
-    await unregisterSite(origin);
+    const notice = await unregisterSite(origin);
     if (await siteRegistered(origin)) throw new Error("다른 창에서 사이트를 다시 켰습니다.");
-    return await removeSiteAccess(origin);
+    return notice + await removeSiteAccess(origin);
   } catch (error) {
     // A failed revocation must not leave the previous address disabled.
     if (await chrome.permissions.contains({origins: [origin]}) && !await siteRegistered(origin)) {
@@ -1946,8 +2156,32 @@ async function applySite(tabId, origin) {
       if (title === unregisteredMessage(origin) || (tab.incognito && title === privatePromptMessage)) await clearError(tabId);
     }
   } catch { /* A badge failure must not undo a registered site. */ }
+  const interrupted = pendingSiteTabs.get(tabId);
+  const current = () => interrupted?.restart && interrupted.origin === origin &&
+    pendingSiteTabs.get(tabId) === interrupted;
+  const resuming = current() && tab.windowId === interrupted.popup;
   try {
-    await installPlayer(tabId, origin);
+    const ready = await installPlayer(tabId, origin);
+    // A removal can cancel the restart while the document-pinned ready
+    // response is in flight. Hand its receiver to cleanup before testing
+    // restart eligibility or sending start. Navigation drops the entry.
+    if (resuming && pendingSiteTabs.get(tabId) === interrupted && ready.instance) {
+      interrupted.instance = ready.instance;
+      interrupted.disabled = false;
+      if (interrupted.persisted) {
+        const journal = {[cleanupTabKey(tabId)]: interrupted};
+        if (!interrupted.restart) journal[cleanupKey] = [...pendingRevocations.keys()];
+        await chrome.storage.session?.set(journal).catch(() => {});
+      }
+    }
+    if (!ready.active && resuming && current()) {
+      const saved = await record(tabId);
+      if (saved?.popup === interrupted.popup && saved.created === interrupted.created && current()) {
+        await startPlayer(saved, origin, ready.documentId, current);
+        if (current() && !(await player(tabId, "ready", ready.documentId, origin)).active) return false;
+      }
+    }
+    if (current()) forgetCleanup(tabId);
     return true;
   } catch { return false; }
 }
@@ -1960,19 +2194,26 @@ const siteChanges = typeof BroadcastChannel !== "undefined" ? new BroadcastChann
 // One generation per origin. A delayed event can only commit while its
 // state object and generation are still current, including across awaits.
 const managedGrants = new Map();
+// onRemoved can precede grantStart even in a running worker. Keep the
+// cutoff independent of the short-lived auto-registration state.
+const recentRevocations = new Map();
+const grantLifetime = 120000;
+let grantSnapshotPending = true;
 let permissionEpoch = 0;
 const grantTransitions = {
   added(origin) {
     const state = grantState(origin);
     state.generation++;
     state.approval++;
+    state.approvalEpoch = permissionEpoch;
     state.addedAt = Date.now();
     state.pending = true;
+    resumeInterrupted(origin);
     settleGrant(origin, state);
   },
-  cancelAuto(origin) {
+  cancelAuto(origin, through = permissionEpoch) {
     const state = managedGrants.get(origin);
-    if (!state) return;
+    if (!state || state.approvalEpoch > through) return;
     state.generation++;
     state.pending = false;
     settleGrant(origin, state);
@@ -1989,36 +2230,92 @@ const grantMessages = typeof BroadcastChannel !== "undefined" ? new BroadcastCha
 const grantKey = token => "frameon-grant-" + token;
 const rollbackKey = origin => "frameon-rollback-" + origin;
 const revokedIntentKey = token => "frameon-invalidated-" + token;
+const revocationPrefix = "frameon-revoked-at-";
 const intentKeys = token => [grantKey(token), revokedIntentKey(token)];
-async function restoreGrantIntents(onlyOrigin) {
-  const saved = await chrome.storage.session?.get(null).catch(() => null);
-  if (!saved) return chrome.storage.session ? null : {};
-  for (const [name, intent] of Object.entries(saved)) {
-    if (name.startsWith("frameon-invalidated-") && !saved[grantKey(name.slice("frameon-invalidated-".length))]) {
+function invalidateIntent(token, origin) {
+  // Keep this separate from the consumed intent until the popup acknowledges
+  // the write. A renderer that disappears cannot leave a permanent marker.
+  const marker = {origin, expiresAt: Date.now() + grantLifetime};
+  return chrome.storage.session?.set({[revokedIntentKey(token)]: marker}).then(() => true, () => false);
+}
+async function restoreGrantIntents(...origins) {
+  const saved = chrome.storage.session ? await chrome.storage.session.get(null).catch(() => null) : {};
+  if (!saved) return null;
+  // Read the cutoffs before the intents, regardless of the snapshot's key order.
+  const entries = Object.entries(saved);
+  const captured = new Set();
+  for (const [name, time] of entries) {
+    if (!name.startsWith(revocationPrefix)) continue;
+    const origin = name.slice(revocationPrefix.length);
+    if (origins.length && !origins.includes(origin)) continue;
+    captured.add(origin);
+    if (Number.isSafeInteger(time) && time + grantLifetime >= Date.now() && time > (recentRevocations.get(origin) ?? 0)) {
+      recentRevocations.set(origin, time);
+    }
+  }
+  for (const [name, intent] of entries) {
+    if (name.startsWith("frameon-invalidated-") && !(intent?.expiresAt > Date.now()) &&
+        !saved[grantKey(name.slice("frameon-invalidated-".length))]) {
       await chrome.storage.session.remove(name).catch(() => {});
     }
     if (!name.startsWith("frameon-grant-") || !intent?.token || name !== grantKey(intent.token)) continue;
-    if (onlyOrigin && intent.origin !== onlyOrigin) continue;
+    if (origins.length && !origins.includes(intent.origin)) continue;
     if (intent.expiresAt <= Date.now()) {
       await chrome.storage.session.remove(intentKeys(intent.token)).catch(() => {});
       onPermissionsAdded({origins: [intent.origin]});
     } else {
-      if (saved[revokedIntentKey(intent.token)] === intent.origin) {
+      const removedAt = recentRevocations.get(intent.origin);
+      const invalidated = removedAt != null && (intent.startedAt ?? 0) <= removedAt;
+      const marker = saved[revokedIntentKey(intent.token)];
+      if (invalidated || (marker?.origin ?? marker) === intent.origin) {
         const state = grantState(intent.origin);
         state.removal ||= 1;
         state.pending = true;
+        if (invalidated && !marker && !await invalidateIntent(intent.token, intent.origin)) {
+          captured.delete(intent.origin);
+        }
       }
       onGrantMessage({data: {...intent, type: "grantStart"}});
     }
   }
-  if (!onlyOrigin) {
-    for (const [name, origin] of Object.entries(saved)) {
+  if (!origins.length) {
+    if (grantSnapshotPending && Array.isArray(saved[cleanupKey])) {
+      for (const origin of saved[cleanupKey]) {
+        if (origin && siteOrigin(origin) === origin) pendingRevocations.set(origin, permissionEpoch);
+      }
+    }
+    if (changedBeforeCleanup) {
+      for (const [name, entry] of entries) {
+        if (!name.startsWith("pending-site-tab-")) continue;
+        const id = entry?.tabId;
+        if (Number.isInteger(id) && name === cleanupTabKey(id) && !changedBeforeCleanup.has(id) &&
+            Number.isInteger(entry.popup) && (pendingRevocations.has(entry.origin) ||
+              (entry.restart && entry.origin && siteOrigin(entry.origin) === entry.origin))) {
+          // A worker can stop after handoff but before the grant is applied.
+          // Check the current permission again before choosing the direction.
+          pendingRevocations.set(entry.origin, permissionEpoch);
+          pendingSiteTabs.set(id, {...entry, restart: false});
+        } else chrome.storage.session.remove(name).catch(() => {});
+      }
+      changedBeforeCleanup = null;
+      if (pendingRevocations.size) retryRevocations = true;
+    }
+    for (const [name, origin] of entries) {
       if (!name.startsWith("frameon-rollback-") || !origin || siteOrigin(origin) !== origin || name !== rollbackKey(origin)) continue;
+      if (grantSnapshotPending && recentRevocations.has(origin)) {
+        chrome.storage.session.remove(name).catch(() => {});
+        continue;
+      }
       const state = grantState(origin);
       if (!state.removal) state.rollback = true;
       settleGrant(origin, state);
     }
+    grantSnapshotPending = false;
   }
+  // Keep the cutoff until every affected token has its own durable marker.
+  // A newer removal may have arrived while those writes were pending.
+  const consumed = [...captured].filter(origin => !(recentRevocations.get(origin) > saved[revocationPrefix + origin]));
+  if (consumed.length) await chrome.storage.session.remove(consumed.map(origin => revocationPrefix + origin)).catch(() => {});
   return saved;
 }
 function grantState(origin) {
@@ -2059,7 +2356,7 @@ function onGrantMessage({data}) {
     const state = grantState(origin);
     if (state.tokens.has(token)) return;
     // Bound abandoned transactions even if a renderer dies without pagehide.
-    const remaining = data.expiresAt ? Math.max(0, data.expiresAt - Date.now()) : 120000;
+    const remaining = data.expiresAt ? Math.max(0, data.expiresAt - Date.now()) : grantLifetime;
     const timeout = setTimeout(() => onGrantMessage({data: {type: "grantAbort", origin, token}}), remaining);
     state.tokens.set(token, timeout);
     settleGrant(origin, state);
@@ -2069,12 +2366,10 @@ function onGrantMessage({data}) {
     settleGrant(origin, state);
   } else if (type === "grantEnd" || type === "grantAbort") {
     chrome.storage.session?.remove(intentKeys(token)).catch(() => {});
-    const state = managedGrants.get(origin);
-    if (!state?.tokens.has(token)) {
-      // The worker might have slept through grantStart.
-      if (type === "grantAbort") onPermissionsAdded({origins: [origin]});
-      return;
-    }
+    // A missed grantStart warrants checking for an orphaned approval, but
+    // grantAbort alone is not a grant and cannot cancel a pending return.
+    const state = type === "grantAbort" ? grantState(origin) : managedGrants.get(origin);
+    if (type !== "grantAbort" && !state?.tokens.has(token)) return;
     clearTimeout(state.tokens.get(token));
     state.tokens.delete(token);
     if (type === "grantAbort" || data.approved) state.pending = true;
@@ -2092,9 +2387,15 @@ function onPermissionsAdded({origins = []}) {
 }
 chrome.permissions.onAdded?.addListener(onPermissionsAdded);
 
-async function applyToOpenTabs(origin) {
-  const tabs = await chrome.tabs.query({url: origin}).catch(() => []);
-  const applied = await Promise.all(tabs.map(tab => applySite(tab.id, origin)));
+async function applyToOpenTabs(origin, restartOnly = false) {
+  const tabs = restartOnly ? [] : await chrome.tabs.query({url: origin}).catch(() => []);
+  const ids = new Set(tabs.map(tab => tab.id));
+  // A transient query failure must not strand a known disabled popup.
+  // applySite checks its current URL, window and document before starting.
+  for (const [id, entry] of pendingSiteTabs) {
+    if (entry.restart && entry.origin === origin) ids.add(id);
+  }
+  const applied = await Promise.all(Array.from(ids, id => applySite(id, origin)));
   return !applied.includes(false);
 }
 
@@ -2118,7 +2419,10 @@ async function acceptGrant(origin, batch, valid) {
     if (!valid()) return;
     if (script) {
       const js = filesForOrigin(origin);
-      if (script.js?.length === js.length && js.every((file, i) => file === script.js[i])) return;
+      if (script.js?.length === js.length && js.every((file, i) => file === script.js[i])) {
+        await applyToOpenTabs(origin, true);
+        return;
+      }
       if (batch && (!await chrome.permissions.contains({origins: [origin]}) || !valid())) return;
       await chrome.scripting.updateContentScripts([{id, js}]);
       await disableOpenTabs(origin);
@@ -2136,26 +2440,74 @@ async function acceptGrant(origin, batch, valid) {
   }
 }
 
+async function reconcileRevocations() {
+  retryRevocations = false;
+  try { await removeRevokedSites(); }
+  catch {
+    // An unavailable snapshot is not proof that every site is already OFF.
+    retryRevocations = true;
+  }
+}
 async function removeRevokedSites(batch) {
-  const registered = batch?.registered ?? await listRegisteredSites();
-  if (!registered.length) return;
+  const epoch = permissionEpoch;
+  // Retry a transient read now, since this may be the worker's only event.
+  const registered = batch?.registered ?? await listRegisteredSites(true).catch(() => listRegisteredSites(true));
+  if (!registered.length && !pendingRevocations.size) return;
+  // Once a script is gone, another registration snapshot cannot tell us
+  // which open documents still need cleanup. Retain the outstanding origins
+  // across queue turns, but never disable a site enabled in the meantime.
+  const retrying = pendingRevocations.size > 0;
+  for (const [origin, generation] of pendingRevocations) {
+    if (generation > epoch) continue;
+    if (await chrome.permissions.contains({origins: [origin]}) && pendingRevocations.get(origin) === generation) {
+      pendingRevocations.delete(origin);
+      // A reapproval may have woken the worker before the journal loaded.
+      if (resumeInterrupted(origin) && !managedGrants.has(origin)) {
+        const state = grantState(origin);
+        state.pending = true;
+        settleGrant(origin, state);
+      }
+    }
+  }
   const saved = batch?.saved ?? await savedSites().catch(() => null);
-  const removed = new Set();
   for (const {origin} of registered) {
     try {
       if (batch?.epoch === permissionEpoch && batch.origins.has(origin)) continue;
       if (await chrome.permissions.contains({origins: [origin]})) continue;
       saved?.add(origin);
-      await unregisterSite(origin, removed);
-      grantTransitions.cancelAuto(origin);
+      await unregisterSite(origin, epoch);
+      grantTransitions.cancelAuto(origin, epoch);
+      if (managedGrants.get(origin)?.approvalEpoch > epoch && pendingRevocations.get(origin) <= epoch) {
+        pendingRevocations.delete(origin);
+      }
     } catch (error) {
+      retryRevocations = true;
       console.warn("사이트 권한 해제를 반영하지 못했습니다.", origin, error.message);
     }
   }
-  if (!removed.size) return;
+  if (!pendingRevocations.size && !retrying) return;
   try {
-    await disableMatchingTabs(removed);
+    if (!await disableMatchingTabs(pendingRevocations, {}, epoch)) {
+      for (const [origin, generation] of pendingRevocations) {
+        if (generation <= epoch) pendingRevocations.delete(origin);
+      }
+    }
   } finally {
+    for (const [id, entry] of pendingSiteTabs) {
+      if (!entry.restart && !pendingRevocations.has(entry.origin)) forgetCleanup(id);
+    }
+    if (pendingRevocations.size) {
+      retryRevocations = true;
+      // Save the unfinished returns together with their origins. This also
+      // retries a transient session write failure before disableSite.
+      const pending = {[cleanupKey]: [...pendingRevocations.keys()]};
+      for (const [id, entry] of pendingSiteTabs) {
+        if (entry.restart) continue;
+        entry.persisted = true;
+        pending[cleanupTabKey(id)] = entry;
+      }
+      await chrome.storage.session?.set(pending).catch(() => {});
+    } else await chrome.storage.session?.remove(cleanupKey).catch(() => {});
     if (!batch && saved) await saveSites(saved);
     if (!batch) siteChanges?.postMessage("changed");
   }
@@ -2290,8 +2642,29 @@ async function manageSite(msg, incognito = false) {
   if ((action === "editSite" && msg.enabled !== false) || action === "addSite" || (action === "setSiteEnabled" && msg.enabled) || action === "grantFailed") {
     // The explicit transaction now owns registration and any rollback.
     const target = action === "editSite" ? msg.newOrigin : msg.origin;
-    if (msg.grantToken) await chrome.storage.session?.remove(intentKeys(msg.grantToken)).catch(() => {});
-    const state = managedGrants.get(target);
+    // Reconcile the intent before consuming its token. If storage is still
+    // unavailable we cannot prove this transaction owns the current grant.
+    const token = msg.grantToken;
+    const session = grantSnapshotPending ? await restoreGrantIntents() : token ? await restoreGrantIntents(target) : {};
+    const marker = session?.[revokedIntentKey(token)];
+    // A claim is single-use. Consume only the intent on the first write;
+    // a retry can arrive in a different worker before grantEnd.
+    if (token) {
+      const keys = action === "grantFailed" ? intentKeys(token) : grantKey(token);
+      await chrome.storage.session?.remove(keys).catch(() => {});
+    }
+    const removedAt = recentRevocations.get(target);
+    let state = managedGrants.get(target);
+    if (!session || !token || !state?.tokens.has(token) ||
+        (marker?.origin ?? marker) === target || (removedAt != null && (msg.grantStartedAt ?? 0) <= removedAt)) {
+      // A claim with no corresponding start must never cancel the independent
+      // approval. Its onAdded may have been lost with the previous worker.
+      if (token && target && siteOrigin(target) === target && !state?.pending) {
+        state = grantState(target);
+        state.pending = true;
+      }
+      msg = {...msg, newlyGranted: false};
+    }
     if (state) {
       // The intent cannot own a grant observed before the click.
       if (state.removal || state.approval > 1 ||
@@ -2329,28 +2702,52 @@ async function manageSite(msg, incognito = false) {
   }
   return result;
 }
-chrome.permissions.onRemoved.addListener(({origins = []} = {}) => {
+function onPermissionsRemoved({origins = []} = {}) {
   permissionEpoch++;
+  for (const entry of pendingSiteTabs.values()) {
+    if (!entry.restart || !origins.includes(entry.origin)) continue;
+    // Keep the document identity until a pending injection reports its
+    // receiver. The flag alone cancels start and the final forgetCleanup.
+    entry.restart = false;
+    pendingRevocations.set(entry.origin, permissionEpoch);
+  }
+  const removedAt = Date.now();
+  // grantStart may still be in transit. Record the cutoff without depending
+  // on a successful read or on this worker surviving to see the token.
+  const saveCutoffs = () => chrome.storage.session?.set(Object.fromEntries(
+    origins.map(origin => [revocationPrefix + origin, recentRevocations.get(origin)])));
+  // No live popup intent predates its two-minute lease.
+  for (const [origin, time] of recentRevocations) {
+    if (time + grantLifetime < removedAt) recentRevocations.delete(origin);
+  }
   for (const origin of origins) {
+    recentRevocations.set(origin, removedAt);
     const state = managedGrants.get(origin);
     if (!state) continue;
     state.removal++;
     for (const token of state.tokens.keys()) {
-      chrome.storage.session?.set({[revokedIntentKey(token)]: origin}).catch(() => {});
+      invalidateIntent(token, origin);
     }
     state.rollback = false;
     chrome.storage.session?.remove(rollbackKey(origin)).catch(() => {});
     grantTransitions.cancelAuto(origin);
   }
-  return enqueue(() => removeRevokedSites());
-});
+  // Retry with the newest timestamps, including any intervening removal.
+  const recorded = origins.length && saveCutoffs()?.catch(saveCutoffs).catch(() => {});
+  // Persist invalidation for intents saved before their broadcast arrived.
+  // A cold worker already does this during its initial session snapshot.
+  const capture = !grantSnapshotPending && origins.length;
+  return enqueue(async () => {
+    await recorded;
+    if (capture) await restoreGrantIntents(...origins);
+    await reconcileRevocations();
+  });
+}
+chrome.permissions.onRemoved.addListener(onPermissionsRemoved);
 
 enqueue(async () => {
-  // The grant scan already reads the whole session. Retry just the window
-  // settings if that read failed, without treating a failure as a grant.
-  const session = await restoreGrantIntents() || await chrome.storage.session?.get([
-    "accessTab", "helperAvailable", "helperInfo", "layout-undo-regular", "layout-undo-private"
-  ]).catch(() => null);
+  // Retry a failed session snapshot before releasing the cold-start event log.
+  const session = await restoreGrantIntents() || await restoreGrantIntents();
   accessTab = session?.accessTab ?? null;
   // A direct helperStatus request can complete while storage is being read.
   if (!helperInfo.checkedAt && session?.helperInfo) helperInfo = session.helperInfo;
@@ -2359,14 +2756,12 @@ enqueue(async () => {
   }
   if (!chrome.runtime.connectNative) setHelperAvailable(false);
   await listRegisteredSites();
-  if (!windowRecords.get) return;
-  const local = await windowRecords.get(null);
-  layoutPreset = presets.has(local["layout-preset"]) ? local["layout-preset"] : "auto";
   for (const incognito of [false, true]) {
     const undo = session?.[modeKey("layout-undo", incognito)];
     if (Array.isArray(undo)) layoutUndo.set(incognito, undo);
   }
-  await reconcilePopups(local);
+  if (windowRecords.get) await reconcilePopups();
+  if (pendingRevocations.size) await reconcileRevocations();
 });
 
 chrome.runtime.onInstalled.addListener(() => enqueue(async () => {

@@ -155,6 +155,7 @@ function showSite(result, refresh = false) {
     renderList(refresh);
     return;
   }
+  if (typeof site.canUndoLayout === "boolean") canUndo = site.canUndoLayout;
   if (site.active !== undefined) showWindowActions(site.active, site.fullscreen, site.openCount, site.borderless);
   $("#host").textContent = site.origin?.slice(0, -2) || site.host || "현재 페이지";
   siteButton.textContent = !site.origin ? "이 페이지는 등록할 수 없어요" : site.registered ? "이 사이트 끄기"
@@ -355,7 +356,7 @@ async function changeSite(msg, open = false, source) {
       requesting = grant;
       msg = {...msg, grantToken: grant.token, grantStartedAt: grant.startedAt};
       // Start persisting synchronously. Waiting here would lose the user gesture.
-      intent = chrome.storage.session?.set({["frameon-grant-" + grant.token]: grant}).catch(() => {});
+      intent = chrome.storage.session?.set({["frameon-grant-" + grant.token]: grant}).then(() => true, () => false);
       grantChannel.postMessage({...grant, type: "grantStart"});
     }
     if (requestAccess && !await chrome.permissions.request({origins: [origin]})) {
@@ -366,7 +367,9 @@ async function changeSite(msg, open = false, source) {
       }
       return;
     }
-    await intent;
+    // A missed grantStart and a failed write leave no proof of ownership,
+    // including when a lost response is retried with grantFailed.
+    if (await intent === false) msg = {...msg, newlyGranted: false};
     requesting = null;
     approved = msg.newlyGranted;
     if (targetGone) {
@@ -397,7 +400,7 @@ async function changeSite(msg, open = false, source) {
       if (grant) {
         try {
           await intent;
-          chrome.storage.session?.remove("frameon-grant-" + grant.token).catch(() => {});
+          chrome.storage.session?.remove(["frameon-grant-" + grant.token, "frameon-invalidated-" + grant.token]).catch(() => {});
         } finally {
           grantChannel.postMessage({...grant, type: "grantEnd", approved});
         }
@@ -645,6 +648,12 @@ async function readManagement() {
   }
 }
 
+function showHelperSession({active, count, pendingRestore}) {
+  const labels = [];
+  if (active) labels.push("프레임리스 적용 중" + (count ? " · " + count + "개" : ""));
+  if (pendingRestore) labels.push("복원 대기 " + pendingRestore + "개");
+  $("#helper-session").textContent = labels.join(" · ") || "분할 해제";
+}
 async function checkHelper() {
   const button = $("#check-helper");
   const recover = $("#recover-windows");
@@ -659,8 +668,7 @@ async function checkHelper() {
     const installed = result.version ? "v" + result.version : "확인 불가";
     $("#helper-version").textContent = installed + " / " + (version ? "v" + version : "확인 불가") +
       (result.outdated ? " · 새 배포본에서 도우미를 다시 설치하세요." : "");
-    $("#helper-session").textContent = result.pendingRestore ? "복원 대기 " + result.pendingRestore + "개" :
-      result.active ? "프레임리스 적용 중 · " + result.count + "개" : "분할 해제";
+    showHelperSession(result);
     $("#helper-checked").textContent = new Date(result.checkedAt || Date.now()).toLocaleString("ko-KR");
     message.textContent = result.installed === true ? "연결됨 (v" + result.version + ")"
       : result.installed === false ? "미설치 — 기본 4분할로 동작"
@@ -679,8 +687,7 @@ async function recoverWindows() {
     const result = await chrome.runtime.sendMessage({action: "recoverWindows"});
     if (!result?.ok) throw new Error(result?.message || "도우미 복구 결과를 확인하지 못했습니다.");
     output.textContent = result.message || "복구 " + result.recovered + "개 · 남은 창 " + result.remaining + "개";
-    $("#helper-session").textContent = result.remaining ? "복원 대기 " + result.remaining + "개" :
-      result.active ? "프레임리스 적용 중" : "분할 해제";
+    showHelperSession(result);
     $("#helper-checked").textContent = new Date().toLocaleString("ko-KR");
   } catch (error) {
     output.textContent = describeError(error);
@@ -764,7 +771,7 @@ async function loadManagement() {
     const current = await chrome.tabs.getCurrent?.().catch(() => null);
     if (data.incognito !== !!current?.incognito) return;
     $("#helper-status").textContent = (data.type === "coverError" ? "분할 설정을 적용하지 못했습니다. " : "") + data.message;
-    $("#helper-session").textContent = "분할 해제";
+    if (typeof data.active === "boolean") showHelperSession(data);
   };
   await refreshManagement();
 }

@@ -1123,11 +1123,18 @@ async function exerciseToolsStability(fixture) {
       await exit();
       await page.evaluate(() => { document.documentElement.style.zoom = ""; });
       await cdp.send("Emulation.clearDeviceMetricsOverride");
+      const baseDpr = await page.evaluate(() => devicePixelRatio);
+      const waitForZoom = factor => page.waitForFunction(({baseDpr, factor}) =>
+        Math.abs(devicePixelRatio / baseDpr - factor) < 0.001, {baseDpr, factor});
       try {
         await setZoom(1.25);
+        await waitForZoom(1.25);
         await more();
         await exit();
-      } finally { await setZoom(1); }
+      } finally {
+        await setZoom(1);
+        await waitForZoom(1);
+      }
       console.log("PASS U01 150% DPI, CSS zoom, tab zoom and cancelled focus use the actual closed-root click target");
       const other = await page.context().newPage();
       try {
@@ -1519,6 +1526,289 @@ async function exerciseHoverBar(fixture) {
     });
 }
 
+async function exercisePlayerSelection(fixture) {
+  const video = '<video width=640 height=360></video>';
+  for (const [route, primary] of [
+    ["www.youtube.com/watch?v=A", '<ytd-watch-flexy video-id=A><article id=movie_player>' + video + '</article></ytd-watch-flexy>'],
+    ["www.twitch.tv/videos/123", '<article class=video-player data-video-id=123>' + video + '</article>'],
+    ["chzzk.naver.com/video/123", '<article class="pzp-pc pzp-pc--vod">' +
+      video.replace("<video", "<video class=webplayer-internal-video") + '</article>'],
+    ["play.sooplive.com/channel/123", '<article id=player>' + video.replace("<video", "<video id=video") + '</article>']
+  ]) {
+    await fixture(route, primary + '<aside><video id=preview data-video-id=other width=160 height=90 controls muted></video></aside>',
+      async ({page, player}) => {
+        await page.evaluate(async () => {
+          const canvas = document.createElement("canvas"), preview = document.querySelector("#preview");
+          const context = canvas.getContext("2d");
+          preview.srcObject = canvas.captureStream(15);
+          context.fillRect(0, 0, 40, 40);
+          await preview.play();
+        });
+        assert.ok((await player("open")).ok);
+        assert.equal(await page.locator("article:popover-open").count(), 1, route);
+        assert.ok((await player("reselect")).selected);
+        assert.equal(await page.locator("#preview:popover-open").count(), 1, route);
+        await player("stop");
+        await page.locator("article").evaluate(el => { el.style.opacity = "0"; });
+        assert.ok((await player("open")).ok);
+        assert.equal(await page.locator("#preview:popover-open").count(), 1, route);
+      });
+  }
+  console.log("PASS PL-01 four route IDs beat playing previews on open and respect visibility and manual cycling");
+
+  await fixture("custom.example/app#/watch/1", '<article class=video-js data-video-id=1>' + video + '</article>',
+    async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      await evaluate(`globalThis.scans=0;const query=Document.prototype.querySelectorAll;
+        Document.prototype.querySelectorAll=function(s){if(s==="*")scans++;return query.call(this,s)};0`);
+      for (const [hash, id] of [["#/watch/2", 2], ["#!/watch/3", 3]]) {
+        await page.evaluate(({hash, id}) => {
+          history.pushState({}, "", hash);
+          const next = document.createElement("article");
+          next.className = "video-js";
+          next.dataset.videoId = id;
+          next.innerHTML = "<video></video>";
+          document.querySelector("article").replaceWith(next);
+        }, {hash, id});
+        await page.locator("article:popover-open").waitFor();
+        const before = await evaluate("scans");
+        await page.evaluate(hash => history.replaceState({}, "", hash + "?t=30&utm_source=player"), hash);
+        // A site width repair runs through the same coalesced refresh.
+        await page.locator("video").evaluate(el => { el.style.width = "42px"; });
+        await page.waitForFunction(() => document.querySelector("video").style.width === "100%");
+        assert.equal(await evaluate("scans"), before);
+      }
+    });
+  console.log("PASS PL-11 hash router replacements select the new video and ignore time-only changes");
+
+  await fixture("custom.example/playlist", "", async ({page, player}) => {
+    await page.route("https://www.youtube-nocookie.com/**", route =>
+      route.fulfill({contentType: "text/html", body: "<main></main>"}));
+    for (const [src, accepted] of [["/embed/?list=PL123", true], ["/embed?playlist=A,B", true],
+      ["/embed/?v=abc", true], ["/embed/", false], ["/embed/?list=%20", false], ["/other/?v=abc", false]]) {
+      await page.evaluate(src => {
+        const frame = document.createElement("iframe");
+        frame.src = "https://www.youtube-nocookie.com" + src;
+        document.body.replaceChildren(frame);
+      }, src);
+      assert.equal((await player("open")).ok, accepted, src);
+      assert.equal(await page.locator("iframe:popover-open").count(), Number(accepted));
+      await player("stop");
+    }
+  });
+  console.log("PASS PL-12 custom YouTube query embeds enforce host, path and nonempty player parameters");
+
+  await fixture("custom.example/caption", '<article><video></video><button class=btn>Fullscreen</button></article>',
+    async ({page, player, evaluate}) => {
+      await evaluate("globalThis.actions=[];chrome.runtime.sendMessage=async m=>{actions.push(m.action);return {ok:true}};0");
+      const button = page.locator("button");
+      await button.evaluate(el => { el.onclick = () => { el.dataset.native = "yes"; }; });
+      await button.click();
+      assert.equal(await button.getAttribute("data-native"), "yes");
+      assert.ok((await player("open")).ok);
+      await button.click();
+      assert.deepEqual(await evaluate("actions"), ["restore"]);
+      await player("stop");
+      await button.evaluate(el => el.setAttribute("aria-label", "Fullscreen chat preferences"));
+      assert.equal((await player("open")).ok, false);
+      await button.evaluate(el => { el.removeAttribute("aria-label"); el.innerHTML = "<span>Fullscreen</span>"; });
+      assert.equal((await player("open")).ok, false);
+    });
+  console.log("PASS PL-13 styled leaf fullscreen captions identify the player without accepting conflicts or icons");
+}
+
+async function exercisePlayerLayers(fixture) {
+  const css = '<style>body{margin:0}article{width:480px;height:270px;position:relative}' +
+    'video{display:block;width:100%;height:230px}.controls{height:40px}.off{display:none}button{height:36px}</style>';
+  await fixture("custom.example/hidden-bar", css + '<article class=video-js><video></video>' +
+    '<div class=controls hidden><button>Play</button><button>Mute</button></div></article>',
+    async ({page, player}) => {
+      await page.setViewportSize({width:800, height:460});
+      assert.ok((await player("open")).ok);
+      const bar = page.locator(".controls");
+      const height = expected => page.waitForFunction(h => document.querySelector("video").clientHeight === h, expected);
+      await height(460);
+      await bar.evaluate(el => { el.hidden = false; });
+      await height(420);
+      assert.ok(await bar.evaluate(el => Array.from(el.children).every(button => {
+        const r = button.getBoundingClientRect();
+        return r.top === 420 && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === button;
+      })));
+      await bar.evaluate(el => el.classList.add("off"));
+      await height(460);
+      await bar.evaluate(el => el.classList.remove("off"));
+      await height(420);
+      await bar.evaluate(el => { el.style.position = "absolute"; });
+      await height(460);
+    });
+  console.log("PASS PL-02 revealing an existing bar reserves its row and hides or overlays release it");
+
+  const menu = '<section id=owner style="position:absolute;top:30px;left:20px">' +
+    '<div id=quality role=menu hidden style="position:fixed;top:120px;left:70px;width:120px;height:100px">' +
+    '<button id=hd onclick="if(event.isTrusted)this.dataset.hit=1">1080p</button></div></section>';
+  const settings = '<button id=gear aria-label=Settings aria-haspopup=menu aria-expanded=false aria-controls=quality>Settings</button>';
+  const spare = '<button id=small hidden aria-controls=quality aria-expanded=false>Compact</button>';
+  for (const mode of ["shared", "reverse", "absolute", "hover"]) {
+    const buttons = mode === "shared" ? settings + spare : mode === "reverse" ? spare + settings :
+      mode === "hover" ? settings.replace(" aria-controls=quality", "") : settings;
+    const html = css + '<article class=video-js><video></video><div class=controls>' + buttons + '</div></article>' +
+      (mode === "absolute" ? menu.replace("position:fixed", "position:absolute") : menu);
+    await fixture("custom.example/quality-" + mode, html, async ({page, player, evaluate}) => {
+      const popup = page.locator("#quality"), gear = page.locator("#gear");
+      const raw = await popup.getAttribute("style");
+      await evaluate("globalThis.actions=[];chrome.runtime.sendMessage=async m=>{actions.push(m.action);return {ok:true}};0");
+      await gear.evaluate((el, hover) => {
+        el.addEventListener(hover ? "pointerenter" : "click", e => {
+          if (!e.isTrusted) return;
+          if (hover) el.setAttribute("aria-controls", "quality");
+          el.setAttribute("aria-expanded", "true");
+          document.querySelector("#quality").hidden = false;
+        });
+      }, mode === "hover");
+      assert.ok((await player("open")).ok);
+      if (mode === "hover") await gear.hover();
+      else await gear.click();
+      await page.locator("#quality:popover-open").waitFor();
+      const {x,y} = await popup.boundingBox();
+      assert.deepEqual([x,y], mode === "absolute" ? [90,150] : [70,120]);
+      await page.mouse.click(x + 15, y + 15);
+      assert.equal(await page.locator("#hd").getAttribute("data-hit"), "1");
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await evaluate("actions"), []);
+      await popup.evaluate(el => { el.hidden = true; });
+      await page.waitForFunction(() => document.querySelector("#owner").style.contentVisibility === "hidden");
+      assert.equal(await popup.getAttribute("style"), raw);
+      if (mode === "absolute") {
+        // A non-promotable external role covered by the video must yield Esc.
+        await popup.evaluate(el => { el.style.position = "relative"; el.hidden = false; });
+        await page.keyboard.press("Escape");
+        assert.deepEqual(await evaluate("actions"), ["restore"]);
+      }
+    });
+  }
+  console.log("PASS PL-03 an expanded menu trigger wins over a hidden duplicate in either DOM order");
+  console.log("PASS PL-04 absolute menus retain positioned coordinates and covered roles yield Escape");
+  console.log("PASS PL-05 a trusted hover adding aria-controls revives a pre-existing suspended portal");
+
+  await fixture("custom.example/side-rail", css + '<article class=video-js>' +
+    '<video style="position:absolute;inset:0 0 0 60px;width:calc(100% - 60px);height:100%"></video>' +
+    '<div class=controls style="position:absolute;left:0;top:0;width:60px"><button>Play</button></div></article>',
+    async ({page, player}) => {
+      await page.setViewportSize({width:800,height:460});
+      const video = page.locator("video"), original = await video.getAttribute("style");
+      assert.ok((await player("open")).ok);
+      assert.deepEqual(await video.boundingBox(), {x:60,y:0,width:740,height:460});
+      assert.equal(await video.evaluate(el => el.style.getPropertyPriority("width")), "important");
+      await player("stop");
+      assert.equal(await video.getAttribute("style"), original);
+    });
+  console.log("PASS PL-08 horizontal absolute insets reserve a side rail without clipping the video");
+
+  await fixture("custom.example/resized-shadow-copy", css +
+    '<style id=rail>video{position:absolute;inset:0 0 0 60px}.controls{position:absolute;left:0;top:0}</style>' +
+    '<article class=video-js><video style="width: 322px"></video><div class=controls><button>Play</button></div></article>',
+    async ({page, player}) => {
+      assert.ok((await player("open")).ok);
+      await page.evaluate(() => {
+        const video = document.querySelector("video");
+        window.copy = video.cloneNode(true);
+        const rail = document.querySelector("#rail");
+        rail.textContent = rail.textContent.replace("60px", "120px");
+      });
+      await page.waitForFunction(() => document.querySelector("video").style.width === "calc(100% - 120px)");
+      const state = () => page.evaluate(() => [copy.style.width, copy.style.getPropertyPriority("width"),
+        copy.getAttributeNames().some(k => k.startsWith("data-broadcast-layout-")), copy.style.color]);
+      assert.deepEqual(await state(), ["calc(100% - 60px)", "important", true, ""]);
+      await page.evaluate(() => {
+        copy.style.color = "red";
+        const host = document.body.appendChild(document.createElement("section"));
+        host.attachShadow({mode:"open"}).append(copy);
+      });
+      const restored = ["322px", "", false, "red"];
+      assert.deepEqual(await state(), restored);
+      await player("stop");
+      assert.deepEqual(await state(), restored);
+    });
+  console.log("PASS PL-10 a shadow clone restores its own width after the original side rail changes");
+
+  await fixture("custom.example/delayed-shadow-copy", '<article class=video-js style="margin: 7px">' +
+    '<video style="width: 322px"></video></article>', async ({page, player, evaluate}) => {
+    assert.ok((await player("open")).ok);
+    await page.evaluate(() => { window.copy = document.querySelector("article").cloneNode(true); });
+    await player("reselect");
+    // Advance the isolated world's clock beyond the released snapshot TTL.
+    await evaluate("const now=performance.now.bind(performance);performance.now=()=>now()+3000;0");
+    await player("reselect");
+    await page.evaluate(() => {
+      const host = document.body.appendChild(document.createElement("section"));
+      copy.style.color = "red";
+      host.attachShadow({mode:"open"}).append(copy);
+    });
+    const state = () => page.evaluate(() => [copy.style.margin, copy.style.color, copy.style.position,
+      copy.hasAttribute("popover"), copy.querySelector("video").style.width,
+      [copy, copy.querySelector("video")].some(el => el.getAttributeNames().some(k => k.startsWith("data-broadcast-layout-")))]);
+    const restored = ["7px", "red", "", false, "322px", false];
+    assert.deepEqual(await state(), restored);
+    await player("stop");
+    assert.deepEqual(await state(), restored);
+  });
+  console.log("PASS PL-10 a stamped clone inserted into a new shadow after cache expiry restores before stop");
+}
+
+async function exercisePlayerZoom(fixture) {
+  const movie = '<article class=video-js><video width=400 height=225></video></article>';
+  await fixture("custom.example/zoom-picker", movie, async ({page, player, evaluate}) => {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {width:441, height:260, deviceScaleFactor:1.5, mobile:false});
+    await page.evaluate(() => { document.body.style.zoom = "1.5"; });
+    assert.ok((await player("open", {borderless:true})).ok);
+    await evaluate(`globalThis.ui=chrome.dom.openOrClosedShadowRoot(document.querySelector("body>div[popover]"));
+      globalThis.point = selector => {
+        const r=ui.querySelector(selector).getBoundingClientRect();
+        return [r.x+r.width/2,r.y+r.height/2];
+      };
+      globalThis.messages=[];
+      chrome.runtime.sendMessage=async msg=>{
+        messages.push(msg);
+        return {ok:true,borderless:true,cols:2,targets:[
+          {kind:"self",position:"1",title:"One"},{kind:"window",position:"2",title:"Two",tabId:2},
+          {kind:"empty",position:"3",slot:2},{kind:"window",position:"4",title:"Four",tabId:4}],
+          otherTargets:Array.from({length:5},(_,i)=>({kind:"window",title:"Remote "+i,tabId:95+i}))};
+      };0`);
+    await page.mouse.move(20, 4);
+    for (const action of ["more", "swapCell"]) {
+      await page.mouse.click(...await evaluate('point("[data-action=' + action + ']")'));
+    }
+    const [x,y] = await evaluate(`(() => {
+      const picker=ui.getElementById("swap-picker");
+      picker.scrollTop=picker.scrollHeight;
+      return point("#swap-picker > button:last-child");
+    })()`);
+    assert.ok(x > 0 && x < 441 && y > 0 && y < 260, "remote target inside zoomed viewport");
+    await page.mouse.click(x,y);
+    assert.deepEqual(await evaluate("messages"), [{action:"swapTargets"},
+      {action:"swapCell",targetTabId:99,expectedBorderless:true}]);
+    await cdp.detach();
+  });
+  console.log("PASS PL-06 the last remote picker target scrolls into view and receives a trusted click at 150% CSS zoom and DPI");
+
+  for (const zoom of [1.5, 0.75]) {
+    await fixture("custom.example/promoted-frame-" + zoom,
+      '<iframe style="zoom:' + zoom + '" srcdoc="<video controls></video>"></iframe>',
+      async ({page, player}) => {
+        await page.setViewportSize({width:800,height:460});
+        assert.ok((await player("open")).ok);
+        assert.equal(await page.locator("iframe:popover-open").count(), 1);
+        for (const y of [47, 70]) {
+          await page.mouse.move(30, 350);
+          await page.mouse.move(30, y);
+          assert.equal(await page.locator("body>div[popover]:popover-open").count(), Number(y <= 48), zoom + " at " + y);
+        }
+      });
+  }
+  console.log("PASS PL-07 promoted frames use the outer hover band at 75% and 150% CSS zoom");
+}
+
 async function exercisePlayerTools(context, worker, extensionId) {
   const base = '<main><article class="video-js"><video width="420" height="240"></video>' +
     '<button id="play">Play</button></article></main><aside>chat</aside>';
@@ -1552,6 +1842,9 @@ async function exercisePlayerTools(context, worker, extensionId) {
       await page.close();
     }
   }
+  await exercisePlayerSelection(fixture);
+  await exercisePlayerLayers(fixture);
+  await exercisePlayerZoom(fixture);
   await exerciseControlSurfaces(fixture);
   await exerciseAdaptiveLayout(fixture);
   await exerciseControlUpdates(fixture);
@@ -2448,6 +2741,13 @@ async function audioCandidate({page, toggle}) {
   console.log("PASS D-EXT-09 a playing audio-only stream ranks below paused video");
 }
 async function pendingChat({page, id, worker, toggle}) {
+  await page.locator("aside").evaluate(el => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<video width=60 height=30 muted controls></video>";
+    el.append(frame);
+  });
+  const framedClip = page.frameLocator("aside iframe").locator("video[controls]");
+  await framedClip.waitFor();
   await worker.evaluate(tabId => chrome.scripting.executeScript({target: {tabId}, func: () => {
     const query = Document.prototype.querySelectorAll, observe = MutationObserver.prototype.observe;
     globalThis.audit = {scans: 0};
@@ -2471,11 +2771,41 @@ async function pendingChat({page, id, worker, toggle}) {
   const before = await read();
   assert.equal(before.broad, true);
   assert.equal(await chatVisibility(), "");
+  await page.locator("aside").evaluate(el => {
+    el.insertAdjacentHTML("beforeend", '<video width=60 height=30 muted></video>');
+  });
   for (const name of ["data-content-id", "data-video-id", "video-id", "is-active"]) {
     await page.locator("aside span").evaluate((el, name) => el.setAttribute(name, "chat"), name);
+    await page.locator("aside video").evaluate((el, name) => el.setAttribute(name, "emote"), name);
     await page.waitForTimeout(160);
   }
   assert.equal((await read()).scans, before.scans);
+  console.log("PASS PL-09 non-player chat video identity changes during navigation trigger zero full scans");
+  await page.locator("aside").evaluate(el => {
+    el.insertAdjacentHTML("beforeend", '<video width=60 height=30 muted controls></video>');
+  });
+  const clip = page.locator("aside video[controls]");
+  await clip.evaluate(el => {
+    el.controls = false;
+    el.controls = true;
+    el.dispatchEvent(new Event("loadedmetadata"));
+  });
+  await page.waitForTimeout(160);
+  assert.deepEqual(await read(), before);
+  for (const name of ["data-content-id", "data-video-id", "video-id"]) {
+    await clip.evaluate((el, name) => el.setAttribute(name, "emote"), name);
+    await page.waitForTimeout(160);
+  }
+  assert.equal(await page.locator("#movie_player:popover-open").count(), 1);
+  assert.deepEqual(await read(), before);
+  console.log("PASS PL-09 native controls on a chat video trigger zero full scans during watch navigation");
+  for (const name of ["data-content-id", "data-video-id", "video-id"]) {
+    await framedClip.evaluate((el, name) => el.setAttribute(name, "emote"), name);
+    await page.waitForTimeout(180);
+  }
+  assert.equal(await page.locator("#movie_player:popover-open").count(), 1);
+  assert.deepEqual(await read(), before);
+  console.log("PASS PL-09 same-origin chat iframe video identity changes trigger zero full scans during watch navigation");
   await page.waitForTimeout(7500);
   assert.deepEqual(await read(), {scans: before.scans, broad: false});
   assert.equal(await chatVisibility(), "hidden");

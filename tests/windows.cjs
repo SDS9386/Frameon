@@ -62,8 +62,8 @@ async function exercisePermissions() {
         }
       }
     };
-    const worker = vm.runInNewContext(read("background.js") + "\n({manageSite, inject, rollbackGrant, applyBounds})",
-      {chrome, importScripts() {}, URL, btoa});
+    const worker = vm.runInNewContext(read("background.js") + "\n({manageSite, inject, rollbackGrant, applyBounds, onGrantMessage})",
+      {chrome, importScripts() {}, URL, btoa, setTimeout, clearTimeout});
     if (scenario === "success") {
       let calls = 0;
       chrome.windows = {async update(id, bounds) {
@@ -89,7 +89,11 @@ async function exercisePermissions() {
       if (msg.action === "addSite" && scenario === "disconnect") throw new Error("port disconnected");
       return worker.manageSite(msg).catch(error => ({ok: false, message: error.message}));
     };
-    vm.runInNewContext(read("popup.js"), {chrome, document, URL, URLSearchParams, location: {search: ""}});
+    // These failures belong to a known writer, including a disconnected
+    // addSite call whose grantFailed is the first message to reach the queue.
+    vm.runInNewContext(read("popup.js"), {chrome, document, URL, URLSearchParams, location: {search: ""},
+      window: {addEventListener() {}}, crypto: require("node:crypto"),
+      BroadcastChannel: class { postMessage(data) { worker.onGrantMessage({data}); } }});
     await new Promise(resolve => setImmediate(resolve));
     const button = nodes.get("#site");
     assert.equal(button.disabled, false);
@@ -415,6 +419,65 @@ async function exerciseRaces(worker, context, id, page) {
     assert.deepEqual(outcome, [true, 0, -1, false], phase);
   }
   console.log("PASS external moves after the first restore move or group join keep the chosen window and index");
+
+  const priorDrag = await worker.evaluate(async id => {
+    const {windowId, index} = await chrome.tabs.get(id);
+    const other = await chrome.windows.create({type: "normal", url: ["about:blank", "about:blank"]});
+    const move = chrome.tabs.move;
+    try {
+      await enqueue(() => perform("toggle", id));
+      chrome.tabs.move = async (...args) => {
+        chrome.tabs.move = move;
+        await move(id, {windowId: other.id, index: 1});
+        return move(...args);
+      };
+      await enqueue(() => perform("restore", id));
+      const tab = await chrome.tabs.get(id);
+      return [tab.windowId === other.id, tab.index, tab.pinned, !!await record(id)];
+    } finally {
+      chrome.tabs.move = move;
+      await move(id, {windowId, index});
+      await chrome.windows.remove(other.id);
+    }
+  }, id);
+  assert.deepEqual(priorDrag, [true, 1, false, false]);
+  console.log("PASS X02 복구 이동이 처리되기 직전의 수동 이동도 사용자가 선택한 창과 인덱스를 유지한다");
+
+  for (const [dragIndex, concurrent] of [[-1], [0], [0, true], [1, true], [-1, true], [null]]) {
+    const reordered = await worker.evaluate(async ({id, dragIndex, concurrent}) => {
+      const {windowId, index} = await chrome.tabs.get(id);
+      const move = chrome.tabs.move;
+      try {
+        const pinned = await chrome.tabs.update(id, {pinned: true});
+        await enqueue(() => perform("toggle", id));
+        let expected = pinned;
+        if (dragIndex !== null) chrome.tabs.move = async (...args) => {
+          chrome.tabs.move = move;
+          // Submit both requests in one turn, without waiting even for the
+          // first result. At zero Chrome can omit onMoved entirely.
+          expected = move(id, {windowId, index: dragIndex});
+          if (!concurrent) await expected;
+          return move(...args);
+        };
+        await enqueue(() => perform("restore", id));
+        expected = await expected;
+        const actual = await chrome.tabs.get(id);
+        return [expected.index, expected.pinned, actual.windowId === windowId,
+          actual.index, actual.pinned, !!await record(id)];
+      } finally {
+        chrome.tabs.move = move;
+        await chrome.tabs.update(id, {pinned: false});
+        await move(id, {windowId, index});
+      }
+    }, {id, dragIndex, concurrent});
+    const [position, pinned] = reordered;
+    assert.ok(dragIndex === -1 ? position > 0 : position === (dragIndex ?? 0));
+    assert.equal(pinned, dragIndex === null);
+    assert.deepEqual(reordered, [position, pinned, true, position, pinned, false], "drag index " + dragIndex);
+  }
+  console.log("PASS X02 원래 창 끝으로 먼저 드래그한 탭은 같은 창 재정렬 후에도 위치와 고정 해제를 유지한다");
+  console.log("PASS X02 저장 위치 0으로 먼저 드래그하면 고정 해제를 유지하고 직접 복구할 때만 다시 고정한다");
+  console.log("PASS X02 수동 이동과 복귀를 연속 제출해도 위치 0과 중간 및 끝에서 고정 해제를 유지한다");
 
   const transfer = await worker.evaluate(async id => {
     const {windowId,index} = await chrome.tabs.get(id);
@@ -852,11 +915,29 @@ async function exerciseSites() {
     assert.equal(await switches.locator("#site-list").getByRole("switch").isChecked(), true);
     assert.equal(await switches.getByText("전용 최적화", {exact: true}).count(), 1);
     await fits(switches);
-    await flip(switches);
+    await worker.evaluate(id => {
+      globalThis.beforeDisable = chrome.tabs.sendMessage;
+      globalThis.disableAttempts = 0;
+      chrome.tabs.sendMessage = async (tabId, msg, ...args) => {
+        if (tabId === id && msg.action === "disableSite" && ++disableAttempts === 1) throw Error("message port closed");
+        return beforeDisable(tabId, msg, ...args);
+      };
+    }, youtube.id);
+    try {
+      await flip(switches);
+      assert.equal(await worker.evaluate(() => disableAttempts), 2);
+    } finally {
+      await worker.evaluate(() => {
+        chrome.tabs.sendMessage = beforeDisable;
+        delete globalThis.beforeDisable;
+        delete globalThis.disableAttempts;
+      });
+    }
     assert.deepEqual(await inspect(youtube.id), off);
     assert.deepEqual(await switches.evaluate(() => requests), []);
     assert.deepEqual((await state()).saved, [yt]);
     assert.deepEqual((await state()).grants, []);
+    console.log("PASS X05 OFF 알림이 한 번 실패해도 플레이어와 권한을 정리하고 원래 탭을 복구한다");
     await checkToolbar(youtube.id, "이 사이트 켜기", 1);
     await confirmShortcut(youtube.id);
     await switches.locator('#site-list [role="switch"]:checked').waitFor();
@@ -919,10 +1000,154 @@ async function exerciseSites() {
     assert.deepEqual((await state()).grants, [chzzk]);
     await worker.evaluate(id => enqueue(() => perform("toggle", id)), ch.id);
     assert.deepEqual(await inspect(ch.id), ["popup", true, ["chzzk"], chzzk]);
+    const resumePopup = mode => worker.evaluate(async ({id, origin, mode}) => {
+      const {get, query, sendMessage} = chrome.tabs;
+      const saved = await record(id);
+      const original = await player(id, "ready");
+      const retry = mode.startsWith("retry");
+      const explicit = mode.endsWith("manager") || mode === "add";
+      const revokeAt = mode.startsWith("revoke-") && mode.slice(7);
+      const stopped = [];
+      let secondRemoval;
+      const revokeAgain = async () => {
+        await chrome.storage.session.set({grants: []});
+        // The listener must run before this Chrome call resolves. Its queued
+        // work can only run after the caller releases the worker queue.
+        secondRemoval = onPermissionsRemoved({origins: [origin]});
+      };
+      let disabled = false, approved = false, starts = 0, failedLookup = false, write;
+      const approve = async () => {
+        approved = true;
+        if (mode === "abort") {
+          onGrantMessage({data: {type: "grantAbort", origin, token: crypto.randomUUID()}});
+          return;
+        }
+        const grant = {origin, token: crypto.randomUUID(), startedAt: Date.now(), expiresAt: Date.now() + 120000};
+        if (explicit) {
+          await chrome.storage.session.set({[grantKey(grant.token)]: grant});
+          onGrantMessage({data: {...grant, type: "grantStart"}});
+        }
+        await chrome.storage.session.set({grants: [origin]});
+        onPermissionsAdded({origins: [origin]});
+        if (revokeAt === "return") await revokeAgain();
+        if (explicit) {
+          const request = mode === "add" ? {action: "addSite", tabId: id} :
+            {action: "setSiteEnabled", fromManage: true, enabled: true};
+          write = enqueue(() => manageSite({...request, origin, grantToken: grant.token,
+            grantStartedAt: grant.startedAt, newlyGranted: true}))
+            .finally(() => onGrantMessage({data: {...grant, type: "grantEnd", approved: true}}));
+        }
+      };
+      try {
+        chrome.tabs.get = async target => {
+          if (retry && target === id && disabled && !failedLookup) {
+            failedLookup = true;
+            throw Error("temporary tabs.get failure after disableSite");
+          }
+          return get(target);
+        };
+        chrome.tabs.sendMessage = async (target, message, options) => {
+          const reply = await sendMessage(target, message, options);
+          if (target === id && message.action === "disableSite" && reply?.disabled) {
+            disabled = true;
+            stopped.push(message.instance);
+          }
+          if (target === id && message.method === "start") starts++;
+          if (target === id && approved && revokeAt && !secondRemoval && message.method === revokeAt) {
+            await revokeAgain();
+          }
+          return reply;
+        };
+        chrome.tabs.query = async options => {
+          const result = query(options);
+          if (!retry && disabled && !approved && options.windowId === saved.origin) await approve();
+          return result;
+        };
+        await chrome.storage.session.set({grants: []});
+        await enqueue(async () => {
+          await reconcileRevocations();
+          if (retry) {
+            const journal = await chrome.storage.session.get(cleanupTabKey(id));
+            if (!failedLookup || !journal[cleanupTabKey(id)]?.disabled) throw Error("missing pending return");
+            // Reapprove before even a queued manager refresh can retry the move.
+            await approve();
+          }
+        });
+        if (explicit && !(await write)?.ok) throw Error("explicit reapproval failed");
+        await new Promise(resolve => setTimeout(resolve, 650));
+        await secondRemoval;
+        await pending;
+        const session = await chrome.storage.session.get([cleanupKey, cleanupTabKey(id)]);
+        if (Object.keys(session).length) throw Error("stale cleanup after reapproval");
+        if (revokeAt || mode === "abort") {
+          return [approved, !!secondRemoval, starts, stopped[0] === original.instance,
+            !!stopped[1] && stopped[1] !== original.instance, stopped.length,
+            (await chrome.tabs.get(id)).windowId === saved.origin, !!await record(id), activeTabsCache.has(id),
+            await siteRegistered(origin), !!await player(id, "ready").catch(() => null)];
+        }
+        const ready = await player(id, "ready");
+        return [disabled, approved, await siteRegistered(origin), (await record(id))?.created === saved.created,
+          (await chrome.tabs.get(id)).windowId === saved.popup, original.instance !== ready.instance,
+          (await perform("status", id)).active, starts, ready.active];
+      } finally {
+        Object.assign(chrome.tabs, {get, query, sendMessage});
+      }
+    }, {id: ch.id, origin: chzzk, mode});
+    for (const mode of ["automatic", "manager", "add", "retry", "retry-manager"]) {
+      assert.deepEqual(await resumePopup(mode), [true, true, true, true, true, true, true, 1, true], mode);
+    }
+    console.log("PASS X06 중지 후 복귀 대기 중 재승인하면 같은 팝업의 새 플레이어가 한 번 시작해 ready.active가 참이다");
+    console.log("PASS X06 관리 화면 켜기와 탭 등록으로 재승인해도 중지된 팝업이 한 번 시작해 ready.active가 참이다");
+    console.log("PASS X06 중지 후 탭 조회가 실패해도 미완료 복귀를 취소한 독립 및 명시적 재승인이 실제 플레이어를 다시 시작한다");
+    for (const mode of ["revoke-return", "revoke-ready", "revoke-start", "abort"]) {
+      const injected = mode === "revoke-ready" || mode === "revoke-start";
+      assert.deepEqual(await resumePopup(mode), [true, mode !== "abort", Number(mode === "revoke-start"), true,
+        injected, injected ? 2 : 1, true, false, false, false, false], mode);
+      assert.deepEqual(await inspect(ch.id), off, mode);
+      await setGrants([chzzk]);
+      await worker.evaluate(({id, origin}) => enqueue(async () => {
+        await manageSite({action: "setSiteEnabled", fromManage: true, enabled: true, origin});
+        await perform("toggle", id);
+      }), {id: ch.id, origin: chzzk});
+    }
+    console.log("PASS X06 복귀 조회 중 재승인 직후 다시 회수하면 원래 창으로 돌아가고 팝업과 활성 기록이 사라진다");
+    console.log("PASS X06 재주입 후 ready 또는 start 응답 직전 다시 회수하면 새 인스턴스까지 중지하고 복귀한다");
+    console.log("PASS X06 복귀 중 grantStart 없이 grantAbort만 도착하고 권한이 없으면 복귀를 완료한다");
     await setGrants([]);
-    await worker.evaluate(() => enqueue(removeRevokedSites));
+    const originalDocument = await ch.page.evaluate(() => performance.timeOrigin);
+    const cleanup = await worker.evaluate(async id => {
+      const {get, query, sendMessage} = chrome.tabs;
+      const hidden = tab => tab.id === id ? {...tab, url: undefined} : tab;
+      let failures = 0, deliveries = 0;
+      try {
+        chrome.tabs.get = async id => hidden(await get(id));
+        chrome.tabs.query = async options => {
+          if (!failures && !options.windowId) {
+            failures++;
+            throw Error("temporary tabs.query failure");
+          }
+          return (await query(options)).map(hidden);
+        };
+        chrome.tabs.sendMessage = async (tabId, msg, options) => {
+          const reply = await sendMessage(tabId, msg, options);
+          if (tabId === id && msg.action === "disableSite" && reply?.disabled) {
+            deliveries++;
+            throw Error("reply lost after listener removal");
+          }
+          return reply;
+        };
+        await enqueue(reconcileRevocations);
+        await enqueue(() => {});
+        return [failures, deliveries, !!await record(id), activeTabsCache.has(id)];
+      } finally {
+        Object.assign(chrome.tabs, {get, query, sendMessage});
+      }
+    }, ch.id);
+    assert.deepEqual(cleanup, [1, 1, false, false]);
     await switches.locator('#site-list [role="switch"]:not(:checked)').waitFor();
     assert.deepEqual(await inspect(ch.id), off);
+    assert.equal(await ch.page.evaluate(() => performance.timeOrigin), originalDocument);
+    console.log("PASS X05/X06 탭 조회 실패와 URL 비공개 문서의 disableSite 응답 유실 뒤에도 새로고침 없이 탭과 기록을 정리한다");
     assert.deepEqual((await state()).saved, [chzzk]);
     await setGrants([chzzk]);
     await worker.evaluate(origin => onPermissionsAdded({origins: [origin]}), chzzk);
@@ -954,7 +1179,9 @@ async function exerciseSites() {
           if (failure === "revoke" && data.origins.includes(oldOrigin)) throw new Error("revoke");
           return remove(data);
         };
-        try { await manageSite({action: "editSite", oldOrigin, newOrigin, newlyGranted: true, enabled: true, fromManage: true}); }
+        const grantToken = crypto.randomUUID();
+        onGrantMessage({data: {type: "grantStart", origin: newOrigin, token: grantToken}});
+        try { await manageSite({action: "editSite", oldOrigin, newOrigin, grantToken, newlyGranted: true, enabled: true, fromManage: true}); }
         catch (error) { return error.message; }
         finally { chrome.storage.local.set = set; chrome.permissions.remove = remove; }
       }), {failure, oldOrigin: custom, newOrigin: yt});
@@ -1937,6 +2164,10 @@ async function exerciseNative() {
               receive({id: msg.id, ok: false, message: "영역 변경 실패"});
               return;
             }
+            if (h.mode === "keepCover" && msg.type === "setCoverTaskbar") {
+              receive({id: msg.id, ok: false, active: true, count: 2, message: "기존 배치 유지"});
+              return;
+            }
             if (h.mode === "fail" && msg.type === "apply") {
               receive({id: msg.id, ok: false, message: "배치 실패"});
               return;
@@ -2385,6 +2616,20 @@ async function exerciseNative() {
     console.log("PASS stale toolbar actions refresh instead of reversing intent and preserve disconnection errors");
 
     await shortcut();
+    await mode("keepCover");
+    await cover.check();
+    await manager.locator("#helper-status").filter({hasText: "기존 배치 유지"}).waitFor();
+    const sessionLabel = manager.locator("#helper-session");
+    assert.equal(await sessionLabel.textContent(), "프레임리스 적용 중 · 2개");
+    await mode("normal");
+    await cover.uncheck();
+    await worker.evaluate(async () => {
+      await nativePending;
+      helper.receive({event: "state", active: true, count: 1, pendingRestore: 1, message: "일부 창 제외"});
+    });
+    await manager.locator("#helper-status").filter({hasText: "일부 창 제외"}).waitFor();
+    assert.equal(await sessionLabel.textContent(), "프레임리스 적용 중 · 1개 · 복원 대기 1개");
+    console.log("PASS X13 관리 화면은 설정 변경 실패와 일부 창 탈락 후에도 생존 창과 대기 수를 표시한다");
     await mode("rejectCover");
     await cover.check();
     await manager.locator("#helper-status").filter({hasText: "분할 설정을 적용하지 못했습니다"}).waitFor();
@@ -2494,7 +2739,7 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
       async unregisterContentScripts({ids}) { for (const id of ids) scripts.delete(id); }
     }
   };
-  beforeStartup?.({chrome, tab, win, local, events, origin});
+  beforeStartup?.({chrome, tab, win, local, events, origin, grants, scripts});
   const notices = [];
   class BroadcastChannel {
     constructor(name) { this.name = name; }
@@ -2748,10 +2993,10 @@ async function nativeStateChanges({chrome, api, tab, events, advance, notices}) 
   const message = "작업 표시줄 영역을 변경할 수 없습니다.";
   await changeCover(false, {ok: false, active: true, count: 2, message});
   assert.deepEqual(snapshot(), original);
-  assert.deepEqual(notices.splice(0), [{type: "coverError", incognito: false, message}]);
+  assert.deepEqual(notices.splice(0), [{type: "coverError", incognito: false, message, active: true, count: 2, pendingRestore: 0}]);
   await changeCover(true, {ok: false, active: false, count: 0, message});
   assert.deepEqual(snapshot(), [false, false, 0, [], 1]);
-  assert.deepEqual(notices.splice(0), [{type: "coverError", incognito: false, message}]);
+  assert.deepEqual(notices.splice(0), [{type: "coverError", incognito: false, message, active: false, count: 0, pendingRestore: 0}]);
   console.log("PASS E-3 coverError preserves a live session and releases an inactive one");
 
   await tile();
@@ -2761,7 +3006,7 @@ async function nativeStateChanges({chrome, api, tab, events, advance, notices}) 
   await api.wait();
   assert.deepEqual(calls.slice(-2), tokens.map(fromToken => ({type: "slots", fromToken})));
   assert.deepEqual(snapshot(), [true, true, 1, [[3, tokens[1]]], 1]);
-  assert.deepEqual(notices.splice(0), [{type: "hostError", incognito: false, message: partial}]);
+  assert.deepEqual(notices.splice(0), [{type: "hostError", incognito: false, message: partial, active: true, count: 1, pendingRestore: 1}]);
   await assert.rejects(api.perform("swapTargets", tab.id), /분할을 다시 적용/);
   const other = await new Promise(resolve => events.receive({action: "helperStatus"},
     {tab: {incognito: true}, frameId: 0, url: chrome.runtime.getURL("popup.html")}, resolve));
@@ -2771,7 +3016,7 @@ async function nativeStateChanges({chrome, api, tab, events, advance, notices}) 
   receive({event: "state", active: false, count: 0, pendingRestore: 1, message: failure});
   await advance(2499);
   assert.deepEqual(snapshot(), [false, true, 0, [], 1]);
-  assert.deepEqual(notices.splice(0), [{type: "hostError", incognito: false, message: failure}]);
+  assert.deepEqual(notices.splice(0), [{type: "hostError", incognito: false, message: failure, active: false, count: 0, pendingRestore: 1}]);
   receive({event: "state", active: false, count: 0, pendingRestore: 0});
   assert.deepEqual(snapshot(), [false, false, 0, [], 2]);
   console.log("PASS E-2 count-only state retains the surviving token and isolates failure and restore diagnostics");
@@ -3318,7 +3563,594 @@ async function exerciseRetiredAudio() {
   console.log("PASS regular and incognito restart, resume, replacement, drag and removal leave mute state untouched");
 }
 
+async function exerciseDelayedRestore() {
+  await withWorkerFixture(async ({api, chrome, tab, advance}) => {
+    let receive, closed = 0;
+    chrome.runtime.connectNative = () => ({
+      onMessage: {addListener(fn) { receive = fn; }}, onDisconnect: {addListener() {}},
+      postMessage({id, type}) {
+        assert.equal(type, "recover");
+        receive({id, ok: true, active: false, count: 0, recovered: 0, remaining: 3, pendingRestore: 1});
+      },
+      disconnect() { closed++; }
+    });
+    for (const finish of ["event", "timeout"]) {
+      const result = await api.perform("recoverWindows", tab.id);
+      assert.deepEqual([result.remaining, result.pendingRestore], [3, 1]);
+      assert.equal((await api.perform("status", tab.id)).pendingRestore, 1);
+      await advance(2499);
+      assert.ok(api.draining() && api.connected());
+      if (finish === "event") receive({event: "state", active: false, count: 0, pendingRestore: 0});
+      else await advance(2500);
+      assert.ok(!api.draining() && !api.connected());
+    }
+    assert.equal(closed, 2);
+  });
+  console.log("PASS X08 미복구 창 정리에서 시작된 호스트 재시도는 완료 이벤트 또는 단일 기한까지 포트를 유지한다");
+
+  for (const scenario of ["restored", "moved", "queued"]) {
+    const manual = scenario === "moved";
+    await withWorkerFixture(async ({chrome, api, tab, win, local}) => {
+      const saved = local["window-tab-7"];
+      const original = {...win};
+      let receive;
+      chrome.runtime.connectNative = () => ({
+        onMessage: {addListener(fn) { receive = fn; }}, onDisconnect: {addListener() {}}, disconnect() {},
+        postMessage({id, type}) {
+          if (type === "apply") {
+            Object.assign(win, {left: 0, top: 0, width: 1920, height: 1080});
+            receive({id, ok: false, count: 0, pendingRestore: 1, message: "복원 미완료"});
+          } else receive({id, ok: true, active: false, count: 0, pendingRestore: 0});
+        }
+      });
+      await assert.rejects(api.perform("tile", tab.id), /복원 미완료/);
+      assert.equal(win.state, "normal");
+      let next;
+      if (scenario === "queued") {
+        chrome.scripting.executeScript = async () => [{result: {left: 0, top: 0, width: 1920, height: 1080}}];
+        next = api.enqueue(() => api.perform("tile", tab.id, undefined, undefined, undefined, false, undefined, "grid"));
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      Object.assign(win, original, {state: "normal", left: original.left + Number(manual)});
+      receive({event: "state", active: false, count: 0, pendingRestore: 0});
+      if (next) {
+        assert.equal((await next).canUndoLayout, true);
+        await api.enqueue(() => api.perform("undoLayout", tab.id));
+      }
+      await api.wait();
+      assert.equal(win.state, manual ? "normal" : "fullscreen");
+      assert.equal(local["window-tab-7"].preFullscreenState, manual ? undefined : saved.preFullscreenState);
+      if (!manual) {
+        await api.perform("toggleFullscreen", tab.id);
+        assert.equal(win.state, "maximized");
+      }
+    }, {beforeStartup({win, local}) {
+      win.state = "fullscreen";
+      local["window-tab-7"].preFullscreenState = "maximized";
+    }});
+  }
+  console.log("PASS X09 적용 실패 후 늦게 복구된 창의 전체화면과 이전 최대화 상태를 되살리고 수동 이동은 유지한다");
+}
+
+async function exerciseWorkerRecovery() {
+  const request = (events, msg) => new Promise(resolve => events.receive(msg, {}, resolve));
+  const origin = "https://video.test/*", token = "cold-request", grantStartedAt = Date.now() - 100;
+  for (const scenario of ["normal", "no-intent", "no-token", "retry", "two-failures", "three-failures"]) {
+    const failures = scenario === "two-failures" ? 2 : scenario === "three-failures" ? 3 : 0;
+    const session = ["no-intent", "no-token"].includes(scenario) ? {} :
+      {["frameon-grant-" + token]: {origin, token, startedAt: grantStartedAt, expiresAt: Date.now() + 120000}};
+    const claim = {origin, grantToken: token, grantStartedAt, newlyGranted: true};
+    if (scenario === "no-token") delete claim.grantToken;
+    await withWorkerFixture(async ({api, tab, events, grants, scripts, removed, advance}) => {
+      grants.add(origin);
+      events.add({origins: [origin]});
+      tab.url = "https://elsewhere.test/moved";
+      const reply = await request(events, {action: "addSite", tabId: tab.id, ...claim});
+      assert.equal(reply.ok, false);
+      assert.match(reply.message, /주소가 바뀌/);
+      assert.deepEqual(removed, [], scenario);
+      // A lost reply leaves the popup waiting to send grantFailed. No
+      // grantEnd and no 500ms auto-registration before replacing the worker.
+      if (scenario === "retry") return;
+      api.onGrantMessage({data: {type: "grantEnd", origin, token, approved: true}});
+      await advance(500);
+      assert.deepEqual([removed, [...grants], scripts.size], [[], [origin], 1], scenario);
+      assert.ok(!Object.keys(session).some(key => key.startsWith("frameon-")));
+    }, {popup: false, session, beforeStartup({chrome, events, local}) {
+      local["saved-sites"] = [];
+      const get = chrome.storage.session.get;
+      let reads = 0;
+      chrome.storage.session.get = async keys => {
+        if (++reads === 1) events.revoke({origins: [origin]});
+        if (reads <= failures) throw Error("temporary session read failure");
+        return get(keys);
+      };
+    }});
+    if (scenario === "retry") {
+      assert.equal(session["frameon-invalidated-" + token]?.origin, origin);
+      assert.equal(session["frameon-grant-" + token], undefined);
+      await withWorkerFixture(async ({events, grants, scripts, removed, advance}) => {
+        grants.add(origin);
+        assert.equal((await request(events, {action: "grantFailed", ...claim})).ok, true);
+        await advance(500);
+        assert.deepEqual([removed, [...grants], scripts.size], [[], [origin], 1]);
+        assert.ok(!Object.keys(session).some(key => key.startsWith("frameon-")));
+      }, {popup: false, session});
+    }
+  }
+  console.log("PASS X01 세션을 읽는 동안 회수한 권한의 독립 재승인을 이전 요청의 실패가 취소하지 않는다");
+  console.log("PASS X01 콜드 시작 세션 조회가 연속 실패해도 독립 재승인을 회수하지 않고 등록한다");
+  console.log("PASS X01 grantStart와 세션 토큰이 모두 없어도 이전 요청이 독립 재승인을 회수하지 않는다");
+  console.log("PASS X01 응답 유실과 워커 재시작 뒤 같은 토큰의 grantFailed가 재승인을 보존한다");
+
+  for (const scenario of ["late", "early", "missed", "read-failed", "grantFailed", "restart", "fresh",
+    "restart-read-failed", "restart-offline", "restart-write-failed", "restart-marker-failed", "restart-fresh"]) {
+    const session = {}, token = "warm-request";
+    const restart = scenario.startsWith("restart");
+    const fresh = scenario.endsWith("fresh");
+    const intent = {origin, token, startedAt: Date.now() - 100, expiresAt: Date.now() + 120000};
+    const start = api => api.onGrantMessage({data: {type: "grantStart", ...intent}});
+    const finish = async ({api, chrome, events, tab, grants, scripts, removed, advance}) => {
+      if (fresh) {
+        // A click strictly after the removal may own its own grant.
+        await new Promise(resolve => setTimeout(resolve, 10));
+        intent.startedAt = Date.now();
+        await chrome.storage.session.set({["frameon-grant-" + token]: intent});
+      }
+      if (fresh || ["late", "read-failed", "grantFailed", "restart"].includes(scenario)) start(api);
+      grants.add(origin);
+      events.add({origins: [origin]});
+      tab.url = "https://elsewhere.test/moved";
+      const action = scenario === "grantFailed" ? "grantFailed" : "addSite";
+      const reply = await request(events, {action, tabId: tab.id, origin,
+        grantToken: token, grantStartedAt: intent.startedAt, newlyGranted: true});
+      assert.equal(reply.ok, action === "grantFailed");
+      if (!reply.ok) assert.match(reply.message, /주소가 바뀌/);
+      api.onGrantMessage({data: {type: "grantEnd", origin, token, approved: true}});
+      await advance(500);
+      assert.deepEqual([removed, [...grants], scripts.size], fresh ? [[origin], [], 0] : [[], [origin], 1], scenario);
+      assert.ok(!Object.keys(session).some(key => key.startsWith("frameon-")), scenario);
+    };
+    await withWorkerFixture(async fixture => {
+      const {api, chrome, events, grants} = fixture;
+      if (!fresh) await chrome.storage.session.set({["frameon-grant-" + token]: intent});
+      if (scenario === "early") start(api);
+      grants.add(origin);
+      events.add({origins: [origin]});
+      grants.delete(origin);
+      const read = chrome.storage.session.get;
+      let failures = 0;
+      if (["read-failed", "restart-read-failed", "restart-offline", "restart-write-failed", "restart-fresh"].includes(scenario)) {
+        chrome.storage.session.get = async () => {
+          if (scenario === "restart-read-failed") chrome.storage.session.get = read;
+          failures++;
+          throw Error("offline");
+        };
+        if (scenario === "restart-write-failed") {
+          const write = chrome.storage.session.set;
+          chrome.storage.session.set = async () => {
+            chrome.storage.session.set = write;
+            failures++;
+            throw Error("temporary cutoff write failure");
+          };
+        }
+      } else if (scenario === "restart-marker-failed") {
+        const write = chrome.storage.session.set;
+        chrome.storage.session.set = async items => {
+          if (!items["frameon-invalidated-" + token]) return write(items);
+          failures++;
+          throw Error("token marker unavailable");
+        };
+      }
+      await events.revoke({origins: scenario === "restart-offline" ? ["https://second.test/*", origin] : [origin]});
+      if (scenario === "restart-read-failed" || scenario === "restart-marker-failed") assert.equal(failures, 1);
+      if (scenario === "restart-write-failed") assert.equal(failures, 2);
+      chrome.storage.session.get = read;
+      if (!restart) await finish(fixture);
+    }, {popup: false, session});
+    if (restart) await withWorkerFixture(finish, {popup: false, session});
+  }
+  console.log("PASS X01 초기화 후 회수보다 늦은 grantStart와 grantFailed는 독립 재승인을 보존하고 새 요청만 롤백한다");
+  console.log("PASS X01 회수 중 세션 조회 실패와 워커 재시작이 겹쳐도 이전 요청이 독립 재승인을 회수하지 않는다");
+
+  for (const scenario of ["immediate", "queued", "reapproved"]) {
+    const reapproved = scenario === "reapproved";
+    await withWorkerFixture(async ({api, chrome, events, grants, scripts}) => {
+      await api.registerSite(origin);
+      const get = chrome.scripting.getRegisteredContentScripts;
+      let failures = scenario === "immediate" ? 1 : 2;
+      chrome.scripting.getRegisteredContentScripts = async () => {
+        if (--failures === 0) chrome.scripting.getRegisteredContentScripts = get;
+        throw Error("temporary script snapshot failure");
+      };
+      await events.revoke({origins: [origin]});
+      if (scenario === "immediate") assert.equal(scripts.size, 0);
+      if (reapproved) grants.add(origin);
+      const result = await request(events, {action: "siteStatus", fromManage: true});
+      assert.equal(result.sites[0].enabled, reapproved);
+      assert.equal(scripts.size, Number(reapproved));
+    }, {popup: false});
+  }
+  console.log("PASS X06 회수 처리 중 등록 목록 조회가 실패하면 다시 읽고 이후 재승인된 사이트는 유지한다");
+
+  await withWorkerFixture(async ({api, chrome, events, grants, scripts, removed, advance, tab, messages}) => {
+    await api.registerSite(origin);
+    chrome.tabs.query = async () => [{...tab}];
+    const unregister = chrome.scripting.unregisterContentScripts;
+    chrome.scripting.unregisterContentScripts = async options => {
+      grants.add(origin);
+      events.add({origins: [origin]});
+      return unregister(options);
+    };
+    await events.revoke({origins: [origin]});
+    await advance(500);
+    assert.deepEqual([[...grants], [...scripts.values()].map(s => s.matches[0]), removed], [[origin], [origin], []]);
+    assert.equal(messages.some(m => m.action === "disableSite"), false);
+  }, {popup: false});
+  console.log("PASS X06 등록 해제 대기 중 도착한 새 승인은 500ms 뒤 콘텐츠 스크립트를 등록한다");
+
+  for (const phase of ["query", "ready", "return", "navigation", "new-popup"]) {
+    await withWorkerFixture(async ({api, chrome, events, grants, scripts, removed, advance, tab, local}) => {
+      await api.registerSite(origin);
+      let deliveries = 0, moves = 0, active = true;
+      const starts = [];
+      const replaced = phase === "navigation" || phase === "new-popup";
+      const approve = stage => {
+        if ((replaced ? "return" : phase) !== stage || grants.has(origin)) return;
+        grants.add(origin);
+        events.add({origins: [origin]});
+      };
+      chrome.tabs.query = async ({windowId, url}) => {
+        if (url) return [{...tab}];
+        approve(windowId ? "return" : "query");
+        return windowId ? [] : [{...tab}, {...tab, id: 12, windowId: 1}];
+      };
+      chrome.scripting.executeScript = async () => [{documentId: "top", result: "https://video.test"}];
+      chrome.tabs.sendMessage = async (id, msg, target) => {
+        if (msg.method === "ready") {
+          approve("ready");
+          return {ok: true, active, customOrigin: origin, instance: deliveries ? "new" : "old"};
+        }
+        if (msg.action === "disableSite") {
+          if (id === tab.id || phase === "query") deliveries++;
+          if (id === tab.id) active = false;
+          return {disabled: true, origin};
+        }
+        if (msg.method === "start") {
+          starts.push(target.documentId);
+          active = true;
+          return {ok: true, active, customOrigin: origin};
+        }
+      };
+      chrome.windows.get = async id => ({id, type: id === 1 ? "normal" : "popup", incognito: false});
+      chrome.tabs.move = async (id, patch) => { moves++; Object.assign(tab, patch); return {...tab}; };
+      chrome.tabs.update = async () => ({...tab});
+      await events.revoke({origins: [origin]});
+      if (phase === "navigation") events.update(tab.id, {status: "loading"});
+      if (phase === "new-popup") local["window-tab-7"].created++;
+      await advance(500);
+      assert.deepEqual([deliveries, moves, tab.windowId, !!local["window-tab-7"], scripts.size, [...grants], removed],
+        [Number(phase === "return" || replaced), 0, 2, true, 1, [origin], []], phase);
+      assert.deepEqual([starts, active], [phase === "return" ? ["top"] : [], !replaced], phase);
+    });
+  }
+  console.log("PASS X06 tabs.query와 ready 또는 복귀 직전 재승인은 남은 중지와 탭 이동을 취소한다");
+  console.log("PASS X06 재승인 복구는 중지한 문서만 다시 시작하고 탐색 후 문서나 새 팝업에는 적용하지 않는다");
+
+  // Stop the worker on either side of the handoff. A persisted registration
+  // alone does not prove that the new player has been started.
+  for (const phase of ["return", "restart", "registered", "lost-reply", "query-failed", "revoke", "navigate"]) {
+    const entry = {tabId: 7, popup: 2, created: 1, origin, instance: "old", persisted: true, disabled: true};
+    const session = {"pending-site-tab-7": entry};
+    if (phase === "lost-reply") {
+      delete entry.disabled;
+      entry.wasActive = true;
+    }
+    if (phase === "return" || phase === "lost-reply") session["pending-site-cleanup"] = [origin];
+    else entry.restart = true;
+    let active = false, injected = false, starts = 0, moves = 0;
+    await withWorkerFixture(async ({api, tab, grants, events, advance, scripts, local}) => {
+      if (phase === "revoke") {
+        grants.delete(origin);
+        await events.revoke({origins: [origin]});
+      }
+      if (phase === "navigate") events.update(tab.id, {status: "loading"});
+      await advance(500);
+      const retained = phase !== "revoke", resumed = retained && phase !== "navigate";
+      assert.deepEqual([scripts.size, starts, active, moves, tab.windowId, [...api.active()], !!local["window-tab-7"]],
+        [Number(retained), Number(resumed), resumed, Number(!retained), retained ? 2 : 1, retained ? [7] : [], retained], phase);
+      assert.ok(!Object.keys(session).some(name => name.startsWith("pending-site-")), phase);
+    }, {session, beforeStartup({chrome, tab, grants, scripts}) {
+      grants.add(origin);
+      if (phase === "registered") {
+        const id = "site-" + Buffer.from(origin).toString("base64url");
+        scripts.set(id, {id, matches: [origin], js: ["platforms/custom.js", "player.js"]});
+      }
+      chrome.tabs.query = async ({windowId, url}) => {
+        if (phase === "query-failed" && url) throw Error("temporary lookup failure");
+        return windowId ? [] : [{...tab}];
+      };
+      chrome.scripting.executeScript = async ({files}) => {
+        if (files) injected = true;
+        return [{documentId: "top", result: "https://video.test"}];
+      };
+      chrome.tabs.sendMessage = async (id, msg, target) => {
+        if (!injected) throw Error("receiver removed");
+        if (msg.method === "start" && target.documentId === "top") { starts++; active = true; }
+        return {ok: true, active, customOrigin: origin, instance: "new"};
+      };
+      chrome.windows.get = async id => ({id, type: id === 1 ? "normal" : "popup", incognito: false});
+      chrome.tabs.move = async (id, patch) => { moves++; Object.assign(tab, patch); return {...tab}; };
+      chrome.tabs.update = async () => ({...tab});
+    }});
+  }
+  console.log("PASS X06 워커 재시작 뒤 미완료 복귀와 재시작을 인계하고 다시 회수되거나 탐색하면 시작하지 않는다");
+
+  for (const recovery of ["queue", "restart", "reapprove"]) {
+    const session = {};
+    let deliveries = 0;
+    const receiver = ({chrome, tab}) => {
+      chrome.tabs.query = async () => [{...tab}];
+      chrome.tabs.sendMessage = async (id, msg) => {
+        assert.equal(id, tab.id);
+        assert.deepEqual([msg.action, msg.origin], ["disableSite", origin]);
+        deliveries++;
+        return {disabled: true, origin};
+      };
+    };
+    await withWorkerFixture(async ({api, chrome, events, scripts, tab, grants}) => {
+      await api.registerSite(origin);
+      chrome.tabs.query = async () => { throw Error("tabs unavailable"); };
+      await events.revoke({origins: [origin]});
+      assert.equal(scripts.size, 0);
+      assert.deepEqual(session["pending-site-cleanup"], [origin]);
+      if (recovery === "restart") return;
+      receiver({chrome, tab});
+      if (recovery === "reapprove") {
+        grants.add(origin);
+        events.add({origins: [origin]});
+      }
+      await api.enqueue(() => {});
+    }, {session, popup: false});
+    if (recovery === "restart") await withWorkerFixture(async () => {}, {session, popup: false, beforeStartup: receiver});
+    assert.equal(deliveries, Number(recovery !== "reapprove"));
+    assert.equal(session["pending-site-cleanup"], undefined);
+  }
+  console.log("PASS X06 탭 조회가 계속 실패해도 다음 큐나 워커 재시작 후 미정리 주소만 처리하고 재승인은 보존한다");
+
+  for (const navigate of [false, true]) await withWorkerFixture(async ({api, chrome, events, grants, tab, local}) => {
+    const other = "https://second.test/*";
+    grants.add(other);
+    await api.registerSite(origin);
+    await api.registerSite(other);
+    delete tab.url;
+    let receiver = origin, deliveries = 0, moves = 0, lookups = 0;
+    const get = chrome.tabs.get;
+    chrome.tabs.get = async id => {
+      if (!receiver && !lookups++) throw Error("transient lookup failure after disable");
+      return get(id);
+    };
+    chrome.tabs.query = async ({windowId}) => windowId ? [] : [{...tab}];
+    chrome.tabs.sendMessage = async (id, msg) => {
+      if (!receiver) throw Error("receiver removed");
+      if (msg.method === "ready") return {ok: true, customOrigin: receiver, instance: "original", active: true};
+      if (msg.action !== "disableSite" || msg.instance !== "original" || receiver !== origin) {
+        throw Error("unexpected delivery");
+      }
+      deliveries++;
+      receiver = null;
+      if (navigate) {
+        events.update(id, {status: "loading"});
+        receiver = other;
+        tab.url = "https://second.test/next";
+        events.update(id, {status: "complete"});
+      }
+      throw Error("reply lost");
+    };
+    chrome.windows.get = async id => ({id, type: id === 1 ? "normal" : "popup", incognito: false});
+    chrome.tabs.move = async (id, patch) => { moves++; Object.assign(tab, patch); return {...tab}; };
+    chrome.tabs.update = async () => ({...tab});
+    await events.revoke({origins: [origin]});
+    await api.enqueue(() => {});
+    assert.deepEqual([deliveries, moves, tab.windowId, !!local["window-tab-7"]],
+      navigate ? [1, 0, 2, true] : [1, 1, 1, false]);
+  });
+  console.log("PASS X05 응답 유실 후 복구를 재시도하되 새 문서로 전환된 팝업은 이동하지 않는다");
+
+  for (const scenario of ["same", "retry-save", "navigate", "new-popup", "other-receiver", "new-instance"]) {
+    const session = {};
+    let receiver = true, moves = 0, deliveries = 0, failLookup = true;
+    const prepare = ({chrome, tab, local, events}) => {
+      const restarted = !receiver;
+      delete tab.url;
+      if (!restarted && scenario === "retry-save") {
+        const set = chrome.storage.session.set;
+        chrome.storage.session.set = async items => {
+          if (!items["pending-site-tab-7"]) return set(items);
+          chrome.storage.session.set = set;
+          throw Error("temporary session write failure");
+        };
+      }
+      if (!receiver && scenario === "new-popup") local["window-tab-7"].created++;
+      const get = chrome.tabs.get;
+      chrome.tabs.get = async id => {
+        if (!receiver && failLookup) {
+          failLookup = false;
+          throw Error("lost lookup");
+        }
+        return get(id);
+      };
+      chrome.tabs.query = async ({windowId}) => windowId ? [] : [{...tab}];
+      chrome.tabs.sendMessage = async (id, msg) => {
+        if (!receiver) {
+          if (restarted && ["other-receiver", "new-instance"].includes(scenario) && msg.method === "ready") {
+            return {ok: true, active: true, customOrigin: scenario === "new-instance" ? origin : "https://second.test/*", instance: "new"};
+          }
+          throw Error("receiver removed");
+        }
+        if (msg.action === "disableSite") {
+          deliveries++;
+          receiver = false;
+          throw Error("reply lost");
+        }
+        return {ok: true, customOrigin: origin, instance: "original", active: true};
+      };
+      chrome.windows.get = async id => ({id, type: id === 1 ? "normal" : "popup", incognito: false});
+      chrome.tabs.move = async (id, patch) => { moves++; Object.assign(tab, patch); return {...tab}; };
+      chrome.tabs.update = async () => ({...tab});
+      if (!receiver && scenario === "navigate") {
+        const read = chrome.storage.session.get;
+        chrome.storage.session.get = async keys => {
+          chrome.storage.session.get = read;
+          events.update(tab.id, {status: "loading"});
+          return read(keys);
+        };
+      }
+    };
+    await withWorkerFixture(async ({api, events, local}) => {
+      await api.registerSite(origin);
+      await events.revoke({origins: [origin]});
+      assert.deepEqual([deliveries, moves, failLookup, !!local["window-tab-7"]], [1, 0, false, true]);
+    }, {session, beforeStartup: prepare});
+    await withWorkerFixture(async ({api, local, tab}) => {
+      const same = scenario === "same" || scenario === "retry-save";
+      assert.deepEqual([deliveries, moves, tab.windowId, [...api.active()], !!local["window-tab-7"]],
+        [1, Number(same), same ? 1 : 2, same ? [] : [7], !same], scenario);
+      assert.ok(!Object.keys(session).some(key => key.startsWith("pending-site-")));
+    }, {session, beforeStartup: prepare});
+  }
+  console.log("PASS X05/X06 워커 재시작 후 수신기가 사라진 비공개 문서의 원래 팝업만 복귀한다");
+
+  // The worker persisted the intended recipient but died before dispatch.
+  // Reconciliation sees the live instance. Only the cleanup read is lost.
+  {
+    const session = {"pending-site-cleanup": [origin], "pending-site-tab-7": {
+      tabId: 7, popup: 2, created: 1, origin, instance: "original", persisted: true
+    }};
+    let active = true, reads = 0, moves = 0;
+    const deliveries = [];
+    await withWorkerFixture(async ({api, tab, local}) => {
+      assert.deepEqual([reads, deliveries, active, moves, tab.windowId, [...api.active()], !!local["window-tab-7"]],
+        [2, [["original", origin]], false, 1, 1, [], false]);
+      assert.ok(!Object.keys(session).some(key => key.startsWith("pending-site-")));
+    }, {session, beforeStartup({chrome, tab}) {
+      delete tab.url;
+      chrome.tabs.query = async ({windowId}) => windowId ? [] : [{...tab}];
+      chrome.tabs.sendMessage = async (id, msg) => {
+        if (msg.method === "ready" && ++reads === 2) throw Error("temporary ready failure");
+        if (msg.action === "disableSite") {
+          deliveries.push([msg.instance, msg.origin]);
+          if (msg.instance === "original" && msg.origin === origin) active = false;
+          return {disabled: !active, origin};
+        }
+        return {ok: true, customOrigin: origin, instance: "original", active};
+      };
+      chrome.windows.get = async id => ({id, type: id === 1 ? "normal" : "popup", incognito: false});
+      chrome.tabs.move = async (id, patch) => { moves++; Object.assign(tab, patch); return {...tab}; };
+      chrome.tabs.update = async () => ({...tab});
+    }});
+  }
+  console.log("PASS X05/X06 전송 전 재시작 뒤 정리용 ready가 실패해도 저장된 인스턴스를 중지하고 복귀한다");
+
+  for (const loading of [true, false]) {
+    await withWorkerFixture(async ({messages, api, tab, local}) => {
+      const starts = messages.filter(m => m.method === "start");
+      assert.equal(starts.length, Number(!loading));
+      if (!loading) assert.equal(starts[0].origin, origin);
+      assert.ok(local["window-tab-7"]);
+      assert.equal((await api.perform("status", tab.id)).active, true);
+    }, {beforeStartup({chrome, tab}) {
+      if (loading) tab.status = "loading";
+      chrome.scripting.getRegisteredContentScripts = async () => [{id: "site-test", matches: [origin]}];
+      const send = chrome.tabs.sendMessage;
+      let active = false;
+      chrome.tabs.sendMessage = async (id, msg) => {
+        if (msg.method === "start") active = true;
+        return {...await send(id, msg), active};
+      };
+    }});
+  }
+  console.log("PASS X04 워커 재시작 시 저장 뒤 열기가 중단된 완료 문서만 한 번 시작한다");
+
+  for (const replaced of [false, true]) await withWorkerFixture(async ({api, chrome, events, tab, messages, local}) => {
+    const other = "https://second.test/*";
+    await api.registerSite(origin);
+    await api.registerSite(other);
+    messages.length = 0;
+    const send = chrome.tabs.sendMessage;
+    let first = true;
+    chrome.tabs.sendMessage = async (id, msg) => {
+      const response = await send(id, msg);
+      if (first && msg.method === "ready") {
+        first = false;
+        events.update(id, {status: "loading"});
+        tab.url = "https://second.test/video";
+        events.update(id, {status: "complete"});
+        return response;
+      }
+      return {...response, customOrigin: other, active: msg.method === "start"};
+    };
+    if (replaced) {
+      tab.id = 11;
+      await events.replace(tab.id, 7);
+      assert.equal(local["window-tab-7"], undefined);
+    } else events.update(tab.id, {status: "complete"});
+    await api.wait();
+    await api.wait();
+    assert.deepEqual(messages.map(m => m.method), ["ready", "ready", "start"]);
+    assert.equal(messages.at(-1).origin, other);
+    assert.equal(local["window-tab-" + tab.id].popup, tab.windowId);
+  });
+  console.log("PASS X03 이전 ready 응답보다 먼저 완료된 새 등록 문서를 중지하거나 복구하지 않는다");
+  console.log("PASS X03 onReplaced의 ready 대기 중 완료된 새 등록 문서와 팝업 기록을 유지한다");
+
+  const written = {left: -1600, top: 40, width: 800, height: 520};
+  const undo = {saved: {tabId: 7, popup: 2}, normal: {...written, left: -1400}, before: {state: "normal"}, written};
+  await withWorkerFixture(async ({api, events, messages, win}) => {
+    const state = await request(events, {action: "status", tabId: 7});
+    assert.deepEqual([state.layoutPreset, state.canUndoLayout, [...api.active()]], ["vertical", true, [7]]);
+    win.state = "fullscreen";
+    await events.bounds({...win});
+    assert.deepEqual(messages.filter(m => m.method === "config").map(m => m.fullscreen), [false, true]);
+  }, {session: {"layout-undo-regular": [undo]}, beforeStartup({chrome, local}) {
+    local["layout-preset"] = "vertical";
+    const get = chrome.storage.local.get;
+    chrome.storage.local.get = async () => {
+      chrome.storage.local.get = get;
+      throw Error("temporary local storage failure");
+    };
+  }});
+  console.log("PASS X07 초기 로컬 조회가 한 번 실패해도 세션 되돌리기와 프리셋 및 전체화면 동기화를 복구한다");
+
+  await withWorkerFixture(async ({api, chrome, tab, win}) => {
+    const before = {...win};
+    const getAll = chrome.windows.getAll;
+    let reads = 0;
+    chrome.windows.getAll = async options => {
+      if (++reads === 2) throw Error("last snapshot failed");
+      return getAll(options);
+    };
+    await assert.rejects(api.perform("tile", tab.id, {left: 0, top: 0, width: 1920, height: 1080}), /last snapshot/);
+    assert.notDeepEqual(win, before);
+    assert.equal((await api.perform("status", tab.id)).canUndoLayout, true);
+    await api.perform("undoLayout", tab.id);
+    assert.deepEqual(win, before);
+  });
+  console.log("PASS X10 배치 직후 최종 조회가 실패해도 실제 이동한 창을 되돌릴 수 있다");
+
+  await withWorkerFixture(async ({api, tab, win}) => {
+    assert.equal((await api.perform("status", tab.id)).canUndoLayout, true);
+    await api.popupStore.close(tab.id);
+    tab.windowId = win.id = 12;
+    await api.popupStore.save({tabId: tab.id, popup: win.id, incognito: false}, false);
+    assert.equal((await api.perform("status", tab.id)).canUndoLayout, false);
+  }, {session: {"layout-undo-regular": [undo]}});
+  console.log("PASS X11 같은 탭이 같은 위치의 새 팝업으로 열려도 닫힌 팝업의 되돌리기는 표시하지 않는다");
+}
+
 async function exerciseV2Worker() {
+  await exerciseWorkerRecovery();
+  await exerciseDelayedRestore();
   await exerciseRetiredAudio();
   await exerciseSwapTargets();
   await exerciseOrdinarySwap();
@@ -3581,6 +4413,40 @@ async function exercisePlacementRow(toolbar) {
   assert.deepEqual(states, [hidden, hidden, undoOnly, undoOnly, swapOnly,
     [248, 121, 121, true, true], [248, 121, 121, false, false], swapOnly]);
   console.log("PASS 288px placement row hides when empty, stretches undo and preserves equal widths while busy");
+
+  assert.deepEqual(await toolbar.evaluate(() => {
+    const original = site;
+    const row = document.querySelector("#placement-actions");
+    const undo = document.querySelector("#undo-layout");
+    showToggle({ok: true, active: false, openCount: 1, canUndoLayout: true});
+    showSite({...original, active: false});
+    const before = [row.hidden, undo.disabled];
+    showSite({...original, registered: false, active: false, openCount: 0, canUndoLayout: false});
+    const after = [row.hidden, undo.disabled];
+    showSite(original);
+    showToggle({ok: true, active: true, openCount: 3, canUndoLayout: false});
+    return [before, after];
+  }), [[false, false], [true, true]]);
+  console.log("PASS X12 사이트 상태만 읽으면 되돌리기를 보존하고 마지막 창 OFF 응답에서는 즉시 숨긴다");
+
+  const many = await toolbar.evaluate(async () => {
+    const targets = Array.from({length: 12}, (_, i) => ({
+      tabId: i + 1, slot: i, kind: i ? "window" : "self", position: (i + 1) + "번", title: "방송 채널 " + (i + 1)
+    }));
+    chooseSwapTarget({targets, cols: 12, borderless: false});
+    const grid = document.querySelector(".swap-grid");
+    const button = grid.lastElementChild;
+    button.focus();
+    await new Promise(requestAnimationFrame);
+    const title = button.lastElementChild;
+    const visible = button.getBoundingClientRect().right <= grid.getBoundingClientRect().right + 1;
+    const result = [innerWidth, document.documentElement.scrollWidth, title.clientWidth >= title.scrollWidth,
+      grid.scrollWidth > grid.clientWidth, grid.scrollLeft > 0 && visible, document.activeElement === button];
+    closeSwapPicker();
+    return result;
+  });
+  assert.deepEqual(many, [288, 288, true, true, true, true]);
+  console.log("PASS X14 288px 툴바에서 좌우 12창의 제목과 마지막 칸 키보드 포커스가 피커 내부에 표시된다");
 }
 
 async function exerciseV2Chrome() {
@@ -3939,6 +4805,32 @@ async function exerciseManagerRecovery(manager) {
     }
   }), [true, true, true, 2]);
   console.log("PASS H01 token setup, session cleanup and grant channel exceptions always release the site controls");
+
+  assert.deepEqual(await manager.evaluate(async () => {
+    const storage = chrome.storage.session, set = storage.set, send = chrome.runtime.sendMessage;
+    const post = grantChannel.postMessage, request = chrome.permissions.request, calls = [];
+    let synchronous = true;
+    try {
+      storage.set = async () => { throw Error("session unavailable"); };
+      grantChannel.postMessage = () => {};
+      chrome.permissions.request = async () => { calls.push(synchronous); return true; };
+      chrome.runtime.sendMessage = async msg => {
+        calls.push([msg.action, msg.newlyGranted]);
+        if (msg.action === "addSite") throw Error("lost reply");
+        return {ok: true};
+      };
+      const writing = changeSite({action: "addSite", origin: "https://test.invalid/*", newlyGranted: true});
+      synchronous = false;
+      await writing;
+      return calls;
+    } finally {
+      storage.set = set;
+      grantChannel.postMessage = post;
+      chrome.permissions.request = request;
+      chrome.runtime.sendMessage = send;
+    }
+  }), [true, ["addSite", false], ["grantFailed", false]]);
+  console.log("PASS X01 팝업 세션 쓰기 실패 시 동기 승인 요청을 유지하고 최초 등록과 재시도 모두 롤백을 금지한다");
 
   assert.deepEqual(await manager.evaluate(async () => {
     const manifest = chrome.runtime.getManifest, send = chrome.runtime.sendMessage, versions = [];

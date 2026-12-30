@@ -5,6 +5,12 @@
     ".vjs-fullscreen-control", '[data-plyr="fullscreen"]', ".jw-icon-fullscreen",
     ".shaka-fullscreen-button", ".mejs__fullscreen-button", ".dplayer-full-icon"
   ];
+  function contentParams(search) {
+    const params = new URLSearchParams(search);
+    for (const key of [...params.keys()]) if (/^(?:t|time|start|utm_.*)$/i.test(key)) params.delete(key);
+    params.sort();
+    return params.toString();
+  }
   platforms.custom = {
     id: "custom",
     hosts: [location.hostname],
@@ -14,16 +20,18 @@
     controlBars: ".vjs-control-bar, .plyr__controls, .jw-controlbar, .shaka-controls-button-panel, .mejs__controls, .dplayer-controller",
     discoveryAttributes: ["data-plyr", "data-action"],
     navigationKey(url) {
-      const params = new URLSearchParams(url.search);
-      for (const key of [...params.keys()]) if (/^(?:t|time|start|utm_.*)$/i.test(key)) params.delete(key);
-      params.sort();
-      return url.pathname + "?" + params;
+      // Hash routers navigate without changing the outer pathname. Ordinary
+      // anchors and time-only changes still belong to the selected video.
+      const route = url.hash.match(/^#!?(\/[^?#]*)(?:\?([^#]*))?/);
+      return url.pathname + "?" + contentParams(url.search) +
+        (route ? "#" + route[1] + "?" + contentParams(route[2]) : "");
     },
-    matchFrame({hostname, pathname}) {
+    matchFrame({hostname, pathname, searchParams}) {
       switch (hostname) {
         case "www.youtube.com": case "youtube.com": case "m.youtube.com":
         case "www.youtube-nocookie.com": case "youtube-nocookie.com":
-          return /^\/embed\/[\w-]+\/?$/.test(pathname);
+          return /^\/embed\/[\w-]+\/?$/.test(pathname) ||
+            (/^\/embed\/?$/.test(pathname) && ["list", "playlist", "v"].some(k => searchParams.get(k)?.trim()));
         case "chzzk.naver.com": case "tv.naver.com":
           return /^\/embed\/(?:[\w-]+\/)*[\w-]+\/?$/.test(pathname);
         case "player.twitch.tv": return pathname === "/";

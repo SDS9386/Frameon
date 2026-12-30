@@ -123,7 +123,10 @@ body.manage-page {
   border: 1px solid #54515e; background: #292933; font-size: 12px;
 }
 #swap-picker p { margin: 0 0 6px; color: #c6c1c8; }
-#swap-picker .swap-grid { display: grid; gap: 5px; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); }
+#swap-picker .swap-grid {
+  display: grid; gap: 5px; overflow-x: auto;
+  grid-template-columns: repeat(var(--cols), minmax(88px, 1fr));
+}
 #swap-picker .swap-grid[data-focus="horizontal"] > :first-child { grid-row: span 2; }
 #swap-picker .swap-grid[data-focus="vertical"] > :first-child { grid-column: span 2; }
 #swap-picker .swap-grid + p { margin-top: 9px; }
