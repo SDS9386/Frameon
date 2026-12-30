@@ -32,12 +32,37 @@ async function loadPlatforms(context, hosts) {
 }
 module.exports = loadPlatforms;
 
+// Run in the fixture page. Two distinct URLs for the same playable VP8 clip
+// let the source tests distinguish URL identity from media contents.
+async function createClipURLs() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 160; canvas.height = 90;
+  const paint = canvas.getContext("2d");
+  paint.fillRect(0, 0, 160, 90);
+  const stream = canvas.captureStream(12);
+  const recorder = new MediaRecorder(stream, {mimeType: "video/webm;codecs=vp8"});
+  const chunks = [];
+  recorder.ondataavailable = event => chunks.push(event.data);
+  const finished = new Promise(resolve => recorder.onstop = resolve);
+  recorder.start();
+  for (const color of ["green", "blue", "red", "green", "blue", "red"]) {
+    paint.fillStyle = color; paint.fillRect(0, 0, 160, 90);
+    await new Promise(resolve => setTimeout(resolve, 180));
+  }
+  recorder.stop();
+  await finished;
+  stream.getTracks().forEach(track => track.stop());
+  const blob = new Blob(chunks, {type: recorder.mimeType});
+  globalThis.clipURL = URL.createObjectURL(blob);
+  globalThis.otherURL = URL.createObjectURL(blob);
+}
+
 // Keep the additional regressions independent of run()'s long-lived page,
 // counters and CDP session. Each scenario owns its page and injected hooks.
 async function exerciseSessionEdges() {
   const context = await chromium.launchPersistentContext("", {
     channel: "chrome", headless: true, ignoreDefaultArgs: ["--disable-extensions"],
-    args: ["--enable-unsafe-extension-debugging", "--autoplay-policy=no-user-gesture-required"]
+    args: ["--enable-unsafe-extension-debugging", "--autoplay-policy=no-user-gesture-required", "--disable-accelerated-video-encode"]
   });
   try {
     context.setDefaultTimeout(5000);
@@ -871,6 +896,14 @@ async function exerciseAdaptiveLayout(fixture) {
       await player("stop");
     }
     console.log("PASS A04 hidden flow siblings and nested calc tracks preserve the visible rows");
+    for (const [rows, y, height] of [["repeat(2, 90px)", 0, 370], ["repeat(3, minmax(0, 70px))", 70, 320]]) {
+      await sheet((y ? "" : "#top{display:none}") + "article{display:grid;grid-template-rows:" + rows + "}");
+      assert.ok((await player("open")).ok);
+      assert.deepEqual(await geometry(), [0,y,800,height,true], rows);
+      await player("stop");
+      assert.equal(await page.locator("article").evaluate(el => el.style.gridTemplateRows), "");
+    }
+    console.log("PASS repeated grid rows expand only the video track and restore the original template");
   });
 
   await fixture("custom.example/optional-stage", css + '<section><article class=video-js style="visibility:visible">' +
@@ -1007,7 +1040,15 @@ async function exerciseCustomCompatibility(fixture) {
       ["", "", '<div title="전체화면으로 전환">⛶</div>'],
       ["", "", '<span aria-label="Enter fullscreen mode">⛶</span>'],
       ["", "", '<button><span>Fullscreen (Alt+Enter)</span></button>'],
+      ...["풀스크린", "화면 확대", "全画面", "フルスクリーン", "全屏"].map(name => ["", "", "<button>" + name + "</button>"]),
       ["", "", '<div class="vjs-fullscreen-control"><span>⛶</span></div>'],
+      ["xgplayer", "xgplayer-controls", '<xg-icon class=xgplayer-fullscreen>⛶</xg-icon>'],
+      ["ovenplayer", "op-controls-container", '<div class=op-fullscreen-button>⛶</div><div class=playlist-holder></div>'],
+      ["", "op-controls", '<div class=op-fullscreen-button>⛶</div>'],
+      ["fluid_video_wrapper", "fluid_controls_container",
+        '<div class=fluid_control_fullscreen>⛶</div><div class=fluid_controls_ad_markers_holder></div>'],
+      ["", "bmpui-ui-controlbar", '<button class=bmpui-ui-fullscreentogglebutton>⛶</button>'],
+      ["bpx-player-container", "bpx-player-control-wrap", '<div class=bpx-player-ctrl-full>⛶</div>'],
       ["art-video-player", "art-controls", '<div class="art-control-fullscreen"><i>⛶</i></div>'],
       ["flowplayer", "fp-controls", '<a class="fp-fullscreen">⛶</a>']
     ]) {
@@ -1031,11 +1072,32 @@ async function exerciseCustomCompatibility(fixture) {
       await player("stop");
     }
     console.log("PASS custom localized, nested, Video.js, Artplayer and Flowplayer fullscreen actions restore only while active");
+    console.log("PASS XGPlayer, OvenPlayer, Fluid, Bitmovin and Bilibili keep their bars and localized actions clickable");
+
+    for (const name of ["Share", "Download", "웹 전체화면", "网页全屏", "画中画"]) {
+      await shell.evaluate((el, name) => {
+        el.className = "";
+        el.innerHTML = '<video></video><button class="row vjs-fullscreen-control"></button>';
+        const button = el.lastChild;
+        button.setAttribute("aria-label", name);
+        button.onclick = e => { if (e.isTrusted) button.dataset.hit = "yes"; };
+      }, name);
+      assert.equal((await player("probe")).ok, false, name);
+      await shell.evaluate(el => { el.className = "video-js"; });
+      assert.ok((await player("open")).ok);
+      await shell.locator("button").click();
+      assert.equal(await shell.locator("button").getAttribute("data-hit"), "yes");
+      assert.deepEqual(await evaluate("calls.splice(0)"), [], name);
+      await player("stop");
+    }
+    console.log("PASS share, download, web fullscreen and PiP override fullscreen selectors for detection and clicks");
 
     const fullscreen = '<button class=row title="Fullscreen">Expand</button>';
     for (const content of [
       video + '<iframe hidden></iframe>' + fullscreen,
       video + '<div class=ads><button>Play</button></div>' + fullscreen,
+      video + '<div class=op-controls-container><div class=playlist-holder></div><div class=op-fullscreen-button></div></div>',
+      video + '<div class=fluid_controls_container><div class=fluid_controls_ad_markers_holder></div></div>',
       "<section>".repeat(7) + video + "</section>".repeat(7) + fullscreen,
       video + '<div>' + "<i></i>".repeat(90) + "</div>" + fullscreen,
       "<section>" + video + '<button class=row>Play</button></section><button class=row>Volume</button>'
@@ -1110,7 +1172,337 @@ async function exerciseCustomCompatibility(fixture) {
     });
 }
 
+async function exerciseStreaming(fixture) {
+  const trace = 'globalThis.sent=[];chrome.runtime.sendMessage=async m=>{sent.push(m.action);return {ok:true}};' +
+    'globalThis.scans=0;for(const p of [Document.prototype,DocumentFragment.prototype,Element.prototype]){' +
+    'const q=p.querySelectorAll;p.querySelectorAll=function(s){if(s==="*")scans++;return q.call(this,s)}};0';
+  await fixture("custom.example/shared", '<article style="position:relative"></article>', async ({page, player, evaluate}) => {
+    const shell = page.locator("body > article");
+    const chat = '<section role=log><button>Fullscreen</button></section>';
+    for (const html of ["<video></video>" + chat, '<video></video><button class=chat title=Fullscreen></button>',
+      '<div class=chat><article><video></video><button>Fullscreen</button></article></div>']) {
+      await shell.evaluate((el, html) => { el.innerHTML = html; }, html);
+      assert.equal((await player("probe")).ok, false, html);
+      assert.equal((await player("open")).ok, false, html);
+    }
+    await evaluate(trace);
+    for (const [attr, cls] of [["",""],["controls",""],["","video-js"]]) {
+      await shell.evaluate((el, {attr, cls, chat}) => {
+        el.className = cls;
+        const controls = chat + '<button id=mute aria-controls=live style="position:absolute;bottom:0;left:0">Mute</button>';
+        el.innerHTML = '<video id=live ' + attr + '></video>' + (attr ? "<div>" + controls + "</div>" : controls);
+        el.querySelector("#mute").onclick = e => { if (e.isTrusted) el.dataset.hit = "yes"; };
+      }, {attr, cls, chat});
+      assert.ok((await player("open")).ok);
+      await page.locator("article:popover-open #mute").click();
+      assert.equal(await shell.getAttribute("data-hit"), "yes");
+      assert.equal(await page.locator("[role=log]").isVisible(), false);
+      await evaluate("scans=0");
+      await page.locator("[role=log]").evaluate(el => { el.innerHTML = "<button>Fullscreen</button>".repeat(80); });
+      await page.waitForTimeout(240);
+      assert.equal(await evaluate("scans"), 0);
+      await player("stop");
+      assert.equal(await page.locator("[role=log]").isVisible(), true);
+      await shell.evaluate(el => delete el.dataset.hit);
+    }
+    console.log("PASS linked, native and Video.js controls share a shell with a hidden chat log and restore it without scans");
+
+    await shell.evaluate(el => {
+      el.innerHTML = '<video></video><div id=actions style="position:absolute;bottom:0"><button>Fullscreen</button></div>';
+      el.querySelector("button").onclick = e => { if (e.isTrusted) el.dataset.hit = "chat"; };
+    });
+    await player("open");
+    await page.locator("#actions").evaluate(el => { el.className = "chat"; });
+    await page.locator("#actions button").click();
+    assert.equal(await shell.getAttribute("data-hit"), "chat");
+    assert.deepEqual(await evaluate("sent"), []);
+    await player("stop");
+    await shell.evaluate(el => {
+      el.innerHTML = '<video></video><span title="Fullscreen">Full</span><div class=vjs-fullscreen-control>⛶</div>';
+      for (const [i, el] of [...document.querySelectorAll("article > :not(video)")].entries()) {
+        el.style.cssText = "position:absolute;top:0;left:" + (i * 100) + "px;width:96px;height:40px";
+      }
+    });
+    await player("open");
+    for (const x of [48,148]) {
+      await page.mouse.move(x,150);
+      await page.mouse.move(x,20);
+      assert.equal(await page.locator("body > div:popover-open").count(), 0);
+      await page.mouse.click(x,20);
+      assert.deepEqual(await evaluate("sent.splice(0)"), ["restore"]);
+    }
+    console.log("PASS live chat fullscreen clicks stay native while top-edge span and div controls restore without showing the bar");
+  });
+
+  await fixture("custom.example/frame-filters", "", async ({page, player}) => {
+    for (const attr of ["", "width=1 height=1", "class=chat", "id=ad-slot", "class=comments",
+      "name=chat", "title=Comments", 'aria-label="광고"']) {
+      for (const internal of [true, false]) {
+        await page.evaluate(({attr, internal}) => {
+          const box = document.createElement("div");
+          box.innerHTML = "<iframe " + attr + "></iframe>";
+          const frame = box.firstChild;
+          frame.src = "https://player.kick.com/livefeed";
+          if (internal || !attr) frame.srcdoc = internal ? "<video controls></video>" : "";
+          return new Promise(resolve => { frame.onload = () => resolve(); document.body.replaceChildren(box); });
+        }, {attr, internal});
+        const valid = internal && !attr;
+        assert.equal((await player("open")).ok, valid, attr);
+        if (valid) assert.equal(await page.frameLocator("iframe").locator("video:popover-open").count(), 1);
+        await player("stop");
+      }
+    }
+    console.log("PASS srcdoc suppresses URL fallback and tiny, chat, ad and comment frames cannot nominate inner players");
+  });
+
+  await fixture("custom.example/live?room=A", "<main><video controls></video></main><aside></aside>",
+    async ({page, player, evaluate}) => {
+      await player("open");
+      await evaluate(trace);
+      const options = "?room=A&autoplay=1&muted=1&lang=ko&theme=dark&chat=0&quality=720p";
+      await page.evaluate(options => {
+        history.replaceState({}, "", options);
+        document.querySelector("aside").innerHTML = "<video controls></video>";
+      }, options);
+      await page.waitForTimeout(260);
+      assert.equal(await evaluate("scans"), 0);
+      assert.equal(await page.locator("main video:popover-open").count(), 1);
+      for (const query of ["?room=B","?channel=C"]) {
+        await page.evaluate(query => {
+          history.pushState({}, "", query);
+          document.querySelector("main").replaceChildren();
+        }, query);
+        await page.waitForTimeout(260);
+        await evaluate("performance.now=()=>Performance.prototype.now.call(performance)+9000;0");
+        await page.evaluate(() => history.replaceState({}, "", location.search + "&quality=hd"));
+        await page.waitForTimeout(260);
+        assert.equal(await page.locator("aside video:popover-open").count(), 0);
+        await evaluate("delete performance.now");
+        await page.locator("main").evaluate(el => { el.innerHTML = "<video controls></video>"; });
+        await page.locator("main video:popover-open").waitFor();
+      }
+      console.log("PASS live UI parameters cost zero scans and expired room or channel changes wait for the main video");
+    });
+
+  const live = '<article class=video-js data-content-id=A><video width=480 height=270></video></article>';
+  await fixture("custom.example/live-badges?room=A", "<main>" + live + "</main>" +
+    '<div class=badge><div class=video-js><video width=80 height=45></video></div></div>',
+    async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      await evaluate(trace);
+      await page.evaluate(() => history.pushState({}, "", "?room=B"));
+      await page.waitForFunction(() => !document.querySelector(".badge").style.contentVisibility);
+      assert.ok(await evaluate("scans > 0"));
+      await evaluate("scans=0");
+      const badge = page.locator(".badge .video-js");
+      for (const channel of ["one", "two", "three"]) {
+        await badge.evaluate((el, channel) => { el.dataset.channel = channel; }, channel);
+        await page.waitForTimeout(300);
+      }
+      assert.equal(await evaluate("scans"), 0);
+      await badge.evaluate(el => {
+        el.classList.add("active");
+        el.id = "effect";
+        el.firstChild.dataset.contentId = "B";
+        el.firstChild.controls = true;
+        el.firstChild.dispatchEvent(new Event("loadedmetadata"));
+      });
+      await page.waitForTimeout(300);
+      assert.equal(await evaluate("scans"), 0);
+      assert.equal(await page.locator("main article:popover-open").count(), 1);
+      await page.locator(".badge").evaluate(el => {
+        el.innerHTML = '<div class=video-js data-channel=A><video width=80 height=45></video></div>'.repeat(3);
+      });
+      await page.waitForTimeout(300);
+      assert.equal(await evaluate("scans"), 0);
+      // Mutation records arrive after the removed player has lost its badge ancestor.
+      for (let i = 0; i < 3; i++) {
+        await badge.first().evaluate(el => { delete el.dataset.channel; el.remove(); });
+        await page.waitForTimeout(300);
+      }
+      assert.equal(await evaluate("scans"), 0);
+      assert.equal(await page.locator("main article:popover-open").count(), 1);
+      console.log("PASS three same-task badge ID deletions and removals trigger zero scans during live navigation");
+      await page.locator("main article").evaluate(el => { el.dataset.contentId = "B"; });
+      await page.waitForFunction(() => document.querySelector(".badge").style.contentVisibility === "hidden");
+      assert.ok(await evaluate("scans > 0"));
+      console.log("PASS pending live navigation ignores badge player and video changes with zero scans but accepts the main ID");
+    });
+
+  await fixture("custom.example/live-expiry?room=A", "<main>" + live + "</main><aside>Chat</aside>",
+    async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      const suspended = () => page.locator("aside").evaluate(el => el.style.contentVisibility);
+      assert.equal(await suspended(), "hidden");
+      await page.evaluate(() => {
+        history.pushState({}, "", "?room=B");
+        document.querySelector("main").replaceChildren();
+      });
+      await page.waitForFunction(() => !document.querySelector("aside").style.contentVisibility);
+      await evaluate(trace);
+      // Advance the isolated clock past the eight-second deadline without changing rooms.
+      await evaluate("performance.now=()=>Performance.prototype.now.call(performance)+9000;0");
+      await page.evaluate(() => history.replaceState({}, "", "?room=B&quality=hd"));
+      await page.waitForTimeout(300);
+      assert.ok(await evaluate("scans > 0"));
+      await evaluate("delete performance.now");
+      await page.locator("main").evaluate((el, html) => { el.innerHTML = html; }, live);
+      await page.locator("main article:popover-open").waitFor();
+      const restored = await suspended();
+      await evaluate("scans=0");
+      await page.evaluate(() => document.body.insertAdjacentHTML("beforeend",
+        "<video controls width=2400 height=1600></video>"));
+      await page.waitForTimeout(300);
+      assert.deepEqual([restored, await page.locator("main article:popover-open").count(), await evaluate("scans")],
+        ["hidden", 1, 0]);
+      console.log("PASS the same live content ID after timeout commits the main player and resumes suspension before a larger video arrives");
+    });
+
+  await fixture("custom.example/live-sibling", live, async ({page, player}) => {
+    await page.locator("video").evaluate(el => { el.srcObject = document.createElement("canvas").captureStream(); });
+    assert.ok((await player("open")).ok);
+    await page.locator("video").evaluate(el => {
+      const next = document.createElement("video");
+      next.srcObject = el.srcObject;
+      el.replaceWith(document.createElement("span"), next);
+    });
+    await page.waitForFunction(() => !document.querySelector("article:popover-open") ||
+      document.querySelector("video").style.getPropertyPriority("width") === "important");
+    assert.equal(await page.locator("article:popover-open span + video").count(), 1);
+    await page.locator("video").evaluate(el => {
+      const ad = document.createElement("video");
+      ad.className = "ad";
+      ad.srcObject = el.srcObject;
+      el.replaceWith(ad);
+    });
+    await page.locator("article:popover-open").waitFor({state:"detached"});
+    await page.locator("video").evaluate(el => el.srcObject.getTracks().forEach(track => track.stop()));
+    console.log("PASS a sibling insertion preserves the same stream in one player without allowing an ad to inherit it");
+  });
+
+  await fixture("custom.example/live-blob-sibling", live, async ({page, player}) => {
+    await page.evaluate(createClipURLs);
+    const video = page.locator("article video");
+    for (const negative of ["ad", "different-url"]) {
+      await video.evaluate(async el => {
+        el.className = "";
+        el.muted = el.loop = true;
+        el.src = clipURL;
+        await el.play();
+      });
+      assert.ok((await player("open")).ok);
+      for (const mode of ["same-url", negative]) {
+        const size = await video.evaluate(async (el, mode) => {
+          const next = document.createElement("video");
+          if (mode === "ad") next.className = "ad";
+          next.muted = next.loop = true;
+          next.src = mode === "different-url" ? otherURL : clipURL;
+          el.replaceWith(document.createElement("span"), next);
+          await next.play();
+          return [next.videoWidth, next.videoHeight];
+        }, mode);
+        assert.deepEqual(size, [160, 90]);
+        await page.waitForFunction(() => !document.querySelector("article:popover-open") ||
+          document.querySelector("article video").style.getPropertyPriority("width") === "important");
+        assert.equal(await page.locator("article:popover-open span + video").count(), Number(mode === "same-url"), mode);
+      }
+      await player("stop");
+    }
+    await page.evaluate(() => { URL.revokeObjectURL(clipURL); URL.revokeObjectURL(otherURL); });
+    console.log("PASS the same playable blob survives a preceding sibling in one identified player but ads and other URLs cannot inherit it");
+  });
+
+  await fixture("custom.example/live-chat-state", "<main></main>", async ({page, player, evaluate}) => {
+    await evaluate(trace);
+    for (const [body, layout] of [["chat-open",""],["","has-chat"]]) {
+      await page.evaluate(({body, layout}) => {
+        document.body.className = body;
+        const main = document.querySelector("main");
+        main.className = layout;
+        main.innerHTML = '<iframe src="https://www.youtube.com/embed/A"></iframe>';
+      }, {body, layout});
+      assert.ok((await player("open")).ok, body || layout);
+      assert.equal(await page.locator("iframe:popover-open").count(), 1);
+      await player("stop");
+      await page.locator("main").evaluate(el => {
+        el.innerHTML = '<article class=video-js><video></video>' +
+          '<button style="position:absolute;bottom:0;left:0">Fullscreen</button></article>';
+      });
+      assert.ok((await player("open")).ok);
+      await page.locator("article button").click();
+      assert.deepEqual(await evaluate("sent.splice(0)"), ["restore"], body || layout);
+      await player("stop");
+      await page.locator("main").evaluate(el => {
+        el.classList.add("chat");
+        el.innerHTML = '<iframe src="https://www.youtube.com/embed/A"></iframe>';
+      });
+      assert.equal((await player("probe")).ok, false);
+    }
+    console.log("PASS chat-open and has-chat layouts allow the main embed and fullscreen action while actual chat stays excluded");
+  });
+
+  await fixture("custom.example/fixed", '<article style="position:relative"></article>', async ({page, player}) => {
+    for (const attr of ["data-content-id","data-channel","data-video-id"]) {
+      await page.locator("article").evaluate((el, attr) => {
+        el.className = attr === "data-video-id" ? "video-js" : "";
+        el.setAttribute(attr, "live");
+        el.innerHTML = '<video controls></video><button style="position:absolute;bottom:0">Fullscreen</button>';
+        el.firstChild.srcObject = document.createElement("canvas").captureStream();
+      }, attr);
+      assert.ok((await player("open")).ok);
+      for (const type of ["stream", "blob", "ad"]) {
+        await page.locator("video").evaluate((el, type) => {
+          el.srcObject?.getTracks().forEach(t => t.stop());
+          if (el.src) URL.revokeObjectURL(el.src);
+          const next = document.createElement("video");
+          next.controls = true;
+          if (type === "stream") next.srcObject = document.createElement("canvas").captureStream();
+          else next.src = URL.createObjectURL(new Blob([], {type:"video/webm"}));
+          if (type === "ad") next.className = "ad";
+          el.replaceWith(next);
+        }, type);
+        if (type !== "ad") {
+          await page.waitForFunction(() => document.querySelector("video").style.getPropertyPriority("width") === "important");
+          assert.equal(await page.locator("article:popover-open").count(), 1);
+        } else {
+          await page.locator("article:popover-open").waitFor({state:"detached"});
+          assert.equal(await page.locator("video:popover-open").count(), 0);
+        }
+      }
+      await player("stop");
+      await page.locator("article").evaluate((el, attr) => {
+        URL.revokeObjectURL(el.firstChild.src);
+        el.removeAttribute(attr);
+      }, attr);
+    }
+    console.log("PASS fixed live URLs retain single stream and blob replacements under explicit stage IDs but release ads");
+  });
+}
+
 async function exerciseShadowUpgrades(fixture) {
+  await fixture("custom.example/reassigned-bar", '<article style="position:relative"><video controls></video>' +
+    '<section style="position:absolute;bottom:0"><div></div></section></article>', async ({page, player, evaluate}) => {
+    assert.ok((await player("open")).ok);
+    await page.locator("video:popover-open").waitFor();
+    await evaluate('globalThis.scans=0;for(const p of [Document.prototype,DocumentFragment.prototype,Element.prototype]){' +
+      'const q=p.querySelectorAll;p.querySelectorAll=function(s){if(s==="*")scans++;return q.call(this,s)}};0');
+    await page.locator("section div").evaluate(el => {
+      el.innerHTML = "<media-fullscreen-button>⛶</media-fullscreen-button>";
+    });
+    await page.locator("article:popover-open media-fullscreen-button").waitFor();
+    await page.locator("section div").evaluate(el => {
+      el.innerHTML = '<x-row><button slot=parked title=Fullscreen>Full</button></x-row>';
+      el.firstChild.attachShadow({mode:"open"}).innerHTML = '<div><div><div><slot name=bar></slot></div></div></div>';
+    });
+    await page.locator("video:popover-open").waitFor();
+    await page.locator("x-row button").evaluate(el => { el.slot = "bar"; });
+    await page.locator("article:popover-open x-row button").waitFor();
+    await page.locator("x-row button").evaluate(el => { el.slot = "parked"; });
+    await page.locator("video:popover-open").waitFor();
+    assert.equal(await evaluate("scans"), 0);
+    console.log("PASS late attribute-free media buttons and deep slot reassignments update only the control scope");
+  });
+
   await fixture("custom.example/late-bar", '<article style="position:relative"><video controls></video></article>',
     async ({page, player, evaluate}) => {
       await evaluate(`(() => {
@@ -1148,13 +1540,14 @@ async function exerciseShadowUpgrades(fixture) {
       assert.ok((await player("open")).ok);
       await page.locator("video:popover-open").waitFor();
       // Let all checks for hosts present at startup expire first.
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(1750);
+      assert.equal(await evaluate("resources()[1]"), 0);
       await evaluate("cost.scans=0");
       await page.locator("article").evaluate(el => {
         const host = el.appendChild(document.createElement("x-bar"));
         host.style.cssText = "position:absolute;bottom:0;left:0";
       });
-      await page.waitForTimeout(230);
+      await page.waitForTimeout(1100);
       await page.locator("x-bar").evaluate(el => {
         const root = el.attachShadow({mode:"open"});
         root.innerHTML = '<div class=controls><button>Mute</button></div>';
@@ -1449,6 +1842,45 @@ async function exerciseMenuVisibility(fixture) {
         await page.waitForFunction(() => document.querySelector("#portal").style.contentVisibility === "hidden");
       }
       console.log("PASS Mute and Settings leave subscription banners suspended while absolute, delayed and large menus receive clicks");
+    });
+
+  await fixture("custom.example/shadow-menus", base +
+    '</article><section id=notice role=status></section><section id=primary></section><section id=secondary></section>',
+    async ({page, player, evaluate}) => {
+      await evaluate(capture);
+      await page.evaluate(() => {
+        function popup(host, id, role, left, content) {
+          const root = document.querySelector(host).attachShadow({mode:"open"});
+          root.innerHTML = '<div id="' + id + '" hidden role="' + role + '" style="position:fixed;top:90px;left:' +
+            left + 'px;width:125px;height:48px">' + content + '</div>';
+          return root.firstElementChild;
+        }
+        const notice = popup("#notice", "banner", "menu", 400, "<button>Dismiss</button>");
+        const menu = popup("#primary", "options", "menu", 80, "<button aria-haspopup=listbox>Quality</button>");
+        const sub = popup("#secondary", "choices", "listbox", 230, "<div></div>");
+        sub.firstChild.attachShadow({mode:"open"}).innerHTML = "<button role=option>1080p</button>";
+        document.querySelector("#settings").onclick = () => { notice.hidden = false; menu.hidden = false; };
+        menu.firstChild.onclick = () => { menu.firstChild.disabled = true; sub.hidden = false; };
+        document.addEventListener("keydown", e => {
+          if (e.key !== "Escape") return;
+          if (!sub.hidden) { sub.hidden = true; menu.firstChild.disabled = false; }
+          else menu.hidden = true;
+        });
+      });
+      assert.ok((await player("open")).ok);
+      await page.locator("#settings").click();
+      await page.locator("#options:popover-open button").click();
+      assert.equal(await page.locator("#banner").getAttribute("popover"), null);
+      await page.locator("#choices:popover-open [role=option]").click();
+      for (const [id, owner] of [["choices","secondary"],["options","primary"]]) {
+        await page.keyboard.press("Escape");
+        assert.deepEqual(await evaluate("sent"), []);
+        await page.waitForFunction(owner => document.getElementById(owner).style.contentVisibility === "hidden", owner);
+        assert.equal(await page.locator("#" + id).getAttribute("popover"), null);
+      }
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await evaluate("sent"), ["restore"]);
+      console.log("PASS hidden-only shadow menus and nested options receive Escape until both portals close");
     });
 
   await fixture("custom.example/menu-clip", base +
@@ -2010,29 +2442,94 @@ async function exerciseHoverBar(fixture) {
 }
 
 async function exercisePlatformNavigation(fixture) {
-  for (const route of ["custom.example/embeds", "play.sooplive.com/channel/embed", "play.sooplive.com/channel/12/embed"]) {
+  const soop = [
+    ["vod.sooplive.com/player/12/embed", true], ["play.sooplive.com/channel/embed", true],
+    ["play.sooplive.com/channel/12/embed", true], ["play.sooplive.com/channel", true],
+    ["play.sooplive.co.kr/channel/12/embed", true], ["play.sooplive.co.kr/channel/embed", true],
+    ["vod.sooplive.co.kr/player/12/embed", true], ["vod.sooplive.co.kr/player/12", false],
+    ["play.sooplive.co.kr/channel", false], ["play.sooplive.com/login", false],
+    ["play.sooplive.com/login/callback", false], ["vod.sooplive.com/player/not-a-number/embed", false],
+    ["vod.sooplive.com/player/12/comments", false]
+  ];
+  const twitch = [
+    ["player.twitch.tv/?channel=abc", true], ["player.twitch.tv/?video=v123&parent=a&parent=b", true],
+    ["player.twitch.tv/?video=v40464143&collection=abcDeF1ghIJ2kL&parent=custom.example", true],
+    ["player.twitch.tv/?collection=abc&video=123", true], ["player.twitch.tv/?collection=abc", true],
+    ["player.twitch.tv/?channel=a&collection=abc", false], ["player.twitch.tv/?channel=a&video=123&collection=abc", false],
+    ["player.twitch.tv/?video=&collection=abc", false], ["player.twitch.tv/?video=v1&collection=%20", false],
+    ["player.twitch.tv/?video=v1&video=v2&collection=abc", false], ["player.twitch.tv/?video=v1&collection=a&collection=b", false],
+    ["player.twitch.tv/?video=vabc&collection=abc", false], ["player.twitch.tv/?video=v1&collection=x%2Fy", false],
+    ["clips.twitch.tv/embed?clip=Clip_1-x", true], ["player.twitch.tv/", false],
+    ["player.twitch.tv/?parent=abc&channel=", false], ["player.twitch.tv/?video=abc", false],
+    ["player.twitch.tv/?channel=a&channel=b", false], ["player.twitch.tv/?channel=a&video=123", false],
+    ["clips.twitch.tv/embed", false], ["clips.twitch.tv/embed?clip=%20", false],
+    ["clips.twitch.tv/embed?clip=a&clip=", false], ["player.twitch.tv:8443/?channel=abc", false]
+  ];
+  const youtube = [
+    ["www.youtube.com:443/embed/A", true], ["www.youtube-nocookie.com/embed/videoseries?list=L", true],
+    ["www.youtube.com/embed/chat", false], ["www.youtube.com/embed/videoseries", false],
+    ["www.youtube.com/embed/videoseries?list=a&list=b", false], ["youtube.com/embed?playlist=A,,B", false],
+    ["http://www.youtube.com/embed/A", false], ["user@www.youtube.com/embed/A", false]
+  ];
+  const naver = [
+    ["chzzk.naver.com/embed/live/abc", true], ["chzzk.naver.com/embed/clip/abc", true],
+    ["tv.naver.com/embed/123", true], ["chzzk.naver.com/embed/chat/abc", false],
+    ["chzzk.naver.com/embed/live/abc/chat", false], ["tv.naver.com/embed/comments/123", false]
+  ];
+  const uid = "0123456789abcdef0123456789abcdef";
+  const guid = "12345678-90ab-cdef-1234-567890abcdef";
+  const kaltura = "cdnapisec.kaltura.com/p/123/embedPlaykitJs/uiconf_id/456?";
+  const external = [
+    ["player.kick.com/my-channel", true], ["player.kick.com/chat", false], ["player.kick.com/abc/chat", false],
+    ["rumble.com/embed/v123x/?pub=abc", true], ["rumble.com/embed/v", false],
+    ["player.bilibili.com/player.html?bvid=BV1B7411m7LV", true], ["player.bilibili.com/player.html?aid=123", true],
+    ["player.bilibili.com/player.html?episodeId=456", true], ["player.bilibili.com/player.html?aid=abc", false],
+    ["player.bilibili.com/player.html?bvid=abc", false], ["player.bilibili.com/player.html?cid=123", false],
+    ["www.bilibili.com/blackboard/live/live-activity-player.html?cid=123", true],
+    ["www.bilibili.com/blackboard/live/live-activity-player.html?cid=123&cid=456", false],
+    ["embed.nicovideo.jp/watch/sm1234", true], ["embed.nicovideo.jp/watch/1234", false],
+    ["vimeo.com/event/123/embed", true], ["vimeo.com/event/123/chat", false],
+    ["iframe.cloudflarestream.com/" + uid, true], ["customer-demo.cloudflarestream.com/" + uid + "/iframe", true],
+    ["customer-demo.cloudflarestream.com.evil.test/" + uid + "/iframe", false], ["iframe.cloudflarestream.com/abc", false],
+    ["iframe.mediadelivery.net/embed/12/" + guid, true], ["player.mediadelivery.net/play/12/" + guid, true],
+    ["iframe.mediadelivery.net/embed/12/abc", false], ["streamable.com/e/abc123", true], ["streamable.com/abc123", false],
+    ["odysee.com/$/embed/my-video/" + uid + "12345678", true], ["odysee.com/$/embed/my-video/" + uid, false],
+    ["odysee.com/$/embed/영상/" + uid + "12345678", true], ["odysee.com/$/embed/foo%2Fbar/" + uid + "12345678", false],
+    ["player.mux.com/abc123XYZ456abc123XYZ456", true], ["player.mux.com/abc123XYZ456/settings", false],
+    ["content.jwplatform.com/players/abcd1234-efgh5678.html", true], ["content.jwplatform.com/players/abc.html", false],
+    ["players.brightcove.net/123/default_default/index.html?videoId=456", true],
+    ["players.brightcove.net/123/default_default/index.html?playlistId=456", true],
+    ["players.brightcove.net/123/default_default/index.html?videoId=", false],
+    [kaltura + "iframeembed=true&entry_id=1_abc", true], [kaltura + "entry_id=1_abc", false],
+    [kaltura + "iframeembed=true", false], [kaltura + "iframeembed=false&entry_id=1_abc", false],
+    ["cdnapisec.kaltura.com/p/1/sp/100/embedIframeJs/uiconf_id/2/partner_id/1?entry_id=1_abc&iframeembed=true", true],
+    ["geo.dailymotion.com/player/X1.html?video=x1234", true], ["geo.dailymotion.com/player/X1.html?video=%20", false],
+    ["geo.dailymotion.com/player/X1.html?playlist=x1234", true], ["geo.dailymotion.com/player/X1.html?playlist=x&playlist=y", false],
+    ["tv.kakao.com/embed/player/cliplink/12345", true], ["tv.kakao.com/embed/player/cliplink/abc", false],
+    ["play-tv.kakao.com/embed/player/livelink/123", true], ["play-tv.kakao.com/embed/player/livelink/abc", false]
+  ];
+  for (const [route, cases] of [
+    ["custom.example/embeds", [...soop, ...twitch, ...youtube, ...naver, ...external]],
+    ["play.sooplive.com/channel/embed", soop], ["play.sooplive.com/channel/12/embed", soop],
+    ["www.youtube.com/watch?v=A", youtube], ["www.twitch.tv/channel", twitch], ["chzzk.naver.com/live/a", naver]
+  ]) {
     await fixture(route, "", async ({page, player}) => {
-      const cases = [
-        ["vod.sooplive.com/player/12/embed", true], ["play.sooplive.com/channel/embed", true],
-        ["play.sooplive.com/channel/12/embed", true], ["play.sooplive.com/channel", true],
-        ["play.sooplive.com/login/callback", false], ["vod.sooplive.com/player/not-a-number/embed", false]
-      ];
-      if (route.startsWith("custom.")) cases.push(
-        ["geo.dailymotion.com/player/X1.html?video=x1234", true], ["geo.dailymotion.com/player/X1.html?video=%20", false],
-        ["tv.kakao.com/embed/player/cliplink/12345", true], ["tv.kakao.com/embed/player/cliplink/abc", false]);
       for (const [src, expected] of cases) {
         await page.evaluate(src => {
           const frame = document.createElement("iframe");
-          frame.src = "https://" + src;
+          frame.src = src.includes("://") ? src : "https://" + src;
           document.body.replaceChildren(frame);
         }, src);
-        assert.equal((await player("open")).ok, expected, src);
-        assert.equal(await page.locator("iframe:popover-open").count(), Number(expected), src);
+        assert.equal((await player("open")).ok, expected, route + " -> " + src);
+        assert.equal(await page.locator("iframe:popover-open").count(), Number(expected), route + " -> " + src);
         await player("stop");
       }
     });
   }
   console.log("PASS SOOP live and VOD paths, Dailymotion and KakaoTV embeds accept only valid player URLs");
+  console.log("PASS custom and dedicated embeds reject chat, login, insecure origins and missing or ambiguous IDs");
+  console.log("PASS Twitch collections can start at a single valid video in custom and dedicated embeds");
+  console.log("PASS external live and on-demand embeds enforce provider-specific hosts, paths and content IDs");
 
   for (const [route, attr] of [
     ["chzzk.naver.com/video/", "class=pzp"], ["play.sooplive.com/channel/", "id=player"],
@@ -2430,9 +2927,13 @@ async function exerciseFeedNavigation(fixture) {
       await page.waitForTimeout(240);
       assert.deepEqual([added, await evaluate("stars")], [0, 0]);
       await page.locator("[role=feed]").evaluate(el => {
-        el.innerHTML = '<article class=html5-video-player><video controls></video></article>';
-        el.firstChild.dataset.videoId = "B";
-        el.querySelector("video").dispatchEvent(new Event("loadedmetadata"));
+        const badge = document.body.appendChild(document.createElement("section"));
+        badge.className = "badge";
+        for (const container of [el, badge]) {
+          container.innerHTML = '<article class=html5-video-player><video controls></video></article>';
+          container.firstChild.dataset.videoId = "B";
+          container.querySelector("video").dispatchEvent(new Event("loadedmetadata"));
+        }
       });
       await page.waitForTimeout(240);
       assert.equal(await evaluate("stars"), 0);
@@ -2472,6 +2973,8 @@ async function exerciseSelectionSafety(fixture) {
   await fixture("custom.example/preview", '<main><article class=video-js><video width=640 height=360></video></article></main>',
     async ({page, player}) => {
       for (const extra of [
+        '<div class=gift><video width=120 height=68 controls muted></video></div>',
+        '<div class=badge><video width=120 height=68 controls muted></video></div>',
         '<aside><video width=120 height=68 controls muted></video></aside>',
         '<div class=aside><video width=120 height=68 controls muted></video></div>',
         '<div><video width=900 height=500 controls></video></div>',
@@ -2919,6 +3422,7 @@ async function exercisePlayerTools(context, worker, extensionId) {
   await exerciseAdaptiveLayout(fixture);
   await exerciseControlUpdates(fixture);
   await exerciseShadowUpgrades(fixture);
+  await exerciseStreaming(fixture);
   await exerciseCustomCompatibility(fixture);
   await exerciseMenuVisibility(fixture);
   await exerciseHoverBar(fixture);
@@ -4215,27 +4719,8 @@ async function run() {
 
     // A generic player may not expose a video ID. Use an actual playable local
     // clip to verify source matching without network or camera permissions.
+    await page.evaluate(createClipURLs);
     await page.locator("#slot").evaluate(async (slot, html) => {
-      const canvas = slot.appendChild(document.createElement("canvas"));
-      canvas.width = 160; canvas.height = 90;
-      const paint = canvas.getContext("2d");
-      paint.fillRect(0, 0, 160, 90);
-      const stream = canvas.captureStream(12);
-      const recorder = new MediaRecorder(stream, {mimeType: "video/webm;codecs=vp8"});
-      const chunks = [];
-      recorder.ondataavailable = event => chunks.push(event.data);
-      const finished = new Promise(resolve => recorder.onstop = resolve);
-      recorder.start();
-      for (const color of ["green", "blue", "red", "green", "blue", "red"]) {
-        paint.fillStyle = color; paint.fillRect(0, 0, 160, 90);
-        await new Promise(resolve => setTimeout(resolve, 180));
-      }
-      recorder.stop();
-      await finished;
-      stream.getTracks().forEach(track => track.stop());
-      const blob = new Blob(chunks, {type: recorder.mimeType});
-      globalThis.clipURL = URL.createObjectURL(blob);
-      globalThis.otherURL = URL.createObjectURL(blob);
       const competitor = document.querySelector("#large video");
       competitor.muted = true;
       competitor.loop = true;

@@ -42,7 +42,7 @@
   const frameListeners = new Set();
   const visibilityAttributes = new Set(["class", "style", "hidden", "aria-hidden", "data-state"]);
   const identityAttributes = ["data-video-id", "data-content-id", ...(platform.identityAttributes || [])];
-  const attributeFilter = ["controls", "src", "id", ...visibilityAttributes, "popover", ...identityAttributes, "video-id", "is-active"];
+  const attributeFilter = ["controls", "src", "srcdoc", "id", ...visibilityAttributes, "popover", ...identityAttributes, "video-id", "is-active"];
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
   const linkAttributes = ["aria-controls", "aria-owns", "popovertarget"];
@@ -249,16 +249,23 @@
 
   function matchesPlatformFrame(el) {
     const raw = el.getAttribute("src");
-    if (!raw || isPreview(el)) return false;
+    if (!raw || el.hasAttribute("srcdoc") || excludedFrame(el)) return false;
     try {
       const u = new URL(raw, el.ownerDocument.baseURI);
-      return (u.protocol === "http:" || u.protocol === "https:") && platform.matchFrame(u);
+      return u.protocol === "https:" && !u.port && !u.username && !u.password && platform.matchFrame(u);
     } catch { return false; }
+  }
+  function excludedFrame(el) {
+    const label = [el.name, el.title, el.getAttribute("aria-label")].join(" ");
+    return chatName.test(label) || adName.test(label) || isPreview(el) || inChat(el) ||
+      inRegion(el, "[data-ad],[data-ad-id]", adName);
   }
 
   function isCollapsed(el) {
     const rect = el.getBoundingClientRect();
-    return !rect.width || !rect.height;
+    // The default iframe border makes a 1px tracking pixel look 5px wide.
+    return !rect.width || !rect.height || (el.localName === "iframe" &&
+      (el.clientWidth <= 1 || el.clientHeight <= 1 || rect.width <= 1 || rect.height <= 1));
   }
   function isVisible(el) {
     const style = el.ownerDocument.defaultView?.getComputedStyle(el);
@@ -279,8 +286,8 @@
   const controlsSelector = 'button,[role=button],[role=slider],input[type=range],[data-plyr],[data-control],[aria-controls],' +
     'media-play-button,media-mute-button,media-volume-slider,media-time-slider';
   const labelSelector = ':is(div,span):is([aria-label],[title])';
-  const fullscreenName = /^(?:전체\s*화면(?:\s*(?:모드|(?:으로\s*)?(?:보기|전환)|종료|해제))?|(?:(?:enter|exit|toggle|watch\s+in)\s+)?full\s*screen(?:\s+mode)?)(?:\s*[(（](?:f|f11|esc|escape|alt\s*\+\s*enter)[)）]|\s+(?:keyboard\s+shortcut|단축키)\s+f)?$/i;
-  const conflictingScreen = /극장|영화관|미니|채팅|화면\s*속\s*화면|theat(?:er|re)|mini|chat|picture[\s-]*in[\s-]*picture/i;
+  const fullscreenName = /^(?:풀\s*스크린|화면\s*확대|全画面|フルスクリーン|全屏|전체\s*화면(?:\s*(?:모드|(?:으로\s*)?(?:보기|전환)|종료|해제))?|(?:(?:enter|exit|toggle|watch\s+in)\s+)?full\s*screen(?:\s+mode)?)(?:\s*[(（](?:f|f11|esc|escape|alt\s*\+\s*enter)[)）]|\s+(?:keyboard\s+shortcut|단축키)\s+f)?$/i;
+  const conflictingScreen = /극장|영화관|미니|채팅|공유|다운로드|화면\s*속\s*화면|웹\s*전체|网页全屏|画中画|theat(?:er|re)|mini|chat|picture[\s-]*in[\s-]*picture|\b(?:pip|share|download|web[\s-]*full[\s-]*screen)\b/i;
   const controlBars = '.control-bar,.control_bar,.controlbar,.controls,.player-controls,.video-controls,' +
     '[role=toolbar],[data-controls],[class*="control-bar"],[class*="control_bar"]';
   const controlHints = [controlsSelector, labelSelector, controlBars, platform.controlBars, platform.fullscreenButton].join(",");
@@ -293,8 +300,14 @@
   // adapter or media evidence in its own branch before it can be promoted.
   const directControl = 'button,a[href],input,select,[role=button],[role=slider],[role=link]';
   const namedControls = /(?:^|[\s_-])(?:playlist|chat|comments?|feed|cards?)[_-](?:controls?|control[_-]?bar|toolbar)(?:$|[\s_-])/i;
+  const chatName = /(?:^|[\s_-])(?:chat|livechat|chatroom|comments?)(?:$|[\s_-])|채팅|댓글/i;
+  // A page can advertise chat state on any layout ancestor. Discard only
+  // the state class, retaining a separate .chat, container ID or role=log.
+  const chatState = /(?:^|\s)(?:\S+[-_])?(?:(?:has|with|without|no|show|hide)[-_]chat|chat[-_](?:open|opened|closed|visible|hidden|shown|enabled|disabled|expanded|collapsed))(?=\s|$)/gi;
+  const adName = /(?:^|[\s_-])(?:ads?|advert(?:ising|isement)?)(?:$|[\s_-])|광고/i;
   function controlName(node) {
-    return node.id + " " + (node.getAttribute("class") || "");
+    const classes = node.getAttribute("class") || "";
+    return node.id + " " + (/chat/i.test(classes) ? classes.replace(chatState, "") : classes);
   }
   function inRegion(el, selector, name) {
     for (let node = el; node; node = composedParent(node)) {
@@ -305,8 +318,14 @@
   function isPreview(el) {
     return platform.preview && inRegion(el, platform.preview);
   }
+  function inChat(el) {
+    return inRegion(el, "[role=log]", chatName);
+  }
   function inFeed(el) {
-    return inRegion(el, "[role=log],[role=feed]", /(?:^|[\s_-])(?:chat|chatroom|comments?|feed|cards?)(?:$|[\s_-])/i);
+    // Activity effects can carry the broadcast's own ID. Unlike an aside
+    // with a dedicated player, they cannot be a navigation destination.
+    return inChat(el) || inRegion(el, "[role=feed],[data-gift],[data-badge]",
+      /(?:^|[\s_-])(?:feed|cards?|gifts?|badges?)(?:$|[\s_-])/i);
   }
   function isAuxiliary(el) {
     // A playlist is also a legitimate destination for a new main video.
@@ -342,7 +361,9 @@
   }
   function controlKind(el) {
     const label = (el.getAttribute("aria-label") || el.title || "").trim();
-    if (fullscreenName.test(label || buttonCaption(el))) return "screen";
+    const caption = buttonCaption(el);
+    if (conflictingScreen.test(label) || conflictingScreen.test(el.title) || conflictingScreen.test(caption)) return "conflict";
+    if (fullscreenName.test(label || caption)) return "screen";
     const name = [el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("data-plyr"),
       el.getAttribute("data-control"), el.getAttribute("data-action"), el.getAttribute("data-a-target"),
       el.getAttribute("class"), !el.childElementCount && el.textContent?.slice(0, 48),
@@ -351,7 +372,7 @@
     if (/\b(?:seek|scrub|timeline|progress|time slider)\b|탐색|진행|재생\s*위치/i.test(name)) return "seek";
     if (/\b(?:settings|speed|quality|captions?|subtitles?|pip)\b|설정|화질|배속|재생\s*속도|자막/i.test(name)) return "options";
     if (/\b(?:play|pause|playback-toggle)\b|재생|일시\s*정지/i.test(name)) return "play";
-    if (el.matches(platform.fullscreenButton) && !conflictingScreen.test(label)) return "screen";
+    if (el.matches(platform.fullscreenButton)) return "screen";
   }
   function useInnerStage(scope, player) {
     scope.stage = player;
@@ -363,6 +384,7 @@
   // exhausted by a page shell is not evidence that it is safe to promote it.
   function controlScope(media, player) {
     const layers = new Map(), watched = new Set(), parents = new Set();
+    const excluded = new Set();
     const nearby = new Set(), dedicated = new Set();
     const adjacent = new Map(), nearbyKinds = new Set();
     let truncated = false, blocked = false;
@@ -374,14 +396,22 @@
       if (outerBranch === "blocked") break;
       const bars = [], kinds = new Set();
       let specificBar = false, linked = false, local = false, allowance, evidence = 0;
-      function inspect(el, level) {
+      function inspect(el, level, ambiguousParent = false) {
         budget--;
         allowance--;
         if (el === panel || el.localName === "script" || el.localName === "style") return false;
         const branch = controlBranch(el);
         // Decorative ads and dormant embeds are not alternative players.
         // Never collect button evidence from those subtrees.
-        if (el.matches(".ads") || (el.localName === "iframe" && (!isVisible(el) || isCollapsed(el)))) return false;
+        if (el.matches(".ads") || (platform.controlDecorations && el.matches(platform.controlDecorations)) ||
+            (el.localName === "iframe" && (!isVisible(el) || isCollapsed(el)))) return false;
+        // A chat beside this video's controls is a separate branch. Keep
+        // its actions out of discovery and remove its column while expanded.
+        if (!ambiguousParent && (el.matches("[role=log]") ||
+            (chatName.test(controlName(el)) && branch !== "ambiguous" && !el.matches(directControl)))) {
+          excluded.add(el);
+          return false;
+        }
         if (el.localName === "video" || el.localName === "iframe" ||
             (branch === "blocked" && el.localName !== "footer")) {
           blocked = true;
@@ -395,11 +425,12 @@
           !el.matches("[aria-hidden=true],[hidden]") && fullscreenName.test(buttonCaption(el)));
         const action = el.matches(controlsSelector) || el.matches(platform.fullscreenButton);
         if (action || caption || bar || level <= 1) watched.add(el);
-        if (level <= 1) {
+        if (level <= 1 || el.localName.includes("-")) {
           nearby.add(el);
           if (bar || el.matches(platform.fullscreenButton)) dedicated.add(el);
         }
         const kind = (action || caption) && controlKind(el);
+        if (kind === "conflict" || (kind === "screen" && inChat(el) && !inChat(media))) return false;
         const controlsMedia = media.id && el.getAttribute("aria-controls")?.split(/\s+/).includes(media.id);
         if (kind) kinds.add(kind);
         if (controlsMedia) linked = true;
@@ -407,8 +438,8 @@
         let found = !!(kind || controlsMedia);
         if (!action || ambiguous) {
           for (const child of childrenOf(el)) {
-            if (allowance <= 0 || level >= 8) { truncated = true; break; }
-            if (inspect(child, level + 1)) found = true;
+            if (allowance <= 0 || level >= 12) { truncated = true; break; }
+            if (inspect(child, level + 1, ambiguousParent || ambiguous)) found = true;
           }
         }
         if (ambiguous && evidence === before) blocked = true;
@@ -480,7 +511,7 @@
     }
     // An outer toolbar is optional. Never take ownership of the site's
     // popover or disqualify an explicitly visible inner player with it.
-    const scope = {stage, layers, watched, parents, nearby, dedicated, truncated, blocked, inferred};
+    const scope = {stage, layers, watched, parents, nearby, dedicated, excluded, truncated, blocked, inferred};
     if (player && stage !== player && !promoted.has(stage) &&
         (stage.hasAttribute("popover") || !isVisible(stage))) {
       useInnerStage(scope, player);
@@ -541,6 +572,7 @@
                  (el.localName.includes("-") || el.matches("div,section,article,main"))) shadowHosts.push(el);
         if (el.localName === "iframe") {
           frames.add(el);
+          if (excludedFrame(el)) continue;
           let doc;
           try { doc = el.contentDocument; } catch {}
           const before = candidates.length;
@@ -561,16 +593,17 @@
     function add(media, player, enclosing, priority, scope) {
       const stage = scope?.stage ?? player;
       const rect = media.getBoundingClientRect();
+      const collapsed = media.localName === "iframe" ? isCollapsed(media) : !rect.width || !rect.height;
       const hiddenFrames = enclosing.filter(isCollapsed);
       const visible = visiblePath(media, player, stage, enclosing);
-      if (rect.width && rect.height && !hiddenFrames.length && visible) {
+      if (!collapsed && !hiddenFrames.length && visible) {
         const activeReel = !!platform.isActiveReel?.(player);
         candidates.push({media, player, stage, scope, enclosing, activeReel, priority, opaque: isOpaque(media), area: rect.width * rect.height});
-      } else if (!selection || matchesSelection({media, player, enclosing})) {
+      } else if (!selection || matchesSelection({media, player, stage, enclosing})) {
         if (!visible) {
           for (let node = media; node; node = composedParent(node)) hiddenVisibility.add(node);
         }
-        if (!rect.width || !rect.height) hiddenSizes.add(media);
+        if (collapsed) hiddenSizes.add(media);
         for (const frame of hiddenFrames) hiddenSizes.add(frame);
         for (let node = media; node; node = composedParent(node)) {
           if (node.hasAttribute?.("popover")) hiddenPopovers.add(node);
@@ -581,29 +614,50 @@
     roots.add(document);
     candidates.sort((a, b) => b.opaque - a.opaque || b.activeReel - a.activeReel ||
       b.priority - a.priority || b.area - a.area);
-    const best = candidates[0];
+    // A chat clip with only an inferred action remains available for
+    // explicit cycling but cannot open an independent window on its own.
+    const best = candidates.find(c => !c.scope?.inferred || !inChat(c.media));
     if (active && !best) for (const host of shadowHosts) waitForShadow(host);
     return {roots, frames, candidates, best, hiddenPopovers, hiddenSizes, hiddenVisibility};
   }
 
-  function identity({player, media}) {
-    const mediaId = media.getAttribute("data-video-id") || media.getAttribute("data-content-id");
-    const domId = mediaId || player.getAttribute("data-video-id") || player.getAttribute("data-content-id");
+  function explicitId(el) {
+    return el?.getAttribute("data-video-id")?.trim() || el?.getAttribute("data-content-id")?.trim() ||
+      (platform.id === "custom" ? el?.getAttribute("data-channel")?.trim() : null);
+  }
+  function identity({player, media, stage}) {
+    const mediaId = explicitId(media);
+    let domId = mediaId || explicitId(player);
+    // A live stream's blob URL and tracks can both change on a quality
+    // switch. Only inherit an enclosing ID from a single, stable video slot.
+    let inherited = false;
+    if (platform.id === "custom" && media.localName === "video" && !mediaId) {
+      const shell = domId ? player : explicitId(stage) ? stage : parent(stage || player);
+      const id = explicitId(shell);
+      domId = null;
+      if (id && !shell.matches("body,html") && !isAuxiliary(media)) {
+        const videos = shell.querySelectorAll("video");
+        const shadowVideos = shell.shadowRoot?.querySelectorAll("video");
+        if (videos.length + (shadowVideos?.length || 0) === 1 && (videos[0] || shadowVideos?.[0]) === media) {
+          domId = id;
+          inherited = true;
+        }
+      }
+    }
     const contentId = platform.contentId?.(player, media, domId) || domId || null;
     const fromRoute = !domId && !!contentId && platform.contentIdFromURL;
     // A media URL is used only for equality in this document. Never fetch or persist it.
     const stream = media.srcObject;
     const source = stream ? null : media.currentSrc || media.src;
-    return {contentId, mediaId, stream, source, fromRoute};
+    return {contentId, mediaId, stream, source, fromRoute, inherited};
   }
 
   function remember(best, candidates) {
     const container = best.player.parentNode;
     const key = identity(best);
-    const stageId = nativeStageId(best);
     if (selection && !key.contentId) key.contentId = selection.key.contentId;
     return {
-      best, key, stageId, container, mediaPath: domPosition(best.media),
+      best, key, container, mediaPath: domPosition(best.media), auxiliary: platform.id === "custom" && isAuxiliary(best.media),
       slot: Array.prototype.indexOf.call(container.children, best.player),
       containerPath: domPosition(container), documentURL: best.player.ownerDocument.URL,
       otherPlayers: new WeakSet(candidates.filter(c => c.player !== best.player).map(c => c.player))
@@ -638,26 +692,26 @@
       selection.containerPath !== null && domPosition(container) === selection.containerPath;
   }
 
-  function nativeStageId({media, player, stage}) {
-    if (media !== player || media === stage || !media.controls || platform.id !== "custom") return null;
-    const id = stage?.getAttribute("data-video-id");
-    if (!id || isAuxiliary(media)) return null;
-    const videos = stage.querySelectorAll("video");
-    return videos.length === 1 && videos[0] === media ? id : null;
-  }
   function sameVideo(candidate) {
     const old = selection.key;
     const next = identity(candidate);
     if (old.contentId && next.contentId && old.contentId !== next.contentId) return false;
     // An embedded player can navigate to a different broadcast in the same frame.
     if (candidate.media.localName === "iframe") return !!old.source && old.source === next.source;
-    // A native video can be replaced during a quality switch. Only trust a
-    // single media slot inside the same, explicitly identified control shell.
-    if (selection.stageId && candidate.stage === selection.best.stage && !old.contentId && !next.contentId) {
-      return nativeStageId(candidate) === selection.stageId;
-    }
     const sameId = old.contentId && old.contentId === next.contentId;
     const youtube = platform.id === "youtube";
+    if (platform.id === "custom" && candidate.media !== selection.best.media) {
+      if (!selection.auxiliary && isAuxiliary(candidate.media)) return false;
+      if (old.inherited || next.inherited) {
+        if (!sameId || !old.inherited || !next.inherited) return false;
+        // An unchanged stream or blob in the same single-video player
+        // survives a preceding sibling. Other replacements need the same slot.
+        if (candidate.player === selection.best.player &&
+            ((old.stream && old.stream === next.stream) ||
+             (old.source?.startsWith("blob:") && old.source === next.source))) return true;
+        return domPosition(candidate.media) === selection.mediaPath;
+      }
+    }
     if (sameId && !youtube) return true;
     // Quality controls may change the source of the exact same video element.
     // A replacement player/media pair must still pass an identity check.
@@ -764,9 +818,10 @@
     });
     if (!candidate) return null;
     const next = identity(candidate);
-    if (next.contentId && old.contentId ? next.contentId !== old.contentId : !unchanged(candidate, next)) {
-      pendingNavigation = null;
-    }
+    const changed = next.contentId && old.contentId ? next.contentId !== old.contentId : !unchanged(candidate, next);
+    // After the deadline we are only waiting for an eligible main player.
+    // A returning broadcast can legitimately reuse the prior content ID.
+    if (expiresAt === null || changed) pendingNavigation = null;
     return candidate;
   }
 
@@ -777,6 +832,7 @@
       // Break ties within the top visibility/reel group, without reordering
       // the list used for explicit cycling or promoting audio-only streams.
       const {best, candidates} = result;
+      if (!best) return null;
       const expected = candidates.length > 1 && platform.navigationId?.(new URL(location.href));
       if (expected) {
         const exact = candidates.find(c => c.opaque === best.opaque && c.activeReel === best.activeReel &&
@@ -943,6 +999,21 @@
     if (start < value.length) tracks.push(value.slice(start));
     return tracks;
   }
+  // Expand small fixed repeats only. Resolved pixel rows would freeze auto
+  // tracks (and percentages) at their pre-promotion sizes.
+  function gridRows(value) {
+    if (/\[|subgrid/.test(value)) return [];
+    const rows = [];
+    for (const track of gridTracks(value)) {
+      if (!track.startsWith("repeat(")) { rows.push(track); continue; }
+      const repeat = /^repeat\((\d+),\s*(.+)\)$/.exec(track);
+      if (!repeat) return [];
+      const count = Number(repeat[1]), group = gridTracks(repeat[2]);
+      if (!group.length || rows.length + count * group.length > 64) return [];
+      for (let i = 0; i < count; i++) rows.push(...group);
+    }
+    return rows;
+  }
   function layerBars(bars) {
     return bars.flatMap(el => el.localName === "slot" ? Array.from(childrenOf(el)) : [el]);
   }
@@ -953,6 +1024,7 @@
   function mediaLayout(best, style) {
     const {media, stage: target, scope} = best;
     if (media.localName !== "video") return;
+    for (const el of scope.excluded) if (withinPlayer(el, target)) style(el, {display: "none"});
     boxModel(target);
     const fills = new Map();
     for (let node = media; node !== target; node = parent(node)) {
@@ -1010,7 +1082,7 @@
       }
       if (box.display.endsWith("grid")) {
         const grid = {display: "grid"};
-        const tracks = gridTracks(box.rows);
+        const tracks = gridRows(box.rows);
         let row = Number(boxModel(child).row) || 1 + flow.filter(el =>
           el.compareDocumentPosition(branch) & Node.DOCUMENT_POSITION_FOLLOWING).length;
         // Multiple columns can share one row. Do not invent a row for each
@@ -1036,7 +1108,7 @@
         if (row && box.rows === "none") {
           grid["grid-template-rows"] = Array.from({length: flow.length + 1}, (_, i) =>
             i === row - 1 ? "minmax(0, 1fr)" : "auto").join(" ");
-        } else if (tracks.length >= row && row > 0 && !/repeat\(|\[|subgrid/.test(box.rows)) {
+        } else if (tracks.length >= row && row > 0) {
           tracks[row - 1] = "minmax(0, 1fr)";
           grid["grid-template-rows"] = tracks.join(" ");
         }
@@ -1439,6 +1511,19 @@
     }
     return true;
   }
+  // A portal and its choices can each live in a separate open shadow.
+  function* menuContents(el) {
+    yield el;
+    for (const root of discovery.roots) {
+      if (root.host && root.ownerDocument === el.ownerDocument && withinPlayer(root.host, el)) yield root;
+    }
+  }
+  function firstMenuItem(el) {
+    for (const root of menuContents(el)) {
+      const item = root.querySelector(menuItem);
+      if (item) return item;
+    }
+  }
   // A portal can need background rendering without being a reason to eat Esc.
   // Only menus are viewport-tested. Scrolled media remain eligible as before.
   function interactiveMenu(el) {
@@ -1448,9 +1533,14 @@
     for (let node = el; node; node = parent(node)) {
       if (node.matches(notificationRole + ',[hidden],[inert],[aria-hidden="true"],[data-state="closed"]')) return false;
     }
-    const items = el.querySelectorAll(menuItem);
-    for (const item of items) if (menuItemHit(item)) return true;
-    return !items.length && el.matches(menuItem + ",[tabindex]") && menuItemHit(el);
+    let hasItems = false;
+    for (const root of menuContents(el)) {
+      for (const item of root.querySelectorAll(menuItem)) {
+        hasItems = true;
+        if (menuItemHit(item)) return true;
+      }
+    }
+    return !hasItems && el.matches(menuItem + ",[tabindex]") && menuItemHit(el);
   }
   function siteMenuOpen(event) {
     for (const menu of openPortals) {
@@ -1489,13 +1579,22 @@
       // semantics. Ordinary transport controls do not start this observer.
       const delay = 2000;
       menuIntent = {trigger: new WeakRef(trigger), until: performance.now() + delay, budget: 96};
-      intentObserver.observe(trigger.ownerDocument, {subtree: true, attributes: true,
-        attributeFilter: ["hidden", "aria-hidden", "data-state", "class", "style"]});
+      const options = {subtree: true, attributes: true,
+        attributeFilter: ["hidden", "aria-hidden", "data-state", "class", "style"]};
+      intentObserver.observe(trigger.ownerDocument, options);
+      // Attribute records do not cross shadow boundaries. Reuse the same
+      // short-lived input budget for menus that only toggle hidden.
+      let watched = 0;
+      for (const root of discovery.roots) {
+        if (!root.host || root.ownerDocument !== trigger.ownerDocument) continue;
+        if (++watched > 32) break;
+        intentObserver.observe(root, options);
+      }
       intentTimer = setTimeout(clearMenuIntent, delay);
     }
   }
   function menuEvidence(el, trigger) {
-    const item = el.querySelector(menuItem);
+    const item = firstMenuItem(el);
     if (!item) return false;
     if (trigger.id && el.getAttribute("aria-labelledby")?.split(/\s+/).includes(trigger.id)) return true;
     if (el.matches('[role=menu],[role=listbox],' + menuChoice) || item.matches(menuChoice)) return true;
@@ -1516,7 +1615,7 @@
     if (!menuIntent || linkedMenus.has(el)) return;
     if (el.matches(menuItem)) el = el.parentElement?.closest(menuRole) || el;
     const role = el.hasAttribute("role") && el.matches(menuRole);
-    if ((!role && el.localName !== "div") || el.closest(notificationRole) || linkedMenus.has(el)) return;
+    if ((!role && el.localName !== "div") || inRegion(el, notificationRole) || linkedMenus.has(el)) return;
     const trigger = menuIntent.trigger.deref();
     if (!trigger?.isConnected || !inMenuScope(trigger) || trigger.ownerDocument !== el.ownerDocument ||
         inMenuScope(el) || !eligibleMenu(el) || !menuEvidence(el, trigger)) return;
@@ -1559,8 +1658,7 @@
         el.querySelector("video, iframe, [autofocus]")) return false;
     for (let node = el; node?.nodeType === Node.ELEMENT_NODE; node = parent(node)) {
       if (node.matches("aside, nav, [role=log], [role=feed], [role=complementary]") ||
-          /(?:^|[\s_-])(?:chat|comments?|ads?|advertisement|recommendations?)(?:$|[\s_-])/i.test(
-            node.id + " " + node.getAttribute("class"))) return false;
+          /(?:^|[\s_-])(?:chat|comments?|ads?|advertisement|recommendations?)(?:$|[\s_-])/i.test(controlName(node))) return false;
     }
     return true;
   }
@@ -1673,7 +1771,7 @@
         const {width, height} = el.getBoundingClientRect();
         visible = !!width && !!height &&
           (el.matches(menuRole) || (/^(fixed|absolute)$/.test(view.getComputedStyle(el).position) &&
-            !!el.querySelector(menuItem)));
+            !!firstMenuItem(el)));
       }
       if (!visible) state.blocked = false;
       if (visible && !state.raised && !state.blocked) raiseMenu(el, state);
@@ -2041,6 +2139,7 @@
   }
   function blocksHint(path, top) {
     if (path.some(el => (el.matches?.(hintMenu) && !isPlayerDialog(el)) || linkedMenus.get(el)?.visible)) return true;
+    if (ownsFullscreen(path)) return true;
     // Let users reach an open bar across title links and gaps between its
     // buttons. The very edge also works when a site fills the entire header.
     if (top <= 6 || (!panel.inert && panel.matches(":popover-open") && panel.style.opacity === "1")) return false;
@@ -2309,6 +2408,7 @@
     best.stage = scope.stage;
     watchControls(scope);
     if (old.stage !== scope.stage || old.layers.size !== scope.layers.size) return true;
+    if (old.excluded.size !== scope.excluded.size || [...scope.excluded].some(el => !old.excluded.has(el))) return true;
     for (const [node, {branch, bars}] of scope.layers) {
       const before = old.layers.get(node);
       if (before?.branch !== branch || before.bars.length !== bars.length ||
@@ -2458,7 +2558,7 @@
       if (selection && frame) selection.documentURL = frame.URL;
       // If the old player disappeared, keep the destination constraints for
       // late arrivals. Never turn the deadline into a fresh pick of a preview.
-      pendingNavigation = !selection && url === pageURL && (frame || expectedId)
+      pendingNavigation = !selection && url === pageURL && (frame || expectedId || platform.id === "custom")
         ? {...pendingNavigation, expiresAt: null} : null;
       needsDiscovery = true;
     }
@@ -2573,6 +2673,7 @@
     }
   }
   function observeFrameContents(frame) {
+    if (excludedFrame(frame)) return;
     const doc = frame.contentDocument;
     if (!doc || observers.has(doc)) return;
     discovery.roots.add(doc);
@@ -2607,7 +2708,7 @@
   function waitForShadow(host) {
     if (!active || !host?.isConnected || host.shadowRoot || pendingShadowHosts.has(host) ||
         host.nodeType !== Node.ELEMENT_NODE || pendingShadowHosts.size >= maxShadowHosts) return;
-    pendingShadowHosts.set(host, performance.now() + 850);
+    pendingShadowHosts.set(host, performance.now() + 1600);
     if (!discovery?.best) startShadowChecks();
   }
   function waitForShadowTree(root) {
@@ -2621,7 +2722,7 @@
   }
   function startShadowChecks() {
     if (shadowTimer || !pendingShadowHosts.size) return;
-    const delays = [150, 250, 450];
+    const delays = [150, 250, 450, 400];
     let attempt = 0;
     function check() {
       if (!active) return cancelShadowChecks();
@@ -2685,7 +2786,8 @@
       }
       if (el === best?.media) discover = true;
       if (scope && !controlsDirty) {
-        if (checkHints && (attributes || el.localName === "button") && el.matches(controlHints)) checkControls();
+        if (checkHints && (attributes || el.localName === "button" || el.localName.startsWith("media-")) &&
+            el.matches(controlHints)) checkControls();
         // An existing player path can itself move into an added wrapper.
         if (!checkHints && scope.parents.has(el)) checkHints = true;
       }
@@ -2730,19 +2832,23 @@
 
   function navigationIdentity(el) {
     if (attributeTargets.has(el)) return true;
-    if (inFeed(el) || isPreview(el)) return false;
-    if (el.localName === "video") {
-      const match = playerForVideo(el);
-      if (!match) return false;
-      if (!isAuxiliary(el)) return true;
+    if (!el.isConnected) return false;
+    const video = el.localName === "video", frame = el.localName === "iframe";
+    if (!video && !frame && !el.matches(platform.players.join(",")) &&
+        !(platform.identityContainer && el.matches(platform.identityContainer))) return false;
+    if (isPreview(el)) return false;
+    if (isAuxiliary(el)) {
       // A dedicated player may itself be mounted in an aside. Only its
-      // exact destination ID can justify switching away from the main one.
-      return !!pendingNavigation?.expectedId && match.player.matches(platform.players.join(",")) &&
-        identity({...match, media: el}).contentId === pendingNavigation.expectedId;
+      // exact destination ID can justify a scan, whether the change came
+      // from the media itself or from its enclosing player.
+      if (!pendingNavigation?.expectedId || inFeed(el)) return false;
+      const media = video ? el : el.querySelector("video");
+      const match = media && !inFeed(media) && playerForVideo(media);
+      return !!match && match.player.matches(platform.players.join(",")) &&
+        identity({...match, media}).contentId === pendingNavigation.expectedId;
     }
-    if (el.localName === "iframe") return matchesPlatformFrame(el);
-    return el.matches(platform.players.join(",")) ||
-      (platform.identityContainer && el.matches(platform.identityContainer));
+    if (video) return !!playerForVideo(el);
+    return !frame || matchesPlatformFrame(el);
   }
   function onChanges(changes) {
     if (!active || !discovery) return;
@@ -2757,7 +2863,7 @@
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
         removed = true;
         if (direct) (siblings ??= new Set()).add(node);
-        if (best?.scope?.watched.has(node)) checkControls();
+        if (best?.scope?.watched.has(node) || best?.scope?.excluded.has(node)) checkControls();
         if (isSheet(node) || (node.childElementCount && node.querySelector(sheetSelector))) onSheetChange();
         if (best ? attributeTargets.has(node) : node.matches("video, source, iframe") ||
             node.querySelector("video, source, iframe")) discover = true;
@@ -2798,6 +2904,9 @@
     if (siblings) for (const node of siblings) updateSibling(node);
     if (discover) return discoverSoon();
     for (const change of changes) {
+      // A removed badge has lost its auxiliary ancestors by delivery time.
+      // The childList pass above already handled removal of the selected path.
+      if (change.type === "attributes" && !change.target.isConnected && !attributeTargets.has(change.target)) continue;
       if (change.type === "attributes" && attributeTargets.has(change.target)) {
         if (visibilityAttributes.has(change.attributeName) || change.attributeName === "id") transitionsDirty = true;
         if (panel && !panel.inert && (change.target === document.body || change.target === document.documentElement) &&
@@ -2812,7 +2921,7 @@
                  (change.attributeName === "controls" && change.target.localName === "video" &&
                   change.target.controls && navigationIdentity(change.target)) ||
                  (["class", "id"].includes(change.attributeName) && !attributeTargets.has(change.target) &&
-                   change.target.matches(platform.players.join(",")) && !inFeed(change.target) && !isPreview(change.target) &&
+                   change.target.matches(platform.players.join(",")) && navigationIdentity(change.target) &&
                    change.target.querySelector("video")))) {
         return discoverSoon();
       } else if (!best && discovery?.hiddenVisibility?.has(change.target)) {
@@ -2827,7 +2936,7 @@
       } else if (change.attributeName === "video-id" && best && withinPlayer(best.media, change.target)) {
         return discoverSoon();
       } else if (change.target === best?.media || change.target === best?.player || change.target === best?.stage) {
-        if (change.attributeName === "src" && change.target.localName === "iframe") return discoverSoon();
+        if (["src", "srcdoc"].includes(change.attributeName) && change.target.localName === "iframe") return discoverSoon();
         if (identityAttributes.includes(change.attributeName)) return discoverSoon();
         // UI state classes on the selected player/video don't affect their
         // fixed inline layout. Geometry writes are handled by the style branch.
@@ -2857,7 +2966,7 @@
       }
       if (size !== discovery.path.size || !targetConnected(best)) return discoverSoon();
     }
-    if (best.scope?.parents.has(slot) || best.scope?.parents.has(slot.getRootNode().host)) checkControls();
+    if (best.scope && inControlBranch(slot, best.scope)) checkControls();
   }
   function observeRoot(root) {
     if (observers.has(root)) return;
@@ -3160,32 +3269,30 @@
       windowAction("swapCell", false, tabId !== undefined ? {targetTabId: Number(tabId)} : {targetSlot: Number(slot)});
     } else windowAction(action);
   }
-  function handlePopupClick(event) {
-    if (event.target === panel) return capturePanelClick(event);
-    if (!active || !event.isTrusted || event.button !== 0 || document.fullscreenElement ||
-        event.target?.ownerDocument?.fullscreenElement) return;
+  function ownsFullscreen(path) {
     const target = discovery?.best?.stage;
-    if (!target) return;
-    const path = event.composedPath();
+    if (!target) return false;
     // Prefer the actual action over a nested decorative icon. Plain
     // div/span controls need a recognized label or an adapter selector.
     const button = path.find(el => el.matches?.('button,[role=button],input[type=button],a[href]')) ||
       path.find(el => el.matches?.(platform.fullscreenButton) ||
         (el.matches?.("div,span") && discovery.best.scope?.watched.has(el) && controlKind(el) === "screen"));
-    if (!button || !withinPlayer(button, target) || button.matches(':disabled,[aria-disabled=true]') ||
+    if (!button || !withinPlayer(button, target) || inChat(button) || button.matches(':disabled,[aria-disabled=true]') ||
         path.some(el => el !== target && !isPlayerDialog(el) &&
-          el.matches?.('dialog,[role=dialog],[role=menu],[role=listbox],[role=slider],[role=menuitem]'))) return;
-    let name = (button.getAttribute("aria-label") || button.title || "").trim();
-    if (!name && discovery.best.scope?.watched.has(button)) name = buttonCaption(button);
+          el.matches?.('dialog,[role=dialog],[role=menu],[role=listbox],[role=slider],[role=menuitem]'))) return false;
+    const kind = controlKind(button);
+    if (kind === "screen") return button.matches(platform.fullscreenButton) ||
+      !!(button.getAttribute("aria-label") || button.title || discovery.best.scope?.watched.has(button));
     // A web component may put the action on its host and use an unlabelled
     // shadow button. Never infer it from a child icon or override a label.
-    if (!fullscreenName.test(name)) {
-      const host = !name && !controlKind(button) &&
-        path.find(el => el.shadowRoot && el.matches(platform.fullscreenButton) && withinPlayer(button, el));
-      if (host && (!withinPlayer(host, target) || host.matches("[disabled],[aria-disabled=true]"))) return;
-      const action = host || button;
-      if (!action.matches(platform.fullscreenButton) || controlKind(action) !== "screen" || conflictingScreen.test(name)) return;
-    }
+    if (kind || button.getAttribute("aria-label") || button.title) return false;
+    const host = path.find(el => el.shadowRoot && el.matches(platform.fullscreenButton) && withinPlayer(button, el));
+    return host && withinPlayer(host, target) && !host.matches("[disabled],[aria-disabled=true]") && controlKind(host) === "screen";
+  }
+  function handlePopupClick(event) {
+    if (event.target === panel) return capturePanelClick(event);
+    if (!active || !event.isTrusted || event.button !== 0 || document.fullscreenElement ||
+        event.target?.ownerDocument?.fullscreenElement || !ownsFullscreen(event.composedPath())) return;
     windowAction("restore");
     event.preventDefault();
     event.stopImmediatePropagation();

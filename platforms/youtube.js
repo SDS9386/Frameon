@@ -22,10 +22,20 @@
       return /^\/(?:watch|embed(?:\/videoseries)?)\/?$/.test(url.pathname) ? url.searchParams.get("v")
         : url.pathname.match(/^\/(?:live|shorts|embed)\/([^/]+)/)?.[1];
     },
-    matchFrame(url) {
-      return ["www.youtube.com", "youtube.com", "m.youtube.com", "www.youtube-nocookie.com", "youtube-nocookie.com"]
-        .includes(url.hostname) && (/^\/embed\/[\w-]+\/?$/.test(url.pathname) ||
-          (/^\/embed\/?$/.test(url.pathname) && ["list", "playlist", "v"].some(k => url.searchParams.get(k)?.trim())));
+    matchFrame({hostname, pathname, searchParams}) {
+      if (!["www.youtube.com", "youtube.com", "m.youtube.com", "www.youtube-nocookie.com", "youtube-nocookie.com"]
+        .includes(hostname)) return false;
+      const slug = /^[_-]*[a-zA-Z0-9][\w-]*$/;
+      if (/^\/embed(?:\/videoseries)?\/?$/.test(pathname)) {
+        const ids = ["list", "playlist", "v"].filter(name => searchParams.has(name));
+        return ids.length === 1 && searchParams.getAll(ids[0]).length === 1 &&
+          (ids[0] === "playlist" ? /^[\w-]+(?:,[\w-]+)*$/ : slug).test(searchParams.get(ids[0]));
+      }
+      if (/^\/embed\/live_stream\/?$/.test(pathname)) {
+        return searchParams.getAll("channel").length === 1 && slug.test(searchParams.get("channel"));
+      }
+      const id = pathname.match(/^\/embed\/([^/]+)\/?$/)?.[1];
+      return !!id && slug.test(id) && !/^(?:chat|live_chat(?:_replay)?|ads?|comments?|videoseries|live_stream)$/i.test(id);
     },
     surfaces: [".html5-video-container"],
     isActiveReel(player) {

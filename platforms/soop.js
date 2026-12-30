@@ -15,9 +15,14 @@
       const id = url.pathname.match(/^\/(?:player|[\w-]+)\/(\d+)(?:\/|$)/);
       return id ? url.hostname + "/" + id[1] : null;
     },
-    matchFrame(url) {
-      return (url.hostname === "play.sooplive.com" && livePath.test(url.pathname)) ||
-        (url.hostname === "vod.sooplive.com" && vodPath.test(url.pathname));
+    matchFrame({hostname, pathname}) {
+      if (hostname.endsWith(".co.kr") && !/\/embed\/?$/.test(pathname)) return false;
+      if (hostname === "play.sooplive.com" || hostname === "play.sooplive.co.kr") {
+        return livePath.test(pathname) && /^\/[_-]*[a-zA-Z0-9]/.test(pathname) &&
+          !/^\/(?:login|logout|signup|auth|settings|search|help|chat|ads?|comments?|embed|player)(?:\/|$)/i.test(pathname);
+      }
+      return (hostname === "vod.sooplive.com" || hostname === "vod.sooplive.co.kr") &&
+        /^\/player\/\d+(?:\/embed)?\/?$/.test(pathname);
     },
     surfaces: ["#videoLayer"],
     contentIdFromURL: true,

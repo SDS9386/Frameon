@@ -53,9 +53,17 @@
     comparableIds(a, b) {
       return a.split(":", 1)[0] === b.split(":", 1)[0];
     },
-    matchFrame(url) {
-      return (url.hostname === "player.twitch.tv" && url.pathname === "/") ||
-        (url.hostname === "clips.twitch.tv" && /^\/embed\/?$/.test(url.pathname));
+    matchFrame({hostname, pathname, searchParams}) {
+      const slug = /^[_-]*[a-zA-Z0-9][\w-]*$/;
+      if (hostname === "clips.twitch.tv" && /^\/embed\/?$/.test(pathname)) {
+        return searchParams.getAll("clip").length === 1 && slug.test(searchParams.get("clip"));
+      }
+      if (hostname !== "player.twitch.tv" || pathname !== "/") return false;
+      // A collection may start at a particular video. A live channel stands alone.
+      const formats = {channel: /^_*[a-zA-Z0-9]\w*$/, video: /^v?\d+$/, collection: slug};
+      const ids = Object.keys(formats).filter(name => searchParams.has(name));
+      const validTarget = ids.length === 1 || (ids.length === 2 && !searchParams.has("channel"));
+      return validTarget && ids.every(id => searchParams.getAll(id).length === 1 && formats[id].test(searchParams.get(id)));
     },
     surfaces: [".video-player__container", ".video-ref", '[data-a-target="video-ref"]']
   };

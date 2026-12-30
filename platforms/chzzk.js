@@ -13,9 +13,9 @@
       const vod = url.pathname.match(/^\/video\/(\d+)\/?$/);
       return vod ? "chzzk-vod-" + vod[1] : null;
     },
-    matchFrame(url) {
-      return ["chzzk.naver.com", "tv.naver.com"].includes(url.hostname) &&
-        /^\/embed\/(?:[\w-]+\/)*[\w-]+\/?$/.test(url.pathname);
+    matchFrame({hostname, pathname}) {
+      return (hostname === "chzzk.naver.com" && /^\/embed\/(?:(?:live|clips?)\/[\w-]+|video\/\d+)\/?$/.test(pathname)) ||
+        (hostname === "tv.naver.com" && /^\/embed\/\d+\/?$/.test(pathname));
     },
     surfaces: [".pzp-pc__video", ".webplayer-internal-video"],
     contentIdFromURL: true,
