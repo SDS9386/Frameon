@@ -1414,7 +1414,8 @@ async function exerciseStreaming(fixture) {
 
   await fixture("custom.example/live-chat-state", "<main></main>", async ({page, player, evaluate}) => {
     await evaluate(trace);
-    for (const [body, layout] of [["chat-open",""],["","has-chat"]]) {
+    for (const [body, layout] of [["chat-open",""],["","has-chat"],["has-chatting",""],["","chatting-open"],
+      ["no-chatting",""],["","chatting-closed"],["layout_has_chatting","chatting_open no-chatting"]]) {
       await page.evaluate(({body, layout}) => {
         document.body.className = body;
         const main = document.querySelector("main");
@@ -1437,8 +1438,15 @@ async function exerciseStreaming(fixture) {
         el.innerHTML = '<iframe src="https://www.youtube.com/embed/A"></iframe>';
       });
       assert.equal((await player("probe")).ok, false);
+      await page.locator("main").evaluate(el => el.classList.replace("chat", "chatting_zone"));
+      assert.equal((await player("probe")).ok, false);
+      await page.locator("main").evaluate(el => {
+        el.innerHTML = "<article><video></video><button>Fullscreen</button></article>";
+      });
+      assert.equal((await player("probe")).ok, false);
     }
     console.log("PASS chat-open and has-chat layouts allow the main embed and fullscreen action while actual chat stays excluded");
+    console.log("PASS chatting state classes allow embeds and fullscreen while chatting_zone still excludes both");
   });
 
   await fixture("custom.example/fixed", '<article style="position:relative"></article>', async ({page, player}) => {
@@ -1479,6 +1487,488 @@ async function exerciseStreaming(fixture) {
   });
 }
 
+async function trackPlayerResources(evaluate) {
+  await evaluate(`(() => {
+    const observers = new Set(), timers = new Set(), listeners = [], stores = new Set();
+    globalThis.cost = {scans:0};
+    globalThis.styleEntries = () => [...stores].reduce((sum, store) => sum + store.size, 0);
+    globalThis.resources = () => [observers.size, timers.size, listeners.length];
+    for (const proto of [Document.prototype, DocumentFragment.prototype, Element.prototype]) {
+      const query = proto.querySelectorAll;
+      proto.querySelectorAll = function(s) { if (s === "*") cost.scans++; return query.call(this, s); };
+    }
+    function track(proto, key, update) {
+      const original = proto[key];
+      proto[key] = function(...args) {
+        update(this, ...args);
+        return original.apply(this, args);
+      };
+    }
+    for (const {prototype} of [MutationObserver, ResizeObserver, IntersectionObserver]) {
+      track(prototype, "observe", ob => observers.add(ob));
+      track(prototype, "disconnect", ob => observers.delete(ob));
+    }
+    track(Map.prototype, "set", (store, key, value) => {
+      if (typeof key === "string" && /^[0-9]+$/.test(key) && (value instanceof Element || value?.props)) stores.add(store);
+    });
+    const timeout = window.setTimeout;
+    window.setTimeout = (fn, delay, ...args) => {
+      const id = timeout(() => { timers.delete(id); fn(...args); }, delay);
+      timers.add(id);
+      return id;
+    };
+    track(window, "clearTimeout", (_, id) => timers.delete(id));
+    track(EventTarget.prototype, "addEventListener", (el, type, fn) => listeners.push({el,type,fn}));
+    track(EventTarget.prototype, "removeEventListener", (el, type, fn) => {
+      const i = listeners.findIndex(r => r.el === el && r.type === type && r.fn === fn);
+      if (i >= 0) listeners.splice(i, 1);
+    });
+  })()`);
+}
+
+async function exerciseClosedPlayers(fixture) {
+  for (const mode of ["closed", "open"]) {
+    await fixture("custom.example/late-clone-" + mode,
+      '<video controls style="width: 480px"></video><aside style="color: teal"></aside><x-late></x-late>',
+      async ({page, player, evaluate}) => {
+        await trackPlayerResources(evaluate);
+        assert.ok((await player("open")).ok);
+        await evaluate(`globalThis.picture = document.querySelector("video").cloneNode(true);
+          globalThis.background = document.querySelector("aside").cloneNode(true);
+          document.querySelector("video").remove(); 0`);
+        assert.deepEqual(await evaluate("[picture.style.width, background.style.contentVisibility]"), ["100%", "hidden"]);
+        await page.waitForFunction(() => !document.querySelector("aside").style.contentVisibility);
+        // Stop just after the bounded upgrade check finds the root, before
+        // the next scheduled discovery. No dependence on the check interval.
+        const result = await evaluate(`(async () => {
+          const host = document.querySelector("x-late");
+          const root = host.attachShadow({mode:"${mode}"});
+          const late = picture.cloneNode(true);
+          root.append(picture, background);
+          const read = Object.getOwnPropertyDescriptor(Element.prototype, "shadowRoot").get;
+          cost.scans = 0;
+          await new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error("missing upgrade check")), 2500);
+            Object.defineProperty(host, "shadowRoot", {configurable:true, get() {
+              delete host.shadowRoot;
+              clearTimeout(timeout);
+              resolve();
+              return read.call(this);
+            }});
+          });
+          root.append(late);
+          broadcastPlayer.stop();
+          return [picture.getAttribute("style"), background.getAttribute("style"), late.getAttribute("style"),
+            root.innerHTML.includes("data-broadcast-layout-"), !!root.querySelector("[popover]"),
+            cost.scans, ...resources(), styleEntries()];
+        })()`);
+        assert.deepEqual(result, ["width: 480px", "color: teal", "width: 480px", false, false, 0, 0, 0, 0, 0]);
+        console.log("PASS stop before rediscovery cleans a delayed " + mode + " root, including same-task video and background clones");
+      });
+  }
+
+  for (const mode of ["single", "nested", "delayed"]) {
+    await fixture("custom.example/closed-" + mode, '<x-view style="display:block"></x-view><nav></nav>',
+      async ({page, player, evaluate, toggle}) => {
+        await trackPlayerResources(evaluate);
+        await evaluate(`globalThis.rootFor = chrome.dom.openOrClosedShadowRoot.bind(chrome.dom);
+          globalThis.panelVisits = 0;
+          chrome.dom.openOrClosedShadowRoot = el => {
+            if (el.matches("body>div[popover]") || el.getRootNode().host?.matches("body>div[popover]")) panelVisits++;
+            return rootFor(el);
+          }; 0`);
+        if (mode === "delayed") {
+          assert.ok((await player("start")).ok);
+          await page.waitForTimeout(240);
+        }
+        await page.evaluate(mode => {
+          const shell = document.querySelector("x-view").attachShadow({mode:"closed"});
+          let root = shell;
+          if (mode !== "single") {
+            shell.innerHTML = '<x-viewer style="display:block"></x-viewer><footer></footer>';
+            root = shell.firstChild.attachShadow({mode:"closed"});
+          }
+          root.innerHTML = '<article style="position: relative"><video style="display:block;width:480px;height:270px"></video>' +
+            '<div style="position:absolute;bottom:0;left:0"><button title=Play>▷</button>' +
+            '<button title=Fullscreen><span>⛶</span></button></div><span class=badge></span></article>' +
+            '<aside class=chat style="color: teal"></aside>';
+          const [play, full] = root.querySelectorAll("button");
+          if (mode === "nested") {
+            play.parentElement.style.top = "8px";
+            play.parentElement.style.bottom = "auto";
+          }
+          window.movie = root.querySelector("article");
+          window.chat = root.querySelector("aside");
+          window.siblings = [chat, shell.querySelector("footer"), document.querySelector("nav")].filter(Boolean);
+          window.hits = [];
+          window.actions = {play, full};
+          for (const [key, button] of Object.entries(actions)) {
+            button.onclick = event => { if (event.isTrusted) hits.push(key); };
+          }
+          window.original = [movie.outerHTML, ...siblings.map(el => el.getAttribute("style"))];
+        }, mode);
+        const click = async key => {
+          const [x, y] = await page.evaluate(key => {
+            const r = actions[key].getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2];
+          }, key);
+          await page.mouse.click(x, y);
+        };
+        if (mode !== "delayed") {
+          await click("full");
+          assert.deepEqual(await page.evaluate(() => hits.splice(0)), ["full"]);
+          await toggle();
+        }
+        await page.waitForFunction(() => movie.matches(":popover-open"));
+        assert.ok(await page.evaluate(() => document.querySelector("x-view").shadowRoot === null &&
+          movie.querySelector("video").style.getPropertyPriority("width") === "important" &&
+          siblings.every(el => el.style.contentVisibility === "hidden")));
+        assert.equal((await player("reselect")).count, 1);
+        assert.ok(await evaluate("resources()[0] > 0 && resources()[2] > 0 && styleEntries() > 0"));
+        await evaluate("cost.scans = 0");
+        await page.evaluate(() => {
+          chat.innerHTML = "<span></span>".repeat(250);
+          movie.querySelector(".badge").innerHTML = "<i></i>".repeat(100);
+          const branch = chat.appendChild(document.createElement("x-copies")).attachShadow({mode:"closed"});
+          window.copy = branch.appendChild(movie.cloneNode(true));
+        });
+        await page.waitForTimeout(300);
+        assert.equal(await page.evaluate(() => copy.hasAttribute("popover") || copy.querySelector("video").style.width !== "480px"), false);
+        await page.mouse.move(20, 200);
+        await click("play");
+        assert.deepEqual(await page.evaluate(() => hits), ["play"]);
+        assert.ok(await page.locator("body>div[popover]").evaluate(el => el.inert));
+        await page.mouse.move(20, 2);
+        const [x, y] = await evaluate(`globalThis.more = rootFor(document.querySelector("body>div[popover]")).querySelector("[data-action=more]");
+          const r = more.getBoundingClientRect(); [r.x + r.width/2, r.y + r.height/2]`);
+        await page.mouse.click(x, y);
+        assert.equal(await evaluate("more.getAttribute('aria-expanded')"), "true");
+        await page.mouse.move(20, 200);
+        assert.deepEqual(await evaluate("[cost.scans, panelVisits]"), [0, 0]);
+        if (mode === "delayed") {
+          // attachShadow does not itself enqueue a mutation. Race the next
+          // upgrade check with stop and inspect both kinds of cloned stamp.
+          const result = await evaluate(`(async () => {
+            const root = rootFor(rootFor(document.querySelector("x-view")).firstChild);
+            const host = root.querySelector("article").appendChild(document.createElement("x-pending"));
+            await Promise.resolve();
+            const late = host.attachShadow({mode:"closed"});
+            late.append(root.querySelector("video").cloneNode(true), root.querySelector("aside").cloneNode(false));
+            broadcastPlayer.stop();
+            host.remove();
+            return [...resources(), styleEntries(), late.firstChild.style.width, late.lastChild.getAttribute("style"),
+              late.innerHTML.includes("data-broadcast-layout-"), root.adoptedStyleSheets.length];
+          })()`);
+          assert.deepEqual(result, [0, 0, 0, 0, "480px", "color: teal", false, 0]);
+        } else {
+          if (mode === "nested") await click("full");
+          else await page.keyboard.press("Escape");
+          await page.locator("body>div[popover]").waitFor({state:"detached"});
+          assert.deepEqual(await evaluate("[...resources(), styleEntries()]"), [0, 0, 0, 0]);
+        }
+        assert.deepEqual(await page.evaluate(() => hits), ["play"]);
+        assert.ok(await page.evaluate(() => {
+          movie.querySelector(".badge").replaceChildren();
+          return movie.outerHTML === original[0] && siblings.every((el, i) => el.getAttribute("style") === original[i+1]) &&
+            ![movie, copy, ...siblings].some(el => el.outerHTML.includes("data-broadcast-layout-"));
+        }));
+        await click("full");
+        assert.deepEqual(await page.evaluate(() => hits), ["play", "full"]);
+        console.log("PASS closed " + mode + " player preserves controls, isolates the mini bar and releases all resources and clones");
+      });
+  }
+
+  await fixture("custom.example/closed-projection", '<x-view><video slot=movie width=480 height=270></video></x-view>',
+    async ({page, player, evaluate}) => {
+      await page.locator("x-view").evaluate(host => {
+        const root = host.attachShadow({mode:"closed"});
+        root.innerHTML = '<section><slot name=movie></slot><button title=Fullscreen></button></section><aside></aside>';
+        window.projected = root;
+      });
+      assert.ok((await player("open")).ok);
+      assert.deepEqual(await page.evaluate(() => {
+        const video = document.querySelector("video");
+        return [projected.firstChild.matches(":popover-open"), projected.lastChild.style.contentVisibility,
+          video.style.getPropertyPriority("width"), video.getBoundingClientRect().width > innerWidth * .9];
+      }), [true, "hidden", "important", true]);
+      await player("stop");
+      await page.evaluate(() => {
+        const host = document.createElement("x-open");
+        document.body.replaceChildren(host);
+        host.attachShadow({mode:"open"}).innerHTML = "<video controls></video>";
+      });
+      for (const api of ["undefined", "()=>{throw new Error('unavailable')}"]) {
+        await evaluate("chrome.dom.openOrClosedShadowRoot = " + api + "; 0");
+        assert.ok((await player("open")).ok);
+        await player("stop");
+      }
+      console.log("PASS closed slots keep their projected media and open roots work without the Chrome shadow API");
+    });
+}
+
+async function exerciseIconFallback(fixture) {
+  const icon = '<svg width=20 height=20><rect width=20 height=20></rect></svg>';
+  const button = "<button>" + icon + "</button>";
+  const row = '<div style="display:flex;height:38px">' + button + '<span role=button>' + icon + "</span></div>";
+  const movie = '<article><video width=480 height=270 style="display:block"></video>' + row + "</article>";
+  const slider = '<span role=slider style="display:block;width:140px;height:24px"></span>';
+  const withSlider = movie.replace('<span role=button>' + icon + '</span>', slider);
+  const playStream = async el => {
+    const canvas = document.createElement("canvas");
+    el.srcObject = canvas.captureStream(5);
+    canvas.getContext("2d").fillRect(0, 0, 120, 80);
+    await el.play();
+  };
+  await fixture("custom.example/not-media-controls", movie, async ({page, player}) => {
+    await page.locator("video").evaluate(playStream);
+    const results = [];
+    for (const content of [
+      "<button>Subscribe</button><button>Login</button>",
+      '<div tabindex=0 style="width:40px"></div>'.repeat(2),
+      '<button>' + icon + 'Subscribe</button><button>' + icon + 'Login</button>',
+      '<button aria-label=Subscribe>' + icon + '</button>' + slider,
+      '<button>Login</button>' + slider
+    ]) {
+      await page.locator("article > div").evaluate((bar, html) => { bar.innerHTML = html; }, content);
+      results.push((await player("probe")).ok);
+    }
+    assert.deepEqual(results, [false, false, false, false, false]);
+    console.log("PASS live streams reject text actions, empty focusable divs and unrelated labels beside a slider or SVG");
+
+    const times = "<button>09:00</button><button>10:00</button>";
+    for (const content of [
+      times,
+      '<div tabindex="0">09:00</div><div tabindex="0">10:00</div>',
+      "<button>1x</button><button>1.5x</button>",
+      times + button.replace("<button", "<button disabled"),
+      times + slider.replace("display:block", "opacity:0;display:block")
+    ]) {
+      await page.locator("article > div").evaluate((bar, html) => {
+        bar.innerHTML = '<form style="display:flex">' + html + '</form>';
+      }, content);
+      const probe = await player("probe");
+      const open = await player("open");
+      assert.deepEqual([probe.ok, open.ok], [false, false], content);
+    }
+    console.log("PASS time and speed readouts alone cannot authorize probe or open without a visible icon or slider");
+  });
+
+  for (const [name, style] of [["visibility", "visibility:hidden"], ["display", "display:none"]]) {
+    await fixture("custom.example/icon-restore-" + name, "<section>" + withSlider + "</section><aside></aside>",
+      async ({page, player, evaluate}) => {
+        await trackPlayerResources(evaluate);
+        await page.locator("video").evaluate(playStream);
+        assert.ok((await player("open")).ok);
+        const stage = page.locator("article:popover-open");
+        await stage.waitFor();
+        await page.locator("section").evaluate((el, css) => el.setAttribute("style", css), style);
+        await page.waitForFunction(() => !document.querySelector("article").hasAttribute("popover"));
+        assert.equal(await page.locator("aside").getAttribute("style"), null);
+        await page.locator("section").evaluate(el => el.removeAttribute("style"));
+        await stage.waitFor({timeout: 2000});
+        assert.equal(await page.locator("video").evaluate(el => el.style.getPropertyPriority("width")), "important");
+        assert.equal(await page.locator("aside").evaluate(el => el.style.contentVisibility), "hidden");
+        assert.deepEqual(await evaluate("broadcastPlayer.stop(); [...resources(), styleEntries()]"), [0, 0, 0, 0]);
+        console.log("PASS icon and slider player automatically returns after an ancestor changes " + name);
+      });
+  }
+
+  await fixture("custom.example/next-navigation?room=A", '<main><div id=player-portal><video controls></video></div></main>' +
+    '<div class=chatting_zone><video></video></div>', async ({page, player, evaluate}) => {
+    await trackPlayerResources(evaluate);
+    assert.ok((await player("open")).ok);
+    await page.evaluate(markup => {
+      history.pushState({}, "", "?room=B");
+      document.querySelector("#player-portal").innerHTML = markup;
+    }, withSlider);
+    await page.waitForFunction(() => !document.querySelector(".chatting_zone").style.contentVisibility);
+    await page.waitForTimeout(250);
+    assert.equal(await page.locator("main :popover-open").count(), 0);
+    await evaluate("cost.scans = 0");
+    await page.locator(".chatting_zone video").evaluate(el => el.dispatchEvent(new Event("loadedmetadata")));
+    await page.waitForTimeout(240);
+    assert.equal(await evaluate("cost.scans"), 0);
+    await page.locator("#player-portal video").evaluate(playStream);
+    await page.locator("article:popover-open").waitFor({timeout: 2000});
+    assert.equal(await page.locator(".chatting_zone").evaluate(el => el.style.contentVisibility), "hidden");
+    assert.deepEqual(await evaluate("broadcastPlayer.stop(); [cost.scans, ...resources(), styleEntries()]"), [0, 0, 0, 0, 0]);
+    console.log("PASS delayed portal metadata after pushState selects the new icon player without a deadline wait or full scan");
+  });
+
+  await fixture("custom.example/anonymous-stream", movie + "<aside></aside>", async ({page, player, evaluate}) => {
+    await trackPlayerResources(evaluate);
+    const original = await page.evaluate(async () => {
+      const video = document.querySelector("video");
+      const canvas = document.createElement("canvas");
+      video.srcObject = canvas.captureStream(5);
+      canvas.getContext("2d").fillRect(0, 0, 120, 80);
+      await video.play();
+      window.hits = [];
+      for (const el of document.querySelectorAll("button,[role=button]")) {
+        el.onclick = e => { if (e.isTrusted) hits.push(el.localName); };
+      }
+      return document.body.innerHTML;
+    });
+    assert.ok((await player("probe")).ok);
+    assert.ok((await player("open")).ok);
+    await page.locator("article:popover-open").waitFor();
+    await evaluate("cost.scans = 0");
+    await page.locator("article").evaluate(el => el.insertAdjacentHTML("beforeend", '<span class=badge></span>'));
+    await page.waitForTimeout(250);
+    assert.ok(await page.evaluate(() => {
+      const v = document.querySelector("video"), r = v.getBoundingClientRect();
+      const b = document.querySelector("article div").getBoundingClientRect();
+      return v.style.getPropertyPriority("width") === "important" && r.width === innerWidth &&
+        r.height > innerHeight * .8 && r.bottom <= b.top && b.bottom <= innerHeight;
+    }));
+    await page.locator("article button").click();
+    await page.locator("article [role=button]").click();
+    assert.deepEqual(await page.evaluate(() => hits), ["button", "span"]);
+    assert.deepEqual(await evaluate("broadcastPlayer.stop(); [cost.scans, ...resources(), styleEntries()]"), [0, 0, 0, 0, 0]);
+    await page.locator(".badge").evaluate(el => el.remove());
+    assert.equal(await page.evaluate(() => document.body.innerHTML), original);
+    console.log("PASS a live video with only anonymous SVG controls keeps its clickable row and stops with zero retained resources");
+  });
+
+  await fixture("custom.example/anonymous-filters", "", async ({page, player, evaluate}) => {
+    // Override read-only media state in the extension's isolated world. Use
+    // real DOM geometry, visibility and control semantics for every case.
+    const mount = async (content, overrides = "") => {
+      await page.evaluate(html => { document.body.innerHTML = html; }, content);
+      await evaluate(`for (const v of document.querySelectorAll("video")) {
+        Object.defineProperties(v, {currentSrc:{value:"blob:fixture"}, duration:{value:60}, ${overrides}});
+      } 0`);
+    };
+    for (const [name, markup, overrides] of [
+      ["background loop", movie.replace("<video", "<video autoplay muted loop"), "paused:{value:false}"],
+      ["five-second promo", movie.replace("<video", "<video muted"), "paused:{value:false}, duration:{value:5}"],
+      ["ten seconds", movie, "duration:{value:10}"],
+      ["no source", movie, 'currentSrc:{value:""}'],
+      ["silent and paused", movie, "volume:{value:0}"],
+      ["ended and muted", movie, "muted:{value:true}, paused:{value:false}, ended:{value:true}"],
+      ["pending metadata", movie, "duration:{value:NaN}"],
+      ["small", movie.replace("480", "210")],
+      ["thin banner", movie.replace("270", "159")],
+      ["hidden video", movie.replace("display:block", "visibility:hidden")],
+      ["decoration", movie.replace(row, "")],
+      ["unrelated page buttons", movie.replace(row, '<div style="height:1200px"></div>' + row)],
+      ["single nested action", movie.replace(row, button.replace("<svg", "<svg tabindex=0"))],
+      ["disabled", movie.replace("<button", "<button disabled")],
+      ["invisible", movie.replace("<button", '<button style="opacity:0"')],
+      ["hidden", movie.replace("<button", "<button hidden")],
+      ["not clickable", movie.replace("<button", '<button style="pointer-events:none"')],
+      ["negative tabindex", movie.replace("role=button", "tabindex=-1")],
+      ["chat controls", movie.replace("<div", "<div class=chat")],
+      ["two videos", movie.replace(row, "<video></video>" + row)],
+      ["chat preview inside stage", movie.replace(row, '<div role=log><video></video></div>' + row)],
+      ...["class=chat", "role=log", "id=chatting_zone", "class=chatting-panel", "class=aside", "class=sidebar",
+        "class=feed", "class=badge", "class=gift",
+        "class=ad-slot", "data-ad-id=1"].map(attr => [attr, "<section " + attr + ">" + movie + "</section>"])
+    ]) {
+      await mount(markup, overrides);
+      assert.equal((await player("probe")).ok, false, name);
+    }
+    console.log("PASS anonymous fallback rejects background loops, short promos, decoration, auxiliary regions and ambiguous controls");
+    for (const [markup, overrides] of [
+      [movie.replace("480", "180").replace("270", "320")],
+      [movie.replace("role=button", "tabindex=0")],
+      [movie.replace(row, button + "<input type=range>")],
+      [movie.replace(row, button + "<button>1.5x</button>")],
+      [movie.replace(row, button + "<button>01:32 / 20:00</button>")],
+      [movie.replace(row, "<button>1.5x</button>" + slider)],
+      [movie.replace("role=button", 'style="cursor:pointer"')],
+      [movie, "paused:{value:false},duration:{value:NaN}"],
+      [movie, "muted:{value:true},paused:{value:false},duration:{value:Infinity}"],
+      [movie, 'currentSrc:{value:""},readyState:{value:1}']
+    ]) {
+      await mount(markup, overrides);
+      assert.ok((await player("probe")).ok, markup + overrides);
+    }
+    await mount('<section style="opacity:0">' + movie + '</section><div style="height:2000px"></div>' + movie);
+    assert.ok((await player("open")).ok);
+    assert.equal(await page.locator("body>article:popover-open").count(), 1);
+    assert.equal((await player("reselect")).count, 2);
+    await player("stop");
+    console.log("PASS anonymous fallback accepts portrait, range and focusable controls and ranks offscreen media above transparent media");
+
+    for (const explicit of ['<video controls width=320 height=180></video>',
+      '<section><video></video><button title=Fullscreen></button></section>',
+      '<iframe src="https://player.vimeo.com/video/123"></iframe>']) {
+      await evaluate("globalThis.durationReads=0");
+      await mount(movie + explicit, "paused:{value:false},duration:{get(){durationReads++;return 60}}");
+      assert.ok((await player("open")).ok, explicit);
+      assert.equal((await player("reselect")).count, 1);
+      assert.equal(await page.locator("article:popover-open").count(), 0);
+      assert.equal(await evaluate("durationReads"), 0);
+      await player("stop");
+    }
+    console.log("PASS native controls, explicit fullscreen and later allowed embeds each exclude all anonymous candidates");
+  });
+  for (const route of ["www.youtube.com/watch?v=A", "chzzk.naver.com/live/a", "www.twitch.tv/abc", "play.sooplive.com/abc/123"]) {
+    await fixture(route, movie, async ({player, evaluate}) => {
+      await evaluate('Object.defineProperties(document.querySelector("video"),{currentSrc:{value:"blob:test"},duration:{value:60}});0');
+      assert.equal((await player("probe")).ok, false, route);
+    });
+  }
+  console.log("PASS anonymous controls never enable the fallback for any of the four dedicated adapters");
+
+  const ratio = 'class="relative h-full pb-[56.25%]"';
+  await fixture("custom.example/next-portal", `<style>
+      .relative {position:relative} .h-full {height:100%} [class~="pb-[56.25%]"] {padding-bottom:56.25%}
+      main {position:relative;width:70vw} #player-portal,video {position:absolute;inset:0;width:100%;height:100%}
+      #chatting_zone {position:absolute;top:0;right:0;width:25vw} [role=slider] {display:block;width:160px;height:26px}
+    </style><div class="has-chat chat-open"><main id="player-area" data-testid="play-player">
+      <div id="player-portal"></div><div ${ratio}></div><template id="B:1"></template></main>
+      <div id="chatting_zone"><button>채팅</button><button>열혈팬</button></div></div><div hidden id="S:1"></div>`,
+    async ({page, player, evaluate}) => {
+      await trackPlayerResources(evaluate);
+      assert.equal((await player("probe")).ok, false);
+      assert.ok((await player("start")).ok);
+      // Resolve the streamed boundary, hydrate the portal, then deliver
+      // media metadata separately, after the initial discovery has settled.
+      await page.evaluate(markup => {
+        const chunk = document.getElementById("S:1");
+        chunk.innerHTML = markup;
+        document.getElementById("B:1").remove();
+        document.querySelector("#player-portal").append(...chunk.children);
+        chunk.remove();
+        window.hits = 0;
+        for (const el of document.querySelectorAll("#player-portal button,[role=slider]")) {
+          el.onclick = e => { if (e.isTrusted) hits++; };
+        }
+      }, `<div ${ratio}><video></video></div><div style="position:absolute;bottom:0;display:flex">
+        ${button}<span role=slider></span></div>`);
+      await page.waitForTimeout(240);
+      assert.equal(await page.locator("#player-portal:popover-open").count(), 0);
+      const portal = page.locator("#player-portal");
+      const initial = await portal.evaluate(el => el.outerHTML);
+      await portal.locator("video").evaluate(playStream);
+      await page.locator("#player-portal:popover-open").waitFor();
+      assert.deepEqual(await page.evaluate(() => {
+        const video = document.querySelector("video"), box = video.getBoundingClientRect();
+        const slider = document.querySelector("[role=slider]").getBoundingClientRect();
+        return [box.left, box.top, box.width - innerWidth, box.height - innerHeight,
+          getComputedStyle(video.parentElement).paddingBottom, slider.top >= 0 && slider.bottom <= innerHeight,
+          document.querySelector("#chatting_zone").style.contentVisibility];
+      }), [0, 0, 0, 0, "0px", true, "hidden"]);
+      await portal.locator("button").click();
+      await portal.locator("[role=slider]").click();
+      assert.equal(await page.evaluate(() => hits), 2);
+      await evaluate("cost.scans = 0");
+      await page.locator("#chatting_zone").evaluate(async chat => {
+        for (let i = 0; i < 20; i++) {
+          chat.insertAdjacentHTML("beforeend", "<div><span>message</span><i class=badge></i></div>".repeat(50));
+          await Promise.resolve();
+        }
+      });
+      await page.waitForTimeout(300);
+      assert.deepEqual(await evaluate("broadcastPlayer.stop(); [cost.scans, ...resources(), styleEntries()]"), [0, 0, 0, 0, 0]);
+      assert.equal(await portal.evaluate(el => el.outerHTML), initial);
+      assert.equal(await page.locator("#chatting_zone").getAttribute("style"), null);
+      console.log("PASS delayed Next.js player-portal hydration fills the 56.25% wrapper, keeps the SVG and slider and suspends 1000 chatting_zone messages with zero scans");
+    });
+}
+
 async function exerciseShadowUpgrades(fixture) {
   await fixture("custom.example/reassigned-bar", '<article style="position:relative"><video controls></video>' +
     '<section style="position:absolute;bottom:0"><div></div></section></article>', async ({page, player, evaluate}) => {
@@ -1505,38 +1995,7 @@ async function exerciseShadowUpgrades(fixture) {
 
   await fixture("custom.example/late-bar", '<article style="position:relative"><video controls></video></article>',
     async ({page, player, evaluate}) => {
-      await evaluate(`(() => {
-        const observers = new Set(), timers = new Set(), listeners = [];
-        globalThis.cost = {scans:0};
-        globalThis.resources = () => [observers.size, timers.size, listeners.length];
-        for (const proto of [Document.prototype, DocumentFragment.prototype, Element.prototype]) {
-          const query = proto.querySelectorAll;
-          proto.querySelectorAll = function(s) { if (s === "*") cost.scans++; return query.call(this, s); };
-        }
-        function track(proto, key, update) {
-          const original = proto[key];
-          proto[key] = function(...args) {
-            update(this, ...args);
-            return original.apply(this, args);
-          };
-        }
-        for (const {prototype} of [MutationObserver, ResizeObserver, IntersectionObserver]) {
-          track(prototype, "observe", ob => observers.add(ob));
-          track(prototype, "disconnect", ob => observers.delete(ob));
-        }
-        const timeout = window.setTimeout;
-        window.setTimeout = (fn, delay, ...args) => {
-          const id = timeout(() => { timers.delete(id); fn(...args); }, delay);
-          timers.add(id);
-          return id;
-        };
-        track(window, "clearTimeout", (_, id) => timers.delete(id));
-        track(EventTarget.prototype, "addEventListener", (el, type, fn) => listeners.push({el,type,fn}));
-        track(EventTarget.prototype, "removeEventListener", (el, type, fn) => {
-          const i = listeners.findIndex(r => r.el === el && r.type === type && r.fn === fn);
-          if (i >= 0) listeners.splice(i, 1);
-        });
-      })()`);
+      await trackPlayerResources(evaluate);
       assert.ok((await player("open")).ok);
       await page.locator("video:popover-open").waitFor();
       // Let all checks for hosts present at startup expire first.
@@ -3402,7 +3861,8 @@ async function exercisePlayerTools(context, worker, extensionId) {
       };
       const setZoom = factor => worker.evaluate(({tabId, factor}) => chrome.tabs.setZoom(tabId, factor), {tabId, factor});
       const tabActive = () => worker.evaluate(async tabId => (await chrome.tabs.get(tabId)).active, tabId);
-      await test({page, player, send, evaluate, setZoom, tabActive});
+      const toggle = () => worker.evaluate(id => enqueue(() => perform("toggle", id)), tabId);
+      await test({page, player, send, evaluate, setZoom, tabActive, toggle});
       assert.equal((await player("stop")).ok, true);
     } finally {
       await page.close();
@@ -3422,6 +3882,8 @@ async function exercisePlayerTools(context, worker, extensionId) {
   await exerciseAdaptiveLayout(fixture);
   await exerciseControlUpdates(fixture);
   await exerciseShadowUpgrades(fixture);
+  await exerciseClosedPlayers(fixture);
+  await exerciseIconFallback(fixture);
   await exerciseStreaming(fixture);
   await exerciseCustomCompatibility(fixture);
   await exerciseMenuVisibility(fixture);

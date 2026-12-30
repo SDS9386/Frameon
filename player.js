@@ -225,8 +225,9 @@
 
   function detachRoot(root, observer) {
     observer.disconnect();
-    if (root.nodeType === Node.DOCUMENT_NODE) {
+    if (root.nodeType === Node.DOCUMENT_NODE || root.mode === "closed") {
       for (const type of menuEvents) root.removeEventListener(type, onMenuInput, true);
+      if (root !== document) root.removeEventListener("click", handlePopupClick, true);
     }
     root.removeEventListener("toggle", onPortalChange, true);
     root.removeEventListener("close", onPortalChange, true);
@@ -242,7 +243,6 @@
     root.removeEventListener("load", onSheetLoad, true);
     if (root.nodeType === Node.DOCUMENT_NODE && root !== document) {
       root.removeEventListener("keydown", handleEscape, true);
-      root.removeEventListener("click", handlePopupClick, true);
     }
   }
   const applied = new Map();
@@ -295,15 +295,15 @@
   const boundary = 'html,body,main,nav,aside,header,footer,#app,#root,#__next,[role=main],[role=navigation],' +
     '[role=complementary],[role=feed],[role=log],[role=list],[role=listitem],ytd-watch-grid,ytd-watch-flexy,' +
     'ytd-reel-video-renderer,ytm-reel-video-renderer';
-  const unrelated = /(?:^|[\s_-])(?:chat|chatroom|sidebar|comments?|recommend(?:ed|ations?)?|playlist|feed|cards?|ads?|advert(?:ising)?)(?:$|[\s_-])/i;
+  const unrelated = /(?:^|[\s_-])(?:chat|chatroom|chatting|sidebar|comments?|recommend(?:ed|ations?)?|playlist|feed|cards?|ads?|advert(?:ising)?)(?:$|[\s_-])/i;
   // A chat toggle is an action. A wrapper such as playlist-controls needs
   // adapter or media evidence in its own branch before it can be promoted.
   const directControl = 'button,a[href],input,select,[role=button],[role=slider],[role=link]';
   const namedControls = /(?:^|[\s_-])(?:playlist|chat|comments?|feed|cards?)[_-](?:controls?|control[_-]?bar|toolbar)(?:$|[\s_-])/i;
-  const chatName = /(?:^|[\s_-])(?:chat|livechat|chatroom|comments?)(?:$|[\s_-])|채팅|댓글/i;
+  const chatName = /(?:^|[\s_-])(?:chat|livechat|chatroom|chatting|comments?)(?:$|[\s_-])|채팅|댓글/i;
   // A page can advertise chat state on any layout ancestor. Discard only
   // the state class, retaining a separate .chat, container ID or role=log.
-  const chatState = /(?:^|\s)(?:\S+[-_])?(?:(?:has|with|without|no|show|hide)[-_]chat|chat[-_](?:open|opened|closed|visible|hidden|shown|enabled|disabled|expanded|collapsed))(?=\s|$)/gi;
+  const chatState = /(?:^|\s)(?:\S+[-_])?(?:(?:has|with|without|no|show|hide)[-_]chat(?:ting)?|chat(?:ting)?[-_](?:open|opened|closed|visible|hidden|shown|enabled|disabled|expanded|collapsed))(?=\s|$)/gi;
   const adName = /(?:^|[\s_-])(?:ads?|advert(?:ising|isement)?)(?:$|[\s_-])|광고/i;
   function controlName(node) {
     const classes = node.getAttribute("class") || "";
@@ -338,12 +338,35 @@
     if (!unrelated.test(name) || node.matches(directControl)) return "normal";
     return namedControls.test(name) ? "ambiguous" : "blocked";
   }
+  // The page hides both the shadow root and the assignedSlot of projected
+  // children in closed mode. Remember only positive results: a host can
+  // upgrade after discovery. Never enter Frameon's own closed panel.
+  const closedRoots = new WeakMap();
+  function shadowOf(el) {
+    if (el?.nodeType !== Node.ELEMENT_NODE || el === panel || (panelRoot && el.getRootNode() === panelRoot)) return null;
+    try {
+      const root = el.shadowRoot || closedRoots.get(el) || globalThis.chrome?.dom?.openOrClosedShadowRoot?.(el);
+      if (root?.mode === "closed") closedRoots.set(el, root);
+      return root;
+    } catch { return null; }
+  }
+  function slotOf(node) {
+    const slot = node.assignedSlot;
+    if (slot) return slot;
+    const root = closedRoots.get(node.parentElement);
+    if (root) {
+      for (const candidate of root.querySelectorAll("slot")) {
+        if (root.slotAssignment === "manual" ? candidate.assignedNodes().includes(node) :
+            candidate.name === (node.slot || "")) return candidate;
+      }
+    }
+  }
   function childrenOf(node) {
     if (node.localName === "slot") {
       const assigned = node.assignedElements();
       if (assigned.length) return assigned;
     }
-    return (node.shadowRoot || node).children;
+    return (shadowOf(node) || node).children;
   }
   function buttonCaption(el) {
     if (!el.matches("button,[role=button],div,span,a")) return "";
@@ -380,15 +403,53 @@
       if (!withinPlayer(layer, player)) scope.layers.delete(layer);
     }
   }
+  const iconActions = 'button,[role=button],[tabindex]:not([tabindex="-1"]),[onclick]';
+  const mediaReadout = /^(?:\d+(?:\.\d+)?\s*[x×]|(?:\d+:)?\d{1,2}:\d{2}(?:\s*\/\s*(?:\d+:)?\d{1,2}:\d{2})?)$/i;
+  function iconMedia(media) {
+    const playing = !media.paused && !media.ended;
+    const audible = !media.muted && media.volume > 0;
+    if ((!playing && !audible) || (media.loop && media.muted) || audioOnly(media)) return false;
+    if (!(media.currentSrc || media.srcObject || media.readyState >= 1 ||
+          (media.src && media.getAttribute("src")?.trim() !== ""))) return false;
+    const duration = media.duration;
+    if (!(duration > 10 || (Number.isNaN(duration) &&
+          (media.srcObject || (playing && audible && media.readyState < 1))))) return false;
+    if (isAuxiliary(media) || inRegion(media, "[inert]", adName)) return false;
+    const {width, height} = media.getBoundingClientRect();
+    return Math.min(width, height) >= 160 && width * height >= 57600;
+  }
+  function iconActionKind(el, css, kind) {
+    if (el.matches("[role=slider],input[type=range]")) return "slider";
+    // Focusability or a pointer cursor alone is not a media signal. Reject
+    // ordinary page actions even if their caption is preceded by an SVG.
+    const action = el.matches(iconActions);
+    if (!action && !(el.childElementCount === 1 && (el.matches("a[href]") || css.cursor === "pointer"))) return;
+    const label = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+    if (label && !kind && !mediaReadout.test(label)) return;
+    const text = el.textContent.trim();
+    if (text) return action && mediaReadout.test(text) ? "readout" : undefined;
+    if (el.matches("svg,i,img") || el.querySelector("svg,i,img,[role=img],.icon") ||
+        css.backgroundImage.startsWith("url(") || css.maskImage?.startsWith("url(")) return "icon";
+  }
+  function adjacentAction(el, bounds) {
+    const box = el.getBoundingClientRect();
+    // A page shell can contain two actions several screens away. Allow a
+    // gap of one control row on any side, independent of the scroll offset.
+    const gap = Math.max(48, box.height);
+    return box.width > 0 && box.height > 0 && box.left <= bounds.right + gap && box.right >= bounds.left - gap &&
+      box.top <= bounds.bottom + gap && box.bottom >= bounds.top - gap;
+  }
   // Inspect only the sibling branches on this video's composed path. A budget
   // exhausted by a page shell is not evidence that it is safe to promote it.
-  function controlScope(media, player) {
+  function controlScope(media, player, icons = false) {
     const layers = new Map(), watched = new Set(), parents = new Set();
     const excluded = new Set();
     const nearby = new Set(), dedicated = new Set();
     const adjacent = new Map(), nearbyKinds = new Set();
     let truncated = false, blocked = false;
     let inferred = false;
+    let actionCount = 0, hasIconOrSlider = false;
+    const bounds = icons && media.getBoundingClientRect();
     let stage = player, outside = !player || player === media, depth = 0, budget = 240;
     for (let branch = media, container; (container = parent(branch)); branch = container) {
       if (outside && ++depth > (player && player !== media ? 2 : 12)) break;
@@ -431,17 +492,35 @@
         }
         const kind = (action || caption) && controlKind(el);
         if (kind === "conflict" || (kind === "screen" && inChat(el) && !inChat(media))) return false;
+        if (icons) {
+          if (branch !== "normal" || isAuxiliary(el) ||
+              el.matches("[hidden],[inert],:disabled,[disabled],[aria-disabled=true]")) return false;
+          const css = el.ownerDocument.defaultView.getComputedStyle(el);
+          if (css.opacity === "0") return false;
+          const type = iconActionKind(el, css, kind);
+          if (type) {
+            // Stop at the action. A focusable SVG inside a button is not a
+            // second control. Offscreen controls still have a rendered box.
+            if (css.pointerEvents === "none" || !isVisible(el) || !adjacentAction(el, bounds)) return false;
+            watched.add(el);
+            actionCount++;
+            if (type === "icon" || type === "slider") hasIconOrSlider = true;
+            return true;
+          }
+          if (el.matches("button,[role=button],a[href]")) return false;
+        }
         const controlsMedia = media.id && el.getAttribute("aria-controls")?.split(/\s+/).includes(media.id);
         if (kind) kinds.add(kind);
         if (controlsMedia) linked = true;
         if (specific || controlsMedia) evidence++;
-        let found = !!(kind || controlsMedia);
-        if (!action || ambiguous) {
+        let found = !icons && !!(kind || controlsMedia);
+        if (icons || !action || ambiguous) {
           for (const child of childrenOf(el)) {
             if (allowance <= 0 || level >= 12) { truncated = true; break; }
             if (inspect(child, level + 1, ambiguousParent || ambiguous)) found = true;
           }
         }
+        if (icons) return found;
         if (ambiguous && evidence === before) blocked = true;
         if (el.localName === "footer" && !bar && !local && !linked) blocked = true;
         // Native players can attach actions directly to icons in .controls.
@@ -472,6 +551,19 @@
         if (inspect(sibling, 0)) bars.push(sibling);
       }
       if (outside && blocked) break;
+      if (icons) {
+        // Keep the nearest complete, single-video scope. Unlike a named
+        // toolbar, two anonymous actions cannot justify a partial walk.
+        if (truncated || outerBranch !== "normal") break;
+        if (bars.length) layers.set(container, {branch, bars});
+        // Time and speed readouts can support a control, but a pair of
+        // appointment times by itself is not a player toolbar.
+        if (hasIconOrSlider && actionCount >= 2) {
+          stage = container.localName === "slot" ? container.getRootNode().host || container : container;
+          break;
+        }
+        continue;
+      }
       if (outside && outerBranch === "normal" && bars.length) {
         for (const kind of ["play", "volume", "seek"]) if (kinds.has(kind)) nearbyKinds.add(kind);
       }
@@ -511,7 +603,7 @@
     }
     // An outer toolbar is optional. Never take ownership of the site's
     // popover or disqualify an explicitly visible inner player with it.
-    const scope = {stage, layers, watched, parents, nearby, dedicated, excluded, truncated, blocked, inferred};
+    const scope = {stage, layers, watched, parents, nearby, dedicated, excluded, truncated, blocked, inferred, icons};
     if (player && stage !== player && !promoted.has(stage) &&
         (stage.hasAttribute("popover") || !isVisible(stage))) {
       useInnerStage(scope, player);
@@ -542,21 +634,30 @@
     return candidate.priority >= 0 && !isAuxiliary(candidate.media);
   }
 
-  function scan() {
+  function scan(known) {
     // checkVisibility and geometry must reflect only the site's own styles.
     syncBackground(null);
-    if (active) {
+    if (active && !known) {
       openPortals.clear();
       dialogObserver.disconnect();
       sheetObserver.disconnect();
     }
-    const roots = new Set();
-    const frames = new Set();
+    const roots = known?.roots ?? new Set();
+    const frames = known?.frames ?? new Set();
     const candidates = [];
+    const customVideos = [];
     const hiddenPopovers = new Set();
     const hiddenSizes = new Set();
     const hiddenVisibility = new Set();
     const shadowHosts = [];
+    function considerVideo(media, enclosing) {
+      const match = playerForVideo(media);
+      if (platform.id === "custom") customVideos.push({media, enclosing, recognized: !!match});
+      if (match) add(media, match.player, enclosing, audioOnly(media) ? -1 : !media.paused ? 3 : 2, match.scope);
+      else if (active && !known && platform.id === "custom") {
+        for (let node = parent(media); node && node !== media.ownerDocument.body; node = parent(node)) waitForShadow(node);
+      }
+    }
     function visit(root, enclosing) {
       if (!root || roots.has(root)) return;
       roots.add(root);
@@ -567,7 +668,8 @@
           registerPortal(el);
           if (isSheet(el)) observeSheet(el);
         }
-        if (el.shadowRoot) visit(el.shadowRoot, enclosing);
+        const shadow = shadowOf(el);
+        if (shadow) visit(shadow, enclosing);
         else if (active && platform.id === "custom" && shadowHosts.length < maxShadowHosts &&
                  (el.localName.includes("-") || el.matches("div,section,article,main"))) shadowHosts.push(el);
         if (el.localName === "iframe") {
@@ -582,12 +684,15 @@
           if ((candidates.length === before || (selection?.best.media === el &&
               !candidates.slice(before).some(primaryFrameTarget))) && matchesPlatformFrame(el)) add(el, el, enclosing, 2);
         }
-        if (el.localName !== "video") continue;
-        const match = playerForVideo(el);
-        if (match) add(el, match.player, enclosing, audioOnly(el) ? -1 : !el.paused ? 3 : 2, match.scope);
-        else if (active && platform.id === "custom") {
-          for (let node = parent(el); node && node !== el.ownerDocument.body; node = parent(node)) waitForShadow(node);
-        }
+        if (el.localName === "video") considerVideo(el, enclosing);
+      }
+    }
+    function watchHidden(media, visible, collapsed, hiddenFrames) {
+      if (collapsed) hiddenSizes.add(media);
+      for (const frame of hiddenFrames) hiddenSizes.add(frame);
+      for (let node = media; node; node = composedParent(node)) {
+        if (!visible) hiddenVisibility.add(node);
+        if (node.hasAttribute?.("popover")) hiddenPopovers.add(node);
       }
     }
     function add(media, player, enclosing, priority, scope) {
@@ -600,25 +705,55 @@
         const activeReel = !!platform.isActiveReel?.(player);
         candidates.push({media, player, stage, scope, enclosing, activeReel, priority, opaque: isOpaque(media), area: rect.width * rect.height});
       } else if (!selection || matchesSelection({media, player, stage, enclosing})) {
-        if (!visible) {
-          for (let node = media; node; node = composedParent(node)) hiddenVisibility.add(node);
-        }
-        if (collapsed) hiddenSizes.add(media);
-        for (const frame of hiddenFrames) hiddenSizes.add(frame);
-        for (let node = media; node; node = composedParent(node)) {
-          if (node.hasAttribute?.("popover")) hiddenPopovers.add(node);
-        }
+        watchHidden(media, visible, collapsed, hiddenFrames);
       }
     }
-    if (platform && platform.route.test(location.pathname)) visit(document, []);
+    if (known) {
+      // Only metadata changed since the last empty navigation scan. Recheck
+      // its videos in document order, including explicit controls, without
+      // walking unrelated DOM or rebuilding the root and portal observers.
+      for (const {ref, enclosing} of known.waitingVideos) {
+        const media = ref.deref();
+        if (media?.isConnected && inCurrentScope(media)) considerVideo(media, enclosing);
+      }
+    } else if (platform && platform.route.test(location.pathname)) visit(document, []);
     roots.add(document);
+    // A hidden icon player loses the visible controls or geometry needed to
+    // qualify. Track its path until it can pass the full checks again.
+    const previous = selection?.best;
+    if (previous?.scope?.icons && targetConnected(previous)) {
+      const {media, player, stage, enclosing} = previous;
+      const visible = visiblePath(media, player, stage, enclosing);
+      const collapsed = isCollapsed(media);
+      if (!visible || collapsed) watchHidden(media, visible, collapsed, enclosing.filter(isCollapsed));
+    }
+    // Finish all documents first: even a later allowed embed must preclude
+    // the fallback entirely, including for manual player cycling.
+    if (!candidates.length && customVideos.length) {
+      // Count even videos inside excluded branches (e.g. a chat preview)
+      // without rescanning a stage or overlooking a nested shadow.
+      const counts = new Map();
+      if (customVideos.length > 1) {
+        for (const {media} of customVideos) {
+          for (let node = parent(media); node; node = parent(node)) counts.set(node, (counts.get(node) || 0) + 1);
+        }
+      }
+      for (const {media, enclosing, recognized} of customVideos) {
+        if (recognized || !iconMedia(media)) continue;
+        const scope = controlScope(media, null, true);
+        if (!scope.stage || counts.get(scope.stage) > 1) continue;
+        add(media, scope.stage, enclosing, media.paused ? 2 : 3, scope);
+      }
+    }
     candidates.sort((a, b) => b.opaque - a.opaque || b.activeReel - a.activeReel ||
       b.priority - a.priority || b.area - a.area);
     // A chat clip with only an inferred action remains available for
     // explicit cycling but cannot open an independent window on its own.
     const best = candidates.find(c => !c.scope?.inferred || !inChat(c.media));
     if (active && !best) for (const host of shadowHosts) waitForShadow(host);
-    return {roots, frames, candidates, best, hiddenPopovers, hiddenSizes, hiddenVisibility};
+    const waitingVideos = pendingNavigation && !candidates.length && !hiddenVisibility.size && !hiddenSizes.size &&
+      customVideos.length ? customVideos.map(({media, enclosing}) => ({ref: new WeakRef(media), enclosing})) : null;
+    return {roots, frames, candidates, best, hiddenPopovers, hiddenSizes, hiddenVisibility, waitingVideos};
   }
 
   function explicitId(el) {
@@ -637,7 +772,7 @@
       domId = null;
       if (id && !shell.matches("body,html") && !isAuxiliary(media)) {
         const videos = shell.querySelectorAll("video");
-        const shadowVideos = shell.shadowRoot?.querySelectorAll("video");
+        const shadowVideos = shadowOf(shell)?.querySelectorAll("video");
         if (videos.length + (shadowVideos?.length || 0) === 1 && (videos[0] || shadowVideos?.[0]) === media) {
           domId = id;
           inherited = true;
@@ -744,6 +879,13 @@
   function onMetadata(event) {
     if (!active) return;
     if (waitingForVideo(event.target)) return discoverSoon();
+    if (!selection && !discovery?.best && platform.id === "custom" && event.target.localName === "video" &&
+        event.target.isConnected && !isAuxiliary(event.target) &&
+        (!pendingNavigation?.frame || pendingNavigation.frame === event.target.ownerDocument)) {
+      if (!pendingNavigation || !discovery?.waitingVideos) return discoverSoon();
+      discovery.metadataReady = true;
+      return schedule();
+    }
     if (!selection) return;
     if (selection.best.media === event.target) {
       const next = identity(selection.best);
@@ -887,11 +1029,11 @@
   }
 
   function parent(el) {
-    return el.assignedSlot || el.parentElement || el.getRootNode().host;
+    return slotOf(el) || el.parentElement || el.getRootNode().host;
   }
 
   function composedParent(node) {
-    return node.assignedSlot || node.parentNode || node.host ||
+    return slotOf(node) || node.parentNode || node.host ||
       (node !== document && node.nodeType === Node.DOCUMENT_NODE ? node.defaultView?.frameElement : null);
   }
 
@@ -902,10 +1044,10 @@
 
   function watchScope(result, best) {
     if (!best) return {roots: result.roots, frames: result.frames, best, hiddenPopovers: result.hiddenPopovers,
-      hiddenSizes: result.hiddenSizes, hiddenVisibility: result.hiddenVisibility};
+      hiddenSizes: result.hiddenSizes, hiddenVisibility: result.hiddenVisibility, waitingVideos: result.waitingVideos};
     const path = new Set();
     for (let node = best.media; node; node = composedParent(node)) path.add(node);
-    // Existing open external shadows can receive stamped copies or portals.
+    // Existing external shadows can receive stamped copies or portals.
     // Retain structural observation, but keep attribute checks on the path.
     return {path, roots: result.roots, frames: result.frames, best};
   }
@@ -1064,7 +1206,7 @@
       const pathStyle = {...fills.get(child), "min-height": "0"};
       // Contain late badges, but allow a player's own menu to extend over
       // the adjacent toolbar when the site allows overflow.
-      if (child !== media && !child.querySelector(inlineMenu) && !child.shadowRoot?.querySelector(inlineMenu)) {
+      if (child !== media && !child.querySelector(inlineMenu) && !shadowOf(child)?.querySelector(inlineMenu)) {
         Object.assign(pathStyle, {"overflow-x": "clip", "overflow-y": "clip"});
       }
       // An absolute surface cannot participate in the flex/grid track. Only
@@ -1511,7 +1653,7 @@
     }
     return true;
   }
-  // A portal and its choices can each live in a separate open shadow.
+  // A portal and its choices can each live in a separate shadow.
   function* menuContents(el) {
     yield el;
     for (const root of discovery.roots) {
@@ -1561,11 +1703,18 @@
     }
     return false;
   }
+  // Outside a closed tree composedPath starts at the host. Defer to the
+  // listener inside that tree, where the actual button and label are known.
+  function inputPath(event) {
+    const path = event.composedPath();
+    return observers.has(closedRoots.get(path[0])) ? null : path;
+  }
   function onMenuInput(event) {
     if (!active || !menuStage || !event.isTrusted || event.target === panel ||
         (event.type === "keydown" && !["Enter", " ", "ContextMenu"].includes(event.key))) return;
+    const path = inputPath(event);
+    if (!path) return;
     clearMenuIntent();
-    const path = event.composedPath();
     const context = event.type === "contextmenu" || event.key === "ContextMenu";
     const trigger = context ? path[0] : path.find(el => el.matches?.(menuItem + ", [aria-haspopup], " + menuLink));
     if (!trigger?.matches || !inMenuScope(trigger)) return;
@@ -1638,7 +1787,7 @@
   function linkedMenu(trigger, id) {
     const direct = trigger.getRootNode().getElementById?.(id) || trigger.ownerDocument.getElementById(id);
     if (direct) return direct;
-    // A portal may be rendered in another open shadow. Repeated local IDs
+    // A portal may be rendered in another shadow. Repeated local IDs
     // cannot establish ownership. Keep the fallback bounded and document-local.
     let found, checked = 0;
     for (const root of discovery.roots) {
@@ -1835,7 +1984,7 @@
         const container = node.parentNode;
         if (!container?.children) break;
         bgParents.set(container, node);
-        node = node.assignedSlot || container.host || container;
+        node = slotOf(node) || container.host || container;
       }
     }
     refreshPortals();
@@ -2122,15 +2271,17 @@
   function hoverPath(event) {
     const path = event.composedPath();
     let hit = path[0];
-    // pointerenter does not cross a shadow boundary. On a host-only entry
-    // include the actual hit, so a small action still gets the first click.
-    if (event.type === "pointerenter" && hit === event.target && hit.shadowRoot) {
-      while (hit.shadowRoot) {
-        const next = hit.shadowRoot.elementFromPoint(event.clientX, event.clientY);
-        if (next?.getRootNode() !== hit.shadowRoot) break;
+    // pointerenter and composed events from closed trees can report only
+    // the host. Restore the innermost hit before testing small actions.
+    if (event.type === "pointerenter" || closedRoots.has(hit)) {
+      for (let root; (root = shadowOf(hit));) {
+        const next = root.elementFromPoint(event.clientX, event.clientY);
+        if (next?.getRootNode() !== root) break;
         hit = next;
       }
-      for (let node = hit; node && node !== event.target; node = composedParent(node)) path.push(node);
+      const inner = [];
+      for (let node = hit; node && node !== path[0]; node = composedParent(node)) inner.push(node);
+      path.unshift(...inner);
     }
     // Chrome enters the iframe element before its inner button. Let the
     // observed child document decide from the actual pointer target.
@@ -2396,7 +2547,8 @@
   function updateControls(best) {
     const old = best.scope;
     if (!old || !targetConnected(best)) return false;
-    const scope = controlScope(best.media, best.player);
+    const scope = controlScope(best.media, old.icons ? null : best.player, old.icons);
+    if (old.icons && scope.stage !== best.player) return false;
     if (!isVisible(scope.stage)) return false;
     // A partial scan cannot disprove an established control relationship.
     // Real removals, moves, or boundaries must still release the old stage.
@@ -2506,8 +2658,8 @@
       }
     }, Math.max(0, Math.ceil(transition.expiresAt - performance.now())));
   }
-  function selectMedia(manual) {
-    const result = scan();
+  function selectMedia(manual, known) {
+    const result = scan(known);
     const {candidates} = result;
     let best = chooseTarget(result);
     if (manual && candidates.length > 1) {
@@ -2591,6 +2743,8 @@
     }
     if (needsDiscovery || !discovery || (discovery.best && !targetConnected(discovery.best))) {
       selectMedia();
+    } else if (pendingNavigation && discovery.metadataReady) {
+      selectMedia(null, discovery);
     }
     if (transition !== pendingNavigation) watchNavigation();
     const result = discovery;
@@ -2700,14 +2854,14 @@
   // attachShadow itself produces no mutation record. Give each nearby host
   // one bounded upgrade window. Once selected, inspect only its new root.
   function watchControlHost(host) {
-    if (platform.id !== "custom" || checkedHosts.has(host) || host.shadowRoot ||
+    if (platform.id !== "custom" || host === panel || checkedHosts.has(host) ||
         !(host.localName.includes("-") || host.matches("div,span,section,article"))) return;
     checkedHosts.add(host);
     waitForShadow(host);
   }
   function waitForShadow(host) {
-    if (!active || !host?.isConnected || host.shadowRoot || pendingShadowHosts.has(host) ||
-        host.nodeType !== Node.ELEMENT_NODE || pendingShadowHosts.size >= maxShadowHosts) return;
+    if (!active || !host?.isConnected || host === panel || pendingShadowHosts.has(host) ||
+        host.nodeType !== Node.ELEMENT_NODE || pendingShadowHosts.size >= maxShadowHosts || shadowOf(host)) return;
     pendingShadowHosts.set(host, performance.now() + 1600);
     if (!discovery?.best) startShadowChecks();
   }
@@ -2729,16 +2883,19 @@
       const now = performance.now();
       let next = delays[Math.min(++attempt, delays.length - 1)];
       for (const [el, expires] of pendingShadowHosts) {
-        if (el.isConnected && el.shadowRoot) {
-          if (!discovery?.best) discoverSoon();
-          else if (!observers.has(el.shadowRoot)) {
-            discovery.roots.add(el.shadowRoot);
-            observeRoot(el.shadowRoot);
-            for (const child of el.shadowRoot.children) inspectBranch(child, true);
-            checkControls();
+        const root = el.isConnected && shadowOf(el);
+        if (root) {
+          // Never drop a host from the pending set before its root is
+          // observed. A synchronous stop can precede the scheduled scan.
+          if (!observers.has(root)) {
+            discovery.roots.add(root);
+            observeRoot(root);
+            for (const child of root.children) inspectBranch(child, true);
           }
+          if (discovery.best) checkControls();
+          else discoverSoon();
         }
-        if (!el.isConnected || el.shadowRoot || now >= expires) pendingShadowHosts.delete(el);
+        if (!el.isConnected || root || now >= expires) pendingShadowHosts.delete(el);
         else next = Math.min(next, expires - now);
       }
       shadowTimer = pendingShadowHosts.size ? setTimeout(check, Math.ceil(next)) : 0;
@@ -2762,7 +2919,7 @@
     return false;
   }
   // Walk each added branch once. Do not return early on a candidate: later
-  // descendants can still carry stamps, stylesheets, frames or open shadows.
+  // descendants can still carry stamps, stylesheets, frames or shadows.
   function inspectBranch(node, inScope) {
     if (node.nodeType !== Node.ELEMENT_NODE || node === panel) return false;
     const walker = node.childElementCount && node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
@@ -2770,13 +2927,15 @@
     let checkHints = scope && !controlsDirty && (inScope ?? inControlBranch(parent(node), scope));
     let discover = false;
     for (let el = node; el; el = walker && walker.nextNode()) {
+      if (el === panel) continue;
       const attributes = el.hasAttributes();
       if (attributes && el.hasAttribute(stamp)) cleanCopy(el);
       if (attributes && el.hasAttribute(bgStamp)) cleanBackgroundCopy(el);
       if (attributes && el.hasAttribute(visibilityStamp) && !visibilityTargets.has(el)) el.removeAttribute(visibilityStamp);
       if (!el.isConnected) continue;
+      const root = shadowOf(el);
       if (!active) {
-        if (el.shadowRoot) for (const child of el.shadowRoot.children) inspectBranch(child);
+        if (root) for (const child of root.children) inspectBranch(child);
         continue;
       }
       registerPortal(el, attributes);
@@ -2801,7 +2960,6 @@
         const media = el.localName === "source" ? el.parentElement : el;
         if (!best || waitingForVideo(media)) discover = true;
       } else if (!best && isLateControl(el)) discover = true;
-      const root = el.shadowRoot;
       if (root) {
         discovery.roots.add(root);
         observeRoot(root);
@@ -2818,16 +2976,16 @@
     return discover;
   }
   function isLateControl(el) {
-    if (!el.matches(controlHints)) return false;
+    if (!el.matches(controlHints) && !(platform.id === "custom" && el.matches(iconActions))) return false;
     for (let node = parent(el); node && node !== el.ownerDocument.body; node = parent(node)) {
-      if (node.querySelector("video") || node.shadowRoot?.querySelector("video")) return true;
+      if (node.querySelector("video") || shadowOf(node)?.querySelector("video")) return true;
     }
     return false;
   }
 
   function matchesPlayerContainer(el) {
     return el.matches(platform.players.join(",")) ||
-      (platform.id === "custom" && !!el.querySelector("video"));
+      (platform.id === "custom" && !!(el.querySelector("video") || shadowOf(el)?.querySelector("video")));
   }
 
   function navigationIdentity(el) {
@@ -2969,9 +3127,10 @@
     if (best.scope && inControlBranch(slot, best.scope)) checkControls();
   }
   function observeRoot(root) {
-    if (observers.has(root)) return;
-    if (root.nodeType === Node.DOCUMENT_NODE) {
+    if (root === panelRoot || observers.has(root)) return;
+    if (root.nodeType === Node.DOCUMENT_NODE || root.mode === "closed") {
       for (const type of menuEvents) root.addEventListener(type, onMenuInput, true);
+      if (root !== document) root.addEventListener("click", handlePopupClick, true);
     }
     root.addEventListener("toggle", onPortalChange, true);
     root.addEventListener("beforetoggle", onPortalChange, true);
@@ -2989,7 +3148,6 @@
     root.addEventListener("load", onSheetLoad, true);
     if (root.nodeType === Node.DOCUMENT_NODE && root !== document) {
       root.addEventListener("keydown", handleEscape, true);
-      root.addEventListener("click", handlePopupClick, true);
     }
     const observer = new MutationObserver(onChanges);
     observer.observe(root, rootOptions);
@@ -3121,6 +3279,12 @@
     dialogObserver.disconnect();
     resetMenus();
     openPortals.clear();
+    // A pending host may have attached a root and received a stamped clone
+    // synchronously, before either the upgrade check or mutation delivery.
+    for (const host of pendingShadowHosts.keys()) {
+      const root = host.isConnected && shadowOf(host);
+      if (root && !observers.has(root)) for (const child of root.children) inspectBranch(child);
+    }
     cancelShadowChecks();
     checkedHosts = new WeakSet();
     discovery = null;
@@ -3286,13 +3450,15 @@
     // A web component may put the action on its host and use an unlabelled
     // shadow button. Never infer it from a child icon or override a label.
     if (kind || button.getAttribute("aria-label") || button.title) return false;
-    const host = path.find(el => el.shadowRoot && el.matches(platform.fullscreenButton) && withinPlayer(button, el));
+    const host = path.find(el => el.matches?.(platform.fullscreenButton) && shadowOf(el) && withinPlayer(button, el));
     return host && withinPlayer(host, target) && !host.matches("[disabled],[aria-disabled=true]") && controlKind(host) === "screen";
   }
   function handlePopupClick(event) {
     if (event.target === panel) return capturePanelClick(event);
     if (!active || !event.isTrusted || event.button !== 0 || document.fullscreenElement ||
-        event.target?.ownerDocument?.fullscreenElement || !ownsFullscreen(event.composedPath())) return;
+        event.target?.ownerDocument?.fullscreenElement) return;
+    const path = inputPath(event);
+    if (!path || !ownsFullscreen(path)) return;
     windowAction("restore");
     event.preventDefault();
     event.stopImmediatePropagation();
