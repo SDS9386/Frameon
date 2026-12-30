@@ -7,7 +7,9 @@
   let selection = null;
   let pendingNavigation = null;
   let navigationTimer;
+  let frameNavigation, embedNavigation;
   const pendingShadowHosts = new Map();
+  let checkedHosts = new WeakSet();
   const maxShadowHosts = 200;
   let shadowTimer;
   let discovery = null;
@@ -16,6 +18,7 @@
   let timer;
   let refreshPending = false;
   let visibilityDirty = false;
+  let transitionsDirty = false;
   let layoutDirty = false;
   const dirtyStyles = new Set();
   let url;
@@ -54,6 +57,7 @@
   }
   function onSheetChange(remeasure = true) {
     if (!active) return;
+    if (remeasure) transitionsDirty = true;
     if (discovery?.best) {
       if (remeasure && discovery.best.scope) layoutDirty = true;
       visibilityDirty = true;
@@ -104,16 +108,93 @@
   // change any dimensions. Treat visibility notifications only as a signal
   // to recheck CSS, never as a reason to reject an offscreen video.
   const visibilityTargets = new Set();
+  const visibilityEvents = ["timeupdate", "playing", "play", "pause", "loadedmetadata", "pointerdown", "click", "keydown", "input"];
+  function signalVisibility() {
+    if (!active || (!discovery?.best && !discovery?.hiddenVisibility?.size)) return;
+    visibilityDirty = true;
+    armTimer();
+  }
+  // :has() and sibling combinators can hide a player without mutating it.
+  // Watch direct siblings of the composed path, never entire chat subtrees.
+  const siblingObserver = new MutationObserver(changes => {
+    if (changes.some(({target}) => attributeTargets.has(parent(target)))) {
+      transitionsDirty = true;
+      signalVisibility();
+    }
+  });
+  function observeSibling(el) {
+    if (el !== panel && !attributeTargets.has(el) && attributeTargets.has(parent(el))) {
+      siblingObserver.observe(el, {attributes: true, attributeFilter: ["class", "id", "hidden", "data-state"]});
+    }
+  }
+  // Occlusion and translucent frames can keep isVisible false across CSSOM
+  // edits. Let Chrome emit transitionend for visibility alone on those nodes.
+  // A zero-specificity layer yields to the site's own transition rules.
+  // An author transition may replace that signal when a class changes.
+  const visibilitySheets = new Map();
+  let nextVisibility = 0;
+  function syncVisibilityTransition(el, watch) {
+    const view = el.ownerDocument.defaultView;
+    if (!view || !el.isConnected) return;
+    if (watch.inline && Object.entries(watch.inline).every(([name, value]) =>
+      el.style.getPropertyValue(name) === value && el.style.getPropertyPriority(name))) return;
+    // Drop our override before reading the site's current transition list.
+    const rule = watch.sheet.cssRules[0].cssRules[0].style;
+    if (rule.getPropertyPriority("transition-property")) rule.transition = "visibility 1ms";
+    const css = view.getComputedStyle(el);
+    const props = css.transitionProperty.split(", ");
+    const index = Math.max(props.lastIndexOf("all"), props.lastIndexOf("visibility"));
+    if (index >= 0) {
+      // The last matching entry wins. A nonzero delay also fires events
+      // with zero duration, but "all 0s" alone never emits transitionend.
+      const durations = css.transitionDuration.split(", "), delays = css.transitionDelay.split(", ");
+      if (parseFloat(durations[index % durations.length]) + parseFloat(delays[index % delays.length]) > 0) return;
+    }
+    const site = css.transitionProperty === "none" ? "" : css.transition + ", ";
+    const transition = site + "visibility 1ms";
+    rule.setProperty("transition", transition, "important");
+    // Important inline declarations need the same reversible override as layout.
+    if (el.style.getPropertyPriority("transition-property") || el.style.getPropertyPriority("transition-duration")) {
+      watch.inline = longhands({transition});
+      if (applied.has(el)) rememberSiteChanges(el, applied.get(el));
+      applyStyle(el, watch.inline);
+    }
+  }
+  function watchOccluded(el) {
+    const root = el.getRootNode(), view = el.ownerDocument.defaultView;
+    if (!view || !root.adoptedStyleSheets || visibilitySheets.has(el)) return;
+    const sheet = new view.CSSStyleSheet();
+    const id = String(++nextVisibility);
+    const selector = ':where([' + visibilityStamp + '="' + id + '"])';
+    sheet.replaceSync("@layer { " + selector + " { transition: visibility 1ms; } }");
+    const watch = {root, sheet};
+    root.adoptedStyleSheets.push(sheet);
+    visibilitySheets.set(el, watch);
+    el.setAttribute(visibilityStamp, id);
+    syncVisibilityTransition(el, watch);
+  }
   const visibilityObserver = new IntersectionObserver(entries => {
-    if (active && entries.some(entry => visibilityTargets.has(entry.target) &&
-        (discovery?.best ? !entry.isVisible : entry.isVisible))) onSheetChange(false);
+    if (!active) return;
+    for (const {target, isVisible} of entries) {
+      if (!visibilityTargets.has(target) || !target.isConnected) continue;
+      if (!isVisible) watchOccluded(target);
+      if (discovery?.best ? !isVisible : isVisible) signalVisibility();
+    }
   }, {trackVisibility: true, delay: 150});
   function watchVisibility(best) {
-    const next = new Set(best ? [best.media, ...best.enclosing].filter(el => el.isConnected) : []);
+    const next = new Set(best ? [best.media, best.player, best.stage, ...best.enclosing].filter(el => el.isConnected) : []);
     for (const el of visibilityTargets) {
-      if (!next.has(el)) {
+      const watch = visibilitySheets.get(el);
+      if (!next.has(el) || (watch && watch.root !== el.getRootNode())) {
         visibilityObserver.unobserve(el);
+        el.removeAttribute(visibilityStamp);
         visibilityTargets.delete(el);
+        if (watch) {
+          const sheets = watch.root.adoptedStyleSheets;
+          const index = sheets.indexOf(watch.sheet);
+          if (index >= 0) sheets.splice(index, 1);
+          visibilitySheets.delete(el);
+        }
       }
     }
     for (const el of next) {
@@ -151,6 +232,7 @@
     root.removeEventListener("close", onPortalChange, true);
     root.removeEventListener("beforetoggle", onPortalChange, true);
     for (const type of visualEvents) root.removeEventListener(type, onVisualChange, true);
+    for (const type of visibilityEvents) root.removeEventListener(type, signalVisibility, true);
     root.removeEventListener("fullscreenchange", onFullscreenChange, true);
     root.defaultView?.removeEventListener("resize", onVisualChange);
     root.removeEventListener("slotchange", onSlotChange);
@@ -167,7 +249,7 @@
 
   function matchesPlatformFrame(el) {
     const raw = el.getAttribute("src");
-    if (!raw) return false;
+    if (!raw || isPreview(el)) return false;
     try {
       const u = new URL(raw, el.ownerDocument.baseURI);
       return (u.protocol === "http:" || u.protocol === "https:") && platform.matchFrame(u);
@@ -194,12 +276,15 @@
     return true;
   }
 
-  const controlsSelector = 'button,[role=button],[role=slider],input[type=range],[data-plyr],[data-control],[aria-controls]';
-  const fullscreenName = /^(?:전체\s*화면(?:\s*(?:모드|(?:으로\s*)?보기|전환|종료|해제))?|(?:(?:enter|exit|toggle)\s+)?full\s*screen)(?:\s*[(（](?:f|f11|esc|escape)[)）]|\s+(?:keyboard\s+shortcut|단축키)\s+f)?$/i;
+  const controlsSelector = 'button,[role=button],[role=slider],input[type=range],[data-plyr],[data-control],[aria-controls],' +
+    'media-play-button,media-mute-button,media-volume-slider,media-time-slider';
+  const labelSelector = ':is(div,span):is([aria-label],[title])';
+  const fullscreenName = /^(?:전체\s*화면(?:\s*(?:모드|(?:으로\s*)?(?:보기|전환)|종료|해제))?|(?:(?:enter|exit|toggle|watch\s+in)\s+)?full\s*screen(?:\s+mode)?)(?:\s*[(（](?:f|f11|esc|escape|alt\s*\+\s*enter)[)）]|\s+(?:keyboard\s+shortcut|단축키)\s+f)?$/i;
+  const conflictingScreen = /극장|영화관|미니|채팅|화면\s*속\s*화면|theat(?:er|re)|mini|chat|picture[\s-]*in[\s-]*picture/i;
   const controlBars = '.control-bar,.control_bar,.controlbar,.controls,.player-controls,.video-controls,' +
     '[role=toolbar],[data-controls],[class*="control-bar"],[class*="control_bar"]';
-  const controlHints = [controlsSelector, controlBars, platform.controlBars, platform.fullscreenButton].join(",");
-  const adapterControls = platform.controlBars + "," + platform.fullscreenButton;
+  const controlHints = [controlsSelector, labelSelector, controlBars, platform.controlBars, platform.fullscreenButton].join(",");
+  const adapterControls = [controlBars, platform.controlBars, platform.fullscreenButton].join(",");
   const boundary = 'html,body,main,nav,aside,header,footer,#app,#root,#__next,[role=main],[role=navigation],' +
     '[role=complementary],[role=feed],[role=log],[role=list],[role=listitem],ytd-watch-grid,ytd-watch-flexy,' +
     'ytd-reel-video-renderer,ytm-reel-video-renderer';
@@ -210,6 +295,23 @@
   const namedControls = /(?:^|[\s_-])(?:playlist|chat|comments?|feed|cards?)[_-](?:controls?|control[_-]?bar|toolbar)(?:$|[\s_-])/i;
   function controlName(node) {
     return node.id + " " + (node.getAttribute("class") || "");
+  }
+  function inRegion(el, selector, name) {
+    for (let node = el; node; node = composedParent(node)) {
+      if (node.nodeType === Node.ELEMENT_NODE && (node.matches(selector) || name?.test(controlName(node)))) return true;
+    }
+    return false;
+  }
+  function isPreview(el) {
+    return platform.preview && inRegion(el, platform.preview);
+  }
+  function inFeed(el) {
+    return inRegion(el, "[role=log],[role=feed]", /(?:^|[\s_-])(?:chat|chatroom|comments?|feed|cards?)(?:$|[\s_-])/i);
+  }
+  function isAuxiliary(el) {
+    // A playlist is also a legitimate destination for a new main video.
+    return inFeed(el) || inRegion(el, "aside,nav,[role=complementary],[role=navigation],[data-ad],[data-ad-id]",
+      /(?:^|[\s_-])(?:aside|sidebar|recommend(?:ed|ations?)?|ads?|advert(?:ising|isement)?)(?:$|[\s_-])/i);
   }
   function controlBranch(node) {
     if (node.matches(boundary)) return "blocked";
@@ -225,7 +327,16 @@
     return (node.shadowRoot || node).children;
   }
   function buttonCaption(el) {
-    if (el.childElementCount || !el.matches("button,[role=button]")) return "";
+    if (!el.matches("button,[role=button],div,span,a")) return "";
+    // A short text label is often wrapped for styling. An icon, hidden hint
+    // or a second action inside the button is not its visible caption.
+    let child = el;
+    for (let depth = 0; child.childElementCount; depth++) {
+      if (depth >= 3 || child.childElementCount !== 1) return "";
+      child = child.firstElementChild;
+      if (!child.matches("span,div,b,strong,em") ||
+          child.matches('[hidden],[aria-hidden=true],[role=img],.icon,[class*="-icon"],[aria-label],[title]')) return "";
+    }
     const text = el.textContent;
     return text.length <= 48 ? text.trim() : "";
   }
@@ -234,22 +345,31 @@
     if (fullscreenName.test(label || buttonCaption(el))) return "screen";
     const name = [el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("data-plyr"),
       el.getAttribute("data-control"), el.getAttribute("data-action"), el.getAttribute("data-a-target"),
-      el.getAttribute("class"), !el.childElementCount && el.textContent?.slice(0, 48)].filter(Boolean).join(" ");
+      el.getAttribute("class"), !el.childElementCount && el.textContent?.slice(0, 48),
+      el.localName.startsWith("media-") && el.localName].filter(Boolean).join(" ");
     if (/\b(?:mute|unmute|volume|sound)\b|소리|음소거|음량|볼륨/i.test(name)) return "volume";
     if (/\b(?:seek|scrub|timeline|progress|time slider)\b|탐색|진행|재생\s*위치/i.test(name)) return "seek";
     if (/\b(?:settings|speed|quality|captions?|subtitles?|pip)\b|설정|화질|배속|재생\s*속도|자막/i.test(name)) return "options";
     if (/\b(?:play|pause|playback-toggle)\b|재생|일시\s*정지/i.test(name)) return "play";
-    if (!label && (el.matches(platform.fullscreenButton) || fullscreenName.test(name.trim()))) return "screen";
+    if (el.matches(platform.fullscreenButton) && !conflictingScreen.test(label)) return "screen";
+  }
+  function useInnerStage(scope, player) {
+    scope.stage = player;
+    for (const layer of scope.layers.keys()) {
+      if (!withinPlayer(layer, player)) scope.layers.delete(layer);
+    }
   }
   // Inspect only the sibling branches on this video's composed path. A budget
   // exhausted by a page shell is not evidence that it is safe to promote it.
   function controlScope(media, player) {
     const layers = new Map(), watched = new Set(), parents = new Set();
     const nearby = new Set(), dedicated = new Set();
+    const adjacent = new Map(), nearbyKinds = new Set();
     let truncated = false, blocked = false;
+    let inferred = false;
     let stage = player, outside = !player || player === media, depth = 0, budget = 240;
     for (let branch = media, container; (container = parent(branch)); branch = container) {
-      if (outside && ++depth > (player && player !== media ? 2 : 6)) break;
+      if (outside && ++depth > (player && player !== media ? 2 : 12)) break;
       const outerBranch = outside && controlBranch(container);
       if (outerBranch === "blocked") break;
       const bars = [], kinds = new Set();
@@ -259,6 +379,9 @@
         allowance--;
         if (el === panel || el.localName === "script" || el.localName === "style") return false;
         const branch = controlBranch(el);
+        // Decorative ads and dormant embeds are not alternative players.
+        // Never collect button evidence from those subtrees.
+        if (el.matches(".ads") || (el.localName === "iframe" && (!isVisible(el) || isCollapsed(el)))) return false;
         if (el.localName === "video" || el.localName === "iframe" ||
             (branch === "blocked" && el.localName !== "footer")) {
           blocked = true;
@@ -268,13 +391,15 @@
         const ambiguous = branch === "ambiguous";
         const before = evidence;
         const bar = specific || el.matches(controlBars);
+        const caption = el.matches(labelSelector) || (!el.childElementCount && el.matches("span,div") &&
+          !el.matches("[aria-hidden=true],[hidden]") && fullscreenName.test(buttonCaption(el)));
         const action = el.matches(controlsSelector) || el.matches(platform.fullscreenButton);
-        if (action || bar || level <= 1) watched.add(el);
+        if (action || caption || bar || level <= 1) watched.add(el);
         if (level <= 1) {
           nearby.add(el);
-          if (specific || el.matches(platform.fullscreenButton)) dedicated.add(el);
+          if (bar || el.matches(platform.fullscreenButton)) dedicated.add(el);
         }
-        const kind = action && controlKind(el);
+        const kind = (action || caption) && controlKind(el);
         const controlsMedia = media.id && el.getAttribute("aria-controls")?.split(/\s+/).includes(media.id);
         if (kind) kinds.add(kind);
         if (controlsMedia) linked = true;
@@ -288,7 +413,13 @@
         }
         if (ambiguous && evidence === before) blocked = true;
         if (el.localName === "footer" && !bar && !local && !linked) blocked = true;
-        if (bar && found) local = true;
+        // Native players can attach actions directly to icons in .controls.
+        // Keep the bar in the same top layer so it can actually receive clicks.
+        if (bar && (found || (media.controls &&
+            ((el.matches(".controls") && el.childElementCount) || el.querySelector(controlsSelector))))) {
+          local = true;
+          found = true;
+        }
         if (specific) specificBar = true;
         return found || specific;
       }
@@ -310,8 +441,10 @@
         if (inspect(sibling, 0)) bars.push(sibling);
       }
       if (outside && blocked) break;
-      const pair = (kinds.has("play") && (kinds.has("volume") || kinds.has("seek"))) ||
-        (kinds.has("volume") && kinds.has("seek"));
+      if (outside && outerBranch === "normal" && bars.length) {
+        for (const kind of ["play", "volume", "seek"]) if (kinds.has(kind)) nearbyKinds.add(kind);
+      }
+      const pair = nearbyKinds.size >= 2;
       const clickLayer = media.controls && kinds.has("play") && bars.some(bar => {
         const view = media.ownerDocument.defaultView;
         return /^(absolute|fixed)$/.test(view.getComputedStyle(bar).position) &&
@@ -320,13 +453,24 @@
       });
       // After finding an inner overlay, only an adapter-specific or explicitly
       // linked outer bar can justify expanding beyond the identified player.
+      // A long unrelated badge branch must not erase positive evidence from
+      // the other branches. Before inferring a truncated shell, rule out a
+      // second video that the bounded walk might have missed.
+      const generic = outerBranch === "normal" && (!layers.size || (media.controls && local)) &&
+        (pair || kinds.has("screen") || local || clickLayer);
       if (bars.length && (!outside || specificBar || linked ||
-          (outerBranch === "normal" && !truncated && !layers.size && (pair || kinds.has("screen") || local || clickLayer)))) {
-        // A slot is a projection point, not a box. Slotted media can have
-        // controls in a second slot, or inside an adjacent custom element.
-        if (outside) stage = container.localName === "slot" ? container.getRootNode().host : container;
+          (generic && (!truncated || container.querySelectorAll("video").length <= 1)))) {
+        // Only a slot in a shadow tree projects into a host. A light DOM
+        // slot can instead contain the video and toolbar directly.
+        if (outside) {
+          stage = container.localName === "slot" ? container.getRootNode().host || container : container;
+          inferred = !player && !specificBar && !pair && !local;
+          for (const [node, layer] of adjacent) layers.set(node, layer);
+        }
         layers.set(container, {branch, bars});
         if (outside && stage) break;
+      } else if (outside && nearbyKinds.size && bars.length && outerBranch === "normal") {
+        adjacent.set(container, {branch, bars});
       }
       if (container === player) {
         outside = true;
@@ -334,9 +478,17 @@
       }
       if (budget <= 0) { truncated = true; break; }
     }
-    return {stage, layers, watched, parents, nearby, dedicated, truncated, blocked};
+    // An outer toolbar is optional. Never take ownership of the site's
+    // popover or disqualify an explicitly visible inner player with it.
+    const scope = {stage, layers, watched, parents, nearby, dedicated, truncated, blocked, inferred};
+    if (player && stage !== player && !promoted.has(stage) &&
+        (stage.hasAttribute("popover") || !isVisible(stage))) {
+      useInnerStage(scope, player);
+    }
+    return scope;
   }
   function playerForVideo(media) {
+    if (isPreview(media)) return null;
     let player;
     find: for (const selector of platform.players) {
       for (let node = media; node; node = parent(node)) {
@@ -355,6 +507,10 @@
       stream.getVideoTracks?.().length === 0 && media.videoWidth === 0;
   }
 
+  function primaryFrameTarget(candidate) {
+    return candidate.priority >= 0 && !isAuxiliary(candidate.media);
+  }
+
   function scan() {
     // checkVisibility and geometry must reflect only the site's own styles.
     syncBackground(null);
@@ -369,6 +525,7 @@
     const hiddenPopovers = new Set();
     const hiddenSizes = new Set();
     const hiddenVisibility = new Set();
+    const shadowHosts = [];
     function visit(root, enclosing) {
       if (!root || roots.has(root)) return;
       roots.add(root);
@@ -380,12 +537,18 @@
           if (isSheet(el)) observeSheet(el);
         }
         if (el.shadowRoot) visit(el.shadowRoot, enclosing);
+        else if (active && platform.id === "custom" && shadowHosts.length < maxShadowHosts &&
+                 (el.localName.includes("-") || el.matches("div,section,article,main"))) shadowHosts.push(el);
         if (el.localName === "iframe") {
           frames.add(el);
           let doc;
           try { doc = el.contentDocument; } catch {}
+          const before = candidates.length;
           if (doc) visit(doc, [...enclosing, el]);
-          if (matchesPlatformFrame(el)) add(el, el, enclosing, 0);
+          // Keep an empty embed selected if only a chat preview has appeared.
+          // A main player will enlarge its enclosing frame itself.
+          if ((candidates.length === before || (selection?.best.media === el &&
+              !candidates.slice(before).some(primaryFrameTarget))) && matchesPlatformFrame(el)) add(el, el, enclosing, 2);
         }
         if (el.localName !== "video") continue;
         const match = playerForVideo(el);
@@ -419,14 +582,14 @@
     candidates.sort((a, b) => b.opaque - a.opaque || b.activeReel - a.activeReel ||
       b.priority - a.priority || b.area - a.area);
     const best = candidates[0];
+    if (active && !best) for (const host of shadowHosts) waitForShadow(host);
     return {roots, frames, candidates, best, hiddenPopovers, hiddenSizes, hiddenVisibility};
   }
 
   function identity({player, media}) {
     const mediaId = media.getAttribute("data-video-id") || media.getAttribute("data-content-id");
     const domId = mediaId || player.getAttribute("data-video-id") || player.getAttribute("data-content-id");
-    const contentId = (platform.comparableIds ? platform.contentId(player, media, domId) :
-      domId || platform.contentId?.(player, media)) || null;
+    const contentId = platform.contentId?.(player, media, domId) || domId || null;
     const fromRoute = !domId && !!contentId && platform.contentIdFromURL;
     // A media URL is used only for equality in this document. Never fetch or persist it.
     const stream = media.srcObject;
@@ -437,9 +600,10 @@
   function remember(best, candidates) {
     const container = best.player.parentNode;
     const key = identity(best);
+    const stageId = nativeStageId(best);
     if (selection && !key.contentId) key.contentId = selection.key.contentId;
     return {
-      best, key, container, mediaPath: domPosition(best.media),
+      best, key, stageId, container, mediaPath: domPosition(best.media),
       slot: Array.prototype.indexOf.call(container.children, best.player),
       containerPath: domPosition(container), documentURL: best.player.ownerDocument.URL,
       otherPlayers: new WeakSet(candidates.filter(c => c.player !== best.player).map(c => c.player))
@@ -474,12 +638,24 @@
       selection.containerPath !== null && domPosition(container) === selection.containerPath;
   }
 
+  function nativeStageId({media, player, stage}) {
+    if (media !== player || media === stage || !media.controls || platform.id !== "custom") return null;
+    const id = stage?.getAttribute("data-video-id");
+    if (!id || isAuxiliary(media)) return null;
+    const videos = stage.querySelectorAll("video");
+    return videos.length === 1 && videos[0] === media ? id : null;
+  }
   function sameVideo(candidate) {
     const old = selection.key;
     const next = identity(candidate);
     if (old.contentId && next.contentId && old.contentId !== next.contentId) return false;
     // An embedded player can navigate to a different broadcast in the same frame.
     if (candidate.media.localName === "iframe") return !!old.source && old.source === next.source;
+    // A native video can be replaced during a quality switch. Only trust a
+    // single media slot inside the same, explicitly identified control shell.
+    if (selection.stageId && candidate.stage === selection.best.stage && !old.contentId && !next.contentId) {
+      return nativeStageId(candidate) === selection.stageId;
+    }
     const sameId = old.contentId && old.contentId === next.contentId;
     const youtube = platform.id === "youtube";
     if (sameId && !youtube) return true;
@@ -505,9 +681,15 @@
     return candidate.media === selection.best.media;
   }
 
+  function waitingForVideo(media) {
+    const current = discovery?.best?.media;
+    return media?.localName === "video" && (pendingNavigation ||
+      (current?.localName === "iframe" && current.contentDocument === media.ownerDocument)) && navigationIdentity(media);
+  }
+
   function onMetadata(event) {
     if (!active) return;
-    if (pendingNavigation && event.target.localName === "video" && navigationIdentity(event.target)) return discoverSoon();
+    if (waitingForVideo(event.target)) return discoverSoon();
     if (!selection) return;
     if (selection.best.media === event.target) {
       const next = identity(selection.best);
@@ -533,45 +715,50 @@
   // A history update may precede the new DOM or metadata by several frames.
   // Keep displaying the old target without committing it as the new selection.
   function navigationTarget(result) {
-    const {previous, expectedId, fromURL} = pendingNavigation;
+    const {previous, expectedId, fromURL, frame, frameKey, expiresAt} = pendingNavigation;
+    const returned = fromURL === (frameKey ?? url);
+    const fromMain = !isAuxiliary(previous.best.media);
+    const candidates = result.candidates.filter(c => (!frame || c.media.ownerDocument === frame) &&
+      (!fromMain || !inFeed(c.media)));
     const old = previous.key;
     const sameNodes = c => c.media === previous.best.media && c.player === previous.best.player;
     const unchanged = (c, next) => sameNodes(c) && next.source === old.source && next.stream === old.stream;
-    const exact = expectedId && result.candidates.find(c => {
+    const exact = expectedId && candidates.find(c => {
+      if (fromMain && isAuxiliary(c.media) && !c.player.matches(platform.players.join(","))) return false;
       const next = identity(c);
       // A route-derived ID can change while the old VOD is still on screen.
-      return next.contentId === expectedId && (url === fromURL || !next.fromRoute || !unchanged(c, next));
+      return next.contentId === expectedId && (returned || !next.fromRoute || !unchanged(c, next));
     });
     if (exact) {
       pendingNavigation = null;
       return exact;
     }
-    if (fromURL === url) {
+    if (returned) {
       selection = previous;
       pendingNavigation = null;
       return chooseTarget(result);
     }
     if (expectedId && platform.contentId) {
-      // Even an ID-less origin can lead to a known VOD. Allow only explicit
-      // ID-less layouts as fallbacks, never a preview with a conflicting ID.
-      const fallback = result.candidates.find(c => {
+      // Before the deadline, only trust known ID-less layouts. Afterwards
+      // a new main video is eligible, but a conflicting ID is still excluded.
+      const fallback = candidates.find(c => {
+        if (fromMain && isAuxiliary(c.media)) return false;
         if (c.activeReel) return !sameNodes(c) && !identity(c).contentId;
-        if (previous.otherPlayers.has(c.player) || !platform.allowsIdlessPlayer?.(c.player)) return false;
+        if (previous.otherPlayers.has(c.player)) return false;
+        if (!platform.allowsIdlessPlayer?.(c.player) && (expiresAt || c.media.localName !== "video")) return false;
         const next = identity(c);
         return (!next.contentId || (platform.comparableIds && !platform.comparableIds(expectedId, next.contentId))) &&
           !unchanged(c, next);
       });
-      if (!fallback) return result.candidates.find(sameNodes) || null;
+      if (!fallback) return candidates.find(sameNodes) || null;
       pendingNavigation = null;
       return fallback;
     }
-    const secondary = "aside, nav, [role=complementary]";
-    const fromMain = !previous.best.player.closest(secondary);
-    const candidate = result.candidates.find(c => {
+    const candidate = candidates.find(c => {
       if (c.activeReel) return true;
       // ID-less routes (clips and live channels) can paint a sidebar preview
       // before the main player. Never let that preview end the transition.
-      if (!expectedId && fromMain && c.player.closest(secondary)) return false;
+      if (fromMain && isAuxiliary(c.media)) return false;
       return !previous.otherPlayers.has(c.player) ||
         (location.pathname.startsWith("/shorts/") && c.media.paused === false);
     });
@@ -593,14 +780,29 @@
       const expected = candidates.length > 1 && platform.navigationId?.(new URL(location.href));
       if (expected) {
         const exact = candidates.find(c => c.opaque === best.opaque && c.activeReel === best.activeReel &&
-          c.priority >= 0 && identity(c).contentId === expected);
+          c.priority >= 0 && !inFeed(c.media) && identity(c).contentId === expected);
         if (exact) return exact;
+      }
+      if (candidates.length > 1) {
+        const group = candidates.filter(c => c.opaque === best.opaque && c.activeReel === best.activeReel &&
+          c.priority >= 0 && !isAuxiliary(c.media));
+        // A native controls attribute alone is no stronger than an inferred
+        // button when the video has no source. Keep both for manual cycling.
+        return group.find(({media, player, scope}) => media.localName === "iframe" ||
+          (media !== player && !scope?.inferred) || media.srcObject || media.currentSrc ||
+          media.getAttribute("src")?.trim() || media.querySelector('source[src]:not([src=""])')) || group[0] || best;
       }
       return best;
     }
     const old = selection.best;
     const exact = result.candidates.find(c => c.player === old.player && c.media === old.media);
     if (exact && sameVideo(exact)) return exact;
+    // The original iframe URL must still match. A changed src is a new
+    // broadcast, whereas pushState in its own document keeps src intact.
+    if (old.media.localName === "iframe" && sameVideo(old)) {
+      const inner = result.candidates.find(c => c.enclosing.includes(old.media) && primaryFrameTarget(c));
+      if (inner) return inner;
+    }
     const matches = result.candidates.filter(matchesSelection);
     if (matches.length !== 1) return null;
     const next = matches[0];
@@ -701,14 +903,31 @@
     const typed = node.computedStyleMap?.();
     const inset = side => typed?.get(side)?.toString() || node.style[side] || "auto";
     const top = inset("top"), bottom = inset("bottom"), left = inset("left"), right = inset("right");
-    const reserved = (a, b) => a !== "auto" && b !== "auto" &&
-      [a, b].some(value => value !== "0px" && value !== "0%");
-    model = {display: css.display, position: css.position, direction: css.flexDirection,
+    const transformed = [css.transform, css.translate, css.scale, css.rotate].some(value => value !== "none");
+    const centered = axis => transformed && (css.translate.split(/\s+/)[axis] === "-50%" ||
+      Array.from(typed?.get("transform") || []).some(part => part[axis ? "y" : "x"]?.toString() === "-50%"));
+    const reserved = (a, b, axis) => a !== "auto" && b !== "auto" &&
+      !(a === "50%" && centered(axis)) && [a, b].some(value => value !== "0px" && value !== "0%");
+    model = {display: css.display, position: css.position, direction: css.flexDirection, wrap: css.flexWrap, transformed,
       rows: typed?.get("grid-template-rows")?.toString() || css.gridTemplateRows, row: css.gridRowStart,
       columns: typed?.get("grid-template-columns")?.toString() || css.gridTemplateColumns,
-      top, bottom, left, right, reserveHeight: reserved(top, bottom), reserveWidth: reserved(left, right)};
+      top, bottom, left, right, reserveHeight: reserved(top, bottom, 1), reserveWidth: reserved(left, right, 0)};
     boxModels.set(node, model);
     return model;
+  }
+  function pathInsetsChanged(best) {
+    // Inset pairs left to the site may change without touching any property
+    // we own (for example when a side rail closes). Check only shared boxes.
+    for (let node = best.media; node && node !== best.stage; node = parent(node)) {
+      const box = boxModels.get(node);
+      if (box?.position !== "absolute" || !node.computedStyleMap ||
+          !(best.scope.layers.has(node) || best.scope.layers.has(parent(node)))) continue;
+      const style = node.computedStyleMap(), props = applied.get(node)?.props;
+      for (const side of ["top", "bottom", "left", "right"]) {
+        if (style.get(side)?.toString() !== (props?.get(side)?.written ?? box[side])) return true;
+      }
+    }
+    return false;
   }
   function gridTracks(value) {
     const tracks = [];
@@ -744,15 +963,19 @@
       const shared = scope.layers.has(node) || scope.layers.has(parent(node));
       if (!shared) fills.set(node, values);
       else {
-        // A transform can isolate a high-z video from sibling controls. Keep
-        // this stacking context and any space reserved by absolute offsets.
+        // Preserve a transform's stacking context without scaling or shifting
+        // the enlarged picture. A single offset is not a reserved track.
         const sharedFill = {...wrapper};
-        for (const name of Object.keys(resetTransform)) delete sharedFill[name];
+        if (box.transformed) sharedFill.transform = "translateZ(0)";
         if (box.position === "absolute") {
           // An auto-sized replaced element uses its intrinsic aspect ratio.
           const space = (a, b) => node === media ? "calc(100% - (" + a + ") - (" + b + "))" : "auto";
           if (box.reserveHeight) sharedFill.height = space(box.top, box.bottom);
+          else if (box.top !== "0px" || box.bottom !== "0px") sharedFill.top = sharedFill.bottom = "0px";
           if (box.reserveWidth) sharedFill.width = space(box.left, box.right);
+          else if (box.left !== "0px" || box.right !== "0px") sharedFill.left = sharedFill.right = "0px";
+        } else if (box.position !== "static") {
+          Object.assign(sharedFill, {top: "0px", left: "0px", right: "0px", bottom: "0px"});
         }
         if (node === media) sharedFill["object-fit"] = "contain";
         fills.set(node, sharedFill);
@@ -761,34 +984,56 @@
     for (const [layer, {branch, bars}] of scope.layers) {
       const flow = layerBars(bars).filter(inFlow);
       if (!flow.length) continue;
-      const container = layer.localName === "slot" ? parent(layer) : layer;
+      const container = layer.localName === "slot" && layer !== target ? parent(layer) : layer;
       let child = branch;
       while (child?.localName === "slot") child = Array.from(childrenOf(child)).find(el => withinPlayer(media, el));
       if (!fills.has(child)) continue;
       const box = boxModel(container);
       const pathStyle = {...fills.get(child), "min-height": "0"};
-      // Keep late badges in the picture's track rather than painting over
-      // the adjacent toolbar. Never change the toolbar's own stacking order.
-      if (child !== media) Object.assign(pathStyle, {"overflow-x": "clip", "overflow-y": "clip"});
+      // Contain late badges, but allow a player's own menu to extend over
+      // the adjacent toolbar when the site allows overflow.
+      if (child !== media && !child.querySelector(inlineMenu) && !child.shadowRoot?.querySelector(inlineMenu)) {
+        Object.assign(pathStyle, {"overflow-x": "clip", "overflow-y": "clip"});
+      }
       // An absolute surface cannot participate in the flex/grid track. Only
       // put it back in flow for a confirmed, non-overlay sibling toolbar.
       if (/^(absolute|fixed)$/.test(boxModel(child).position)) {
         Object.assign(pathStyle, longhands({position: "relative", inset: "auto"}));
       }
+      function placement() {
+        const r = child.getBoundingClientRect();
+        const bars = flow.map(el => el.getBoundingClientRect()).filter(bar => bar.width && bar.height);
+        const beside = bars.some(bar => bar.top < r.bottom && bar.bottom > r.top &&
+          (bar.left >= r.right || bar.right <= r.left));
+        const stacked = bars.some(bar => bar.bottom <= r.top || bar.top >= r.bottom);
+        return {beside, stacked, r};
+      }
       if (box.display.endsWith("grid")) {
         const grid = {display: "grid"};
         const tracks = gridTracks(box.rows);
-        const row = Number(boxModel(child).row) || 1 + flow.filter(el =>
+        let row = Number(boxModel(child).row) || 1 + flow.filter(el =>
           el.compareDocumentPosition(branch) & Node.DOCUMENT_POSITION_FOLLOWING).length;
         // Multiple columns can share one row. Do not invent a row for each
         // adjacent control when the site supplied its own grid placement.
         const multiColumn = gridTracks(box.columns).length > 1 || /repeat\(|subgrid/.test(box.columns);
         if (multiColumn && boxModel(child).row === "auto") {
-          style(container, grid);
-          fills.set(child, pathStyle);
-          continue;
+          // Auto-placement can put several cells on one fixed-height row.
+          // Confirm a shared row and locate it from the resolved pixel tracks.
+          row = 0;
+          const {beside, r} = placement();
+          if (beside && box.rows !== "none") {
+            const css = container.ownerDocument.defaultView.getComputedStyle(container);
+            const y = r.top + r.height / 2;
+            let top = container.getBoundingClientRect().top + parseFloat(css.borderTopWidth) + parseFloat(css.paddingTop);
+            row = 1 + gridTracks(css.gridTemplateRows).findIndex(track => {
+              const end = top + parseFloat(track);
+              const inside = top <= y && y < end;
+              top = end + (parseFloat(css.rowGap) || 0);
+              return inside;
+            });
+          }
         }
-        if (box.rows === "none") {
+        if (row && box.rows === "none") {
           grid["grid-template-rows"] = Array.from({length: flow.length + 1}, (_, i) =>
             i === row - 1 ? "minmax(0, 1fr)" : "auto").join(" ");
         } else if (tracks.length >= row && row > 0 && !/repeat\(|\[|subgrid/.test(box.rows)) {
@@ -800,17 +1045,21 @@
         style(container, grid);
       } else {
         let direction = box.direction;
-        if (!box.display.endsWith("flex")) {
-          const r = child.getBoundingClientRect();
-          // A normal-flow toolbar alongside the picture is a side rail.
-          const bars = flow.map(el => el.getBoundingClientRect()).filter(bar => bar.width && bar.height);
-          const beside = bars.some(bar => bar.top < r.bottom && bar.bottom > r.top &&
-            (bar.left >= r.right || bar.right <= r.left));
-          const stacked = bars.some(bar => bar.bottom <= r.top || bar.top >= r.bottom);
+        const flex = {display: "flex"};
+        if (box.display.endsWith("flex")) {
+          if (direction.startsWith("row") && box.wrap !== "nowrap") {
+            const {beside, stacked} = placement();
+            if (stacked && !beside) {
+              direction = box.wrap === "wrap-reverse" ? "column-reverse" : "column";
+              flex["flex-wrap"] = "nowrap";
+            }
+          }
+        } else {
+          const {beside, stacked} = placement();
           if (!beside && !stacked && !/^(absolute|fixed)$/.test(boxModel(child).position)) continue;
           direction = beside ? "row" : "column";
         }
-        style(container, {display: "flex", "flex-direction": direction});
+        style(container, {...flex, "flex-direction": direction});
         const axis = direction.startsWith("row") ? "width" : "height";
         Object.assign(pathStyle, {"flex-grow": "1", "flex-shrink": "1", "flex-basis": "0px",
           ["min-" + axis]: "0", [axis]: "0px"});
@@ -822,6 +1071,7 @@
   // Sites sometimes clone a styled player while replacing it. A stamp lets us
   // remove only this view's copied attributes/styles before testing visibility.
   const stamp = "data-broadcast-layout-" + crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
+  const visibilityStamp = stamp + "-visibility";
   const originals = new Map();
   const tokens = new WeakMap();
   const released = new Map();
@@ -942,6 +1192,9 @@
     if (!observers.has(root)) {
       for (const el of root.querySelectorAll("[" + stamp + "]")) cleanCopy(el);
       for (const el of root.querySelectorAll("[" + bgStamp + "]")) cleanBackgroundCopy(el);
+      for (const el of root.querySelectorAll("[" + visibilityStamp + "]")) {
+        if (!visibilityTargets.has(el)) el.removeAttribute(visibilityStamp);
+      }
     }
   }
   // A manual popover paints the existing node above clipping and stacking ancestors.
@@ -1003,8 +1256,10 @@
   const menuEvents = ["click", "keydown", "contextmenu"];
   const menuLink = "[aria-controls], [aria-owns], [popovertarget]";
   const menuRole = '[role="menu"], [role="listbox"], [role="dialog"]';
+  const menuChoice = '[role^="menuitem"],[role="option"],[class*="quality" i],[id*="quality" i],[class*="settings-menu" i]';
+  const inlineMenu = menuRole + "," + menuChoice + ',[aria-haspopup]:not([aria-haspopup=false])';
   const notificationRole = '[role="status"], [role="alert"], [role="tooltip"], [role="log"]';
-  const menuItem = 'button, [role="button"], [role^="menuitem"], [role="option"], [role="slider"], input, select';
+  const menuItem = 'button, a[href], [role="button"], [role^="menuitem"], [role="option"], [role="slider"], input, select';
   const menuLinks = new Set();
   const menuTargetIds = new Set();
   const linkedMenus = new Map();
@@ -1088,7 +1343,8 @@
   function updateSibling(el) {
     const pathNode = bgParents.get(el.parentNode);
     if (!pathNode || !el.isConnected || el === pathNode || el === panel || !el.style ||
-        portalOwners.has(el) || el.matches(protectedSiblings)) {
+        portalOwners.has(el) || el.matches(protectedSiblings) ||
+        (discovery?.best?.media.controls && el.matches(".controls") && controlBranch(el) === "normal")) {
       revealBackground(el);
     } else if (!bgStyles.has(el)) hideBackground(el);
   }
@@ -1136,6 +1392,11 @@
   }
   function registerPortal(el, hasAttributes = el.hasAttributes()) {
     if (el === panel) return;
+    if (menuStage && hasAttributes && withinPlayer(el, menuStage) && el.matches(inlineMenu)) {
+      for (let node = parent(el); node && node !== menuStage; node = parent(node)) {
+        if (applied.get(node)?.props.get("overflow-y")?.requested === "clip") { schedule(); break; }
+      }
+    }
     // A role-less popup can follow a trusted click, even without attributes.
     if (menuStage && (hasAttributes || menuIntent || linkedMenus.has(el))) inspectMenu(el);
     if (el.localName === "dialog") dialogObserver.observe(el, {attributes: true, attributeFilter: ["open"]});
@@ -1154,29 +1415,42 @@
     for (const [menu, state] of linkedMenus) if (state.visible && withinPlayer(el, menu)) return true;
     return false;
   }
+  function isPlayerDialog(el) {
+    return discovery?.path?.has(el) && el.matches?.('[role=dialog]:not(dialog):not([aria-modal=true])');
+  }
+  // Check the item, not the panel's empty centre. A non-modal dialog can
+  // have focus while being completely covered by the promoted video.
+  function menuItemHit(item) {
+    if (!isVisible(item) || !isOpaque(item) || item.matches(":disabled,[aria-disabled=true]")) return false;
+    const r = item.getBoundingClientRect(), win = item.ownerDocument.defaultView;
+    const x1 = Math.max(0, r.left), x2 = Math.min(win.innerWidth, r.right);
+    const y1 = Math.max(0, r.top), y2 = Math.min(win.innerHeight, r.bottom);
+    if (x2 <= x1 || y2 <= y1) return false;
+    let x = (x1 + x2) / 2, y = (y1 + y2) / 2;
+    for (let node = item; node;) {
+      if (!withinPlayer(node.getRootNode().elementFromPoint(x, y), node)) return false;
+      const frame = node.ownerDocument.defaultView.frameElement;
+      if (!frame) break;
+      const box = frame.getBoundingClientRect();
+      if (!frame.offsetWidth || !frame.offsetHeight) return false;
+      x = box.left + (x + frame.clientLeft) * box.width / frame.offsetWidth;
+      y = box.top + (y + frame.clientTop) * box.height / frame.offsetHeight;
+      node = frame;
+    }
+    return true;
+  }
   // A portal can need background rendering without being a reason to eat Esc.
   // Only menus are viewport-tested. Scrolled media remain eligible as before.
   function interactiveMenu(el) {
-    if (!el?.isConnected || !el.ownerDocument.defaultView) return false;
+    if (!el?.isConnected || !el.ownerDocument.defaultView || isPlayerDialog(el)) return false;
     if (el.matches("dialog:modal")) return true;
-    if (!el.matches("dialog[open]," + menuItem + ",[tabindex]") && !el.querySelector(menuItem)) return false;
     if (!isVisible(el) || !isOpaque(el)) return false;
     for (let node = el; node; node = parent(node)) {
       if (node.matches(notificationRole + ',[hidden],[inert],[aria-hidden="true"],[data-state="closed"]')) return false;
     }
-    for (let node = el; node; node = node.ownerDocument.defaultView?.frameElement) {
-      const view = node.ownerDocument.defaultView, r = node.getBoundingClientRect();
-      if (!view || !r.width || !r.height || r.right <= 0 || r.bottom <= 0 ||
-          r.left >= view.innerWidth || r.top >= view.innerHeight) return false;
-      // An external role alone cannot make a menu behind the top layer
-      // interactive. Only hit-test unraised links when handling Escape.
-      if (node === el && linkedMenus.has(el) && !linkedMenus.get(el).raised) {
-        const x = (Math.max(0, r.left) + Math.min(view.innerWidth, r.right)) / 2;
-        const y = (Math.max(0, r.top) + Math.min(view.innerHeight, r.bottom)) / 2;
-        if (!withinPlayer(el.getRootNode().elementFromPoint(x, y), el)) return false;
-      }
-    }
-    return true;
+    const items = el.querySelectorAll(menuItem);
+    for (const item of items) if (menuItemHit(item)) return true;
+    return !items.length && el.matches(menuItem + ",[tabindex]") && menuItemHit(el);
   }
   function siteMenuOpen(event) {
     for (const menu of openPortals) {
@@ -1208,14 +1482,27 @@
     if (trigger.matches(menuLink)) {
       menuLinks.add(trigger);
       syncMenus();
-    } else {
-      // Unlabelled portals must appear promptly after a trusted action in the
-      // player. No background polling and no retained reference to the button.
-      menuIntent = {trigger: new WeakRef(trigger), until: performance.now() + 600, budget: 96};
+    } else if (context || trigger.matches("[aria-haspopup]:not([aria-haspopup=false])") ||
+        controlKind(trigger) === "options" || /^(?:more|menu|settings|quality|더보기|메뉴|설정|화질)$/i.test(
+          trigger.getAttribute("aria-label") || trigger.title || buttonCaption(trigger))) {
+      // A delayed portal needs both a menu-opening action and matching popup
+      // semantics. Ordinary transport controls do not start this observer.
+      const delay = 2000;
+      menuIntent = {trigger: new WeakRef(trigger), until: performance.now() + delay, budget: 96};
       intentObserver.observe(trigger.ownerDocument, {subtree: true, attributes: true,
         attributeFilter: ["hidden", "aria-hidden", "data-state", "class", "style"]});
-      intentTimer = setTimeout(clearMenuIntent, 600);
+      intentTimer = setTimeout(clearMenuIntent, delay);
     }
+  }
+  function menuEvidence(el, trigger) {
+    const item = el.querySelector(menuItem);
+    if (!item) return false;
+    if (trigger.id && el.getAttribute("aria-labelledby")?.split(/\s+/).includes(trigger.id)) return true;
+    if (el.matches('[role=menu],[role=listbox],' + menuChoice) || item.matches(menuChoice)) return true;
+    // A generic floating container or dialog with a button can be a banner.
+    // Without menu semantics, require a familiar player choice.
+    return /\b(?:\d{3,4}p|[UFS]?HD|auto|quality|speed|captions?|subtitles?|more)\b|화질|자동|배속|자막|더보기/i.test(
+      item.getAttribute("aria-label") || item.textContent.slice(0, 64));
   }
   function inspectMenu(el) {
     if ((el.hasAttribute("aria-controls") || el.hasAttribute("aria-owns") || el.hasAttribute("popovertarget")) &&
@@ -1227,12 +1514,13 @@
     if (linkedMenus.has(el) || (menuTargetIds.size && menuTargetIds.has(el.id))) syncMenus();
     if (menuIntent && performance.now() > menuIntent.until) clearMenuIntent();
     if (!menuIntent || linkedMenus.has(el)) return;
+    if (el.matches(menuItem)) el = el.parentElement?.closest(menuRole) || el;
     const role = el.hasAttribute("role") && el.matches(menuRole);
-    if ((!role && el.localName !== "div") || el.closest(notificationRole)) return;
+    if ((!role && el.localName !== "div") || el.closest(notificationRole) || linkedMenus.has(el)) return;
     const trigger = menuIntent.trigger.deref();
     if (!trigger?.isConnected || !inMenuScope(trigger) || trigger.ownerDocument !== el.ownerDocument ||
-        inMenuScope(el) || (!role && !el.querySelector(menuItem)) || !eligibleMenu(el) ||
-        el.ownerDocument.defaultView?.getComputedStyle(el).position !== "fixed") return;
+        inMenuScope(el) || !eligibleMenu(el) || !menuEvidence(el, trigger)) return;
+    if (!/^(fixed|absolute)$/.test(el.ownerDocument.defaultView?.getComputedStyle(el).position)) return;
     const intent = menuIntent;
     const claim = () => {
       if (intent !== menuIntent || !el.isConnected || linkedMenus.has(el)) return;
@@ -1294,7 +1582,7 @@
   function raiseMenu(el, state) {
     const view = el.ownerDocument.defaultView;
     const css = view.getComputedStyle(el);
-    const absolute = css.position === "absolute" && state.linked;
+    const absolute = css.position === "absolute";
     if ((!absolute && css.position !== "fixed") || applied.has(el) || el.hasAttribute("popover")) return;
     const originalBox = absolute && el.getBoundingClientRect();
     // Undo only changes caused by the browser's default [popover] stylesheet.
@@ -1383,8 +1671,9 @@
       visible = visible && isVisible(el) && isOpaque(el);
       if (visible) {
         const {width, height} = el.getBoundingClientRect();
-        visible = !!width && !!height && width * height <= view.innerWidth * view.innerHeight * 0.6 &&
-          (el.matches(menuRole) || view.getComputedStyle(el).position === "fixed");
+        visible = !!width && !!height &&
+          (el.matches(menuRole) || (/^(fixed|absolute)$/.test(view.getComputedStyle(el).position) &&
+            !!el.querySelector(menuItem)));
       }
       if (!visible) state.blocked = false;
       if (visible && !state.raised && !state.blocked) raiseMenu(el, state);
@@ -1496,8 +1785,29 @@
     }
     if (best) mediaLayout(best, style);
     for (const el of promoted) if (!targets.includes(el)) release(el);
-    for (const target of targets) promote(target);
+    for (const target of targets) {
+      try { promote(target); }
+      catch (error) {
+        // A site may cancel beforetoggle on the optional outer toolbar.
+        // Retry once with the inner player, before applying any new styles.
+        if (target !== best.stage || target === best.player || !targetConnected(best) ||
+            !visiblePath(best.media, best.player, best.player, best.enclosing)) throw error;
+        useInnerStage(best.scope, best.player);
+        best.stage = best.player;
+        boxModels.delete(target);
+        return layout(best, intermediate);
+      }
+    }
     if (best?.stage === best?.media && best?.media.localName === "video") style(best.media, video);
+    // Keep only the visibility signal while the selected player is hidden,
+    // so a second CSSOM edit can bring it back without a playback event.
+    const tracked = best || (active && discovery?.hiddenVisibility?.size && selection?.best);
+    if (tracked) {
+      for (const [el, watch] of visibilitySheets) {
+        if (watch.inline && (el === tracked.media || el === tracked.player || el === tracked.stage ||
+            tracked.enclosing.includes(el))) style(el, watch.inline);
+      }
+    }
     // Preserve property priorities and any later inline changes made by the site.
     for (const [el, snapshot] of applied) {
       if (linkedMenus.get(el)?.raised) continue;
@@ -1730,7 +2040,7 @@
     return path;
   }
   function blocksHint(path, top) {
-    if (path.some(el => el.matches?.(hintMenu) || linkedMenus.get(el)?.visible)) return true;
+    if (path.some(el => (el.matches?.(hintMenu) && !isPlayerDialog(el)) || linkedMenus.get(el)?.visible)) return true;
     // Let users reach an open bar across title links and gaps between its
     // buttons. The very edge also works when a site fills the entire header.
     if (top <= 6 || (!panel.inert && panel.matches(":popover-open") && panel.style.opacity === "1")) return false;
@@ -1948,14 +2258,19 @@
         }
         // Auto-hiding bars can change flow without changing the control tree.
         // A cosmetic class or animated opacity must not reapply the layout.
-        if (scope.barFlow.has(target) && scope.barFlow.get(target) !== inFlow(target)) layoutDirty = true;
+        if (scope.barFlow.has(target)) {
+          if (scope.barFlow.get(target) !== inFlow(target)) layoutDirty = true;
+          // An overlay can reserve space via :has() even when it never joins
+          // normal flow. Coalesce its inset check with path style changes.
+          else if (visibilityAttributes.has(name)) visibilityDirty = true;
+        }
         if (name === "hidden" || name === "style") continue;
         if ((name === "class" || name === "id") && scope.dedicated.has(target) === target.matches(adapterControls)) continue;
         inspect = true;
       }
       if (newLink) syncMenus();
       if (!inspect) {
-        if (layoutDirty) armTimer();
+        if (layoutDirty || visibilityDirty) armTimer();
         return;
       }
     }
@@ -2011,9 +2326,23 @@
         update = true;
       }
       controlsDirty = false;
+      if (transitionsDirty) {
+        transitionsDirty = false;
+        for (const [el, watch] of visibilitySheets) syncVisibilityTransition(el, watch);
+      }
       if (visibilityDirty && best && !visiblePath(best.media, best.player, best.stage, best.enclosing)) {
         needsDiscovery = true;
         update = true;
+      }
+      if (visibilityDirty && !best && discovery?.hiddenVisibility?.size && selection) {
+        const {media, player, stage, enclosing} = selection.best;
+        if (targetConnected(selection.best) && visiblePath(media, player, stage, enclosing)) {
+          needsDiscovery = true;
+          update = true;
+        }
+      }
+      if (visibilityDirty && !needsDiscovery && best?.scope?.layers.size && pathInsetsChanged(best)) {
+        layoutDirty = update = true;
       }
       visibilityDirty = false;
       if (!update) {
@@ -2034,11 +2363,32 @@
     needsDiscovery = true;
     schedule();
   }
+  // Only a selected same-origin document can advance its own history. Its
+  // parent iframe.src and the top-level URL both stay unchanged on pushState.
+  function onEmbedNavigation(event) {
+    const url = event.currentTarget.currentEntry?.url;
+    if (!url || !event.from?.url || navigationKey(new URL(event.from.url)) !== navigationKey(new URL(url))) discoverSoon();
+  }
+  function watchFrameNavigation(doc, embed) {
+    // An empty embed is still selected in its parent document. Watch its
+    // own history too until a video takes over, even in nested frames.
+    const inner = embed?.defaultView?.navigation;
+    if (embedNavigation !== inner) {
+      embedNavigation?.removeEventListener("currententrychange", onEmbedNavigation);
+      embedNavigation = inner;
+      embedNavigation?.addEventListener("currententrychange", onEmbedNavigation);
+    }
+    const next = doc !== document ? doc?.defaultView?.navigation : undefined;
+    if (frameNavigation === next) return;
+    frameNavigation?.removeEventListener("currententrychange", schedule);
+    frameNavigation = next;
+    frameNavigation?.addEventListener("currententrychange", schedule);
+  }
   // One deadline per navigation, no polling. An unchanged visible player
   // can return to path-only observation without scanning the page again.
   function watchNavigation() {
     clearTimeout(navigationTimer);
-    if (!pendingNavigation) return;
+    if (!pendingNavigation?.expiresAt) return;
     const transition = pendingNavigation;
     navigationTimer = setTimeout(() => {
       if (!active || transition !== pendingNavigation) return;
@@ -2047,6 +2397,7 @@
       if (best && best.media === previous.best.media && best.player === previous.best.player &&
           targetConnected(best) && visiblePath(best.media, best.player, best.stage, best.enclosing)) {
         selection = previous;
+        if (transition.frame) selection.documentURL = transition.frame.URL;
         pendingNavigation = null;
         syncBackground(best);
         syncObservers(discovery);
@@ -2089,32 +2440,54 @@
     refresh();
     return {ok: true, selected: !!discovery.best, count};
   }
+  const noLayoutSpace = "조작부를 배치할 영상 공간이 부족합니다.";
   function refresh(requirePlayer = false) {
     const transition = pendingNavigation;
     const currentURL = new URL(location.href);
     const pageURL = navigationKey(currentURL);
     const now = performance.now();
-    const expired = pendingNavigation && now >= pendingNavigation.expiresAt;
+    const expired = pendingNavigation?.expiresAt && now >= pendingNavigation.expiresAt;
     if (expired) {
       // The destination may still be loading after its previous player left.
-      const {previous, fromURL} = pendingNavigation;
+      const {previous, fromURL, frame, frameKey, expectedId} = pendingNavigation;
       const {best} = previous;
       const stillShowing = discovery?.best?.player === best.player && targetConnected(best) &&
         visiblePath(best.media, best.player, best.stage, best.enclosing) &&
         !isCollapsed(best.media) && !best.enclosing.some(isCollapsed);
-      selection = url === pageURL && (url === fromURL || stillShowing) ? previous : null;
-      pendingNavigation = null;
+      selection = url === pageURL && ((frameKey ?? url) === fromURL || stillShowing) ? previous : null;
+      if (selection && frame) selection.documentURL = frame.URL;
+      // If the old player disappeared, keep the destination constraints for
+      // late arrivals. Never turn the deadline into a fresh pick of a preview.
+      pendingNavigation = !selection && url === pageURL && (frame || expectedId)
+        ? {...pendingNavigation, expiresAt: null} : null;
       needsDiscovery = true;
     }
     if (url !== pageURL) {
       const previous = !expired && (selection || pendingNavigation?.previous);
       if (previous) {
-        pendingNavigation = {previous, fromURL: pendingNavigation?.fromURL ?? url,
+        pendingNavigation = {previous, fromURL: pendingNavigation?.frame ? url : pendingNavigation?.fromURL ?? url,
           expectedId: platform.navigationId?.(currentURL), expiresAt: now + 8000};
         selection = null;
       }
       needsDiscovery = true;
       url = pageURL;
+    } else if (!pendingNavigation || pendingNavigation.frame) {
+      const previous = selection || pendingNavigation?.previous;
+      const last = pendingNavigation?.frame ?? previous?.best.media.ownerDocument;
+      const frame = previous?.best.enclosing.at(-1)?.contentDocument;
+      // A reload can replace the Document before the coalesced history
+      // callback runs. Follow only the URL reached in that same frame.
+      if (frame && (frame === last || frame.URL === last.URL)) {
+        const destination = new URL(frame.URL);
+        const frameKey = navigationKey(destination);
+        const fromURL = navigationKey(new URL(previous.documentURL));
+        if (frameKey !== (pendingNavigation?.frameKey ?? fromURL)) {
+          pendingNavigation = {previous, frame, frameKey, fromURL,
+            expectedId: platform.navigationId?.(destination), expiresAt: now + 8000};
+          selection = null;
+          needsDiscovery = true;
+        } else if (pendingNavigation) pendingNavigation.frame = frame;
+      }
     }
     if (needsDiscovery || !discovery || (discovery.best && !targetConnected(discovery.best))) {
       selectMedia();
@@ -2139,6 +2512,7 @@
         // stage. Undo once before ResizeObserver sees a self-induced collapse.
         // Keep the selection until the viewport, CSS or controls change.
         if (best?.scope?.layers.size && isCollapsed(best.media)) {
+          if (requirePlayer) throw new Error(noLayoutSpace);
           layout(null);
           best.layoutFailed = !isCollapsed(best.media);
         }
@@ -2206,7 +2580,7 @@
     return doc.documentElement && inspectBranch(doc.documentElement);
   }
   function frameNeedsDiscovery(frame) {
-    const best = discovery.best || selection?.best;
+    const best = discovery.best || selection?.best || pendingNavigation?.previous.best;
     return frame === best?.media || best?.enclosing.includes(frame) ||
       (!discovery.best && matchesPlatformFrame(frame));
   }
@@ -2222,8 +2596,14 @@
     shadowTimer = 0;
     pendingShadowHosts.clear();
   }
-  // attachShadow itself produces no mutation record. Only check recently
-  // encountered hosts, for a bounded time while there is no selected player.
+  // attachShadow itself produces no mutation record. Give each nearby host
+  // one bounded upgrade window. Once selected, inspect only its new root.
+  function watchControlHost(host) {
+    if (platform.id !== "custom" || checkedHosts.has(host) || host.shadowRoot ||
+        !(host.localName.includes("-") || host.matches("div,span,section,article"))) return;
+    checkedHosts.add(host);
+    waitForShadow(host);
+  }
   function waitForShadow(host) {
     if (!active || !host?.isConnected || host.shadowRoot || pendingShadowHosts.has(host) ||
         host.nodeType !== Node.ELEMENT_NODE || pendingShadowHosts.size >= maxShadowHosts) return;
@@ -2244,11 +2624,19 @@
     const delays = [150, 250, 450];
     let attempt = 0;
     function check() {
-      if (!active || discovery?.best) return cancelShadowChecks();
+      if (!active) return cancelShadowChecks();
       const now = performance.now();
       let next = delays[Math.min(++attempt, delays.length - 1)];
       for (const [el, expires] of pendingShadowHosts) {
-        if (el.isConnected && el.shadowRoot) discoverSoon();
+        if (el.isConnected && el.shadowRoot) {
+          if (!discovery?.best) discoverSoon();
+          else if (!observers.has(el.shadowRoot)) {
+            discovery.roots.add(el.shadowRoot);
+            observeRoot(el.shadowRoot);
+            for (const child of el.shadowRoot.children) inspectBranch(child, true);
+            checkControls();
+          }
+        }
         if (!el.isConnected || el.shadowRoot || now >= expires) pendingShadowHosts.delete(el);
         else next = Math.min(next, expires - now);
       }
@@ -2284,6 +2672,7 @@
       const attributes = el.hasAttributes();
       if (attributes && el.hasAttribute(stamp)) cleanCopy(el);
       if (attributes && el.hasAttribute(bgStamp)) cleanBackgroundCopy(el);
+      if (attributes && el.hasAttribute(visibilityStamp) && !visibilityTargets.has(el)) el.removeAttribute(visibilityStamp);
       if (!el.isConnected) continue;
       if (!active) {
         if (el.shadowRoot) for (const child of el.shadowRoot.children) inspectBranch(child);
@@ -2308,7 +2697,7 @@
       }
       if (el.localName === "video" || el.localName === "source") {
         const media = el.localName === "source" ? el.parentElement : el;
-        if (!best || (pendingNavigation && media?.localName === "video" && navigationIdentity(media))) discover = true;
+        if (!best || waitingForVideo(media)) discover = true;
       } else if (!best && isLateControl(el)) discover = true;
       const root = el.shadowRoot;
       if (root) {
@@ -2316,6 +2705,13 @@
         observeRoot(root);
         for (const child of root.children) if (inspectBranch(child)) discover = true;
       } else if (!best) waitForShadow(el);
+      else if (scope && platform.id === "custom" && el.localName.includes("-") &&
+               inControlBranch(parent(el), scope)) {
+        // A newly inserted host can leave the current layout unchanged until
+        // its custom element upgrades. Don't wait for another layout pass.
+        watchControlHost(el);
+        startShadowChecks();
+      }
     }
     return discover;
   }
@@ -2334,20 +2730,15 @@
 
   function navigationIdentity(el) {
     if (attributeTargets.has(el)) return true;
+    if (inFeed(el) || isPreview(el)) return false;
     if (el.localName === "video") {
       const match = playerForVideo(el);
       if (!match) return false;
-      // Native controls alone don't make a chat clip a navigation target.
-      // Keep adapter players and explicit selection eligible in any branch.
-      if (discovery?.best && match.player === el && !el.matches(platform.players.join(","))) {
-        // A same-origin frame can sit inside the chat in an outer document.
-        for (let node = composedParent(el); node && node !== document.body; node = composedParent(node)) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          if (node.matches("aside,nav,[role=complementary],[role=navigation],[role=log]") ||
-              unrelated.test(controlName(node))) return false;
-        }
-      }
-      return true;
+      if (!isAuxiliary(el)) return true;
+      // A dedicated player may itself be mounted in an aside. Only its
+      // exact destination ID can justify switching away from the main one.
+      return !!pendingNavigation?.expectedId && match.player.matches(platform.players.join(",")) &&
+        identity({...match, media: el}).contentId === pendingNavigation.expectedId;
     }
     if (el.localName === "iframe") return matchesPlatformFrame(el);
     return el.matches(platform.players.join(",")) ||
@@ -2373,6 +2764,7 @@
       }
       for (const node of change.addedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        if (attributeTargets.has(change.target) || change.target.host) observeSibling(node);
         (added ??= new Set()).add(node);
         if (best?.scope?.parents.has(change.target) && node !== panel) checkControls();
         if (direct) (siblings ??= new Set()).add(node);
@@ -2406,7 +2798,8 @@
     if (siblings) for (const node of siblings) updateSibling(node);
     if (discover) return discoverSoon();
     for (const change of changes) {
-      if (best && change.type === "attributes" && attributeTargets.has(change.target)) {
+      if (change.type === "attributes" && attributeTargets.has(change.target)) {
+        if (visibilityAttributes.has(change.attributeName) || change.attributeName === "id") transitionsDirty = true;
         if (panel && !panel.inert && (change.target === document.body || change.target === document.documentElement) &&
             (change.attributeName === "style" || change.attributeName === "class")) syncPanelZoom();
         visibilityDirty = true;
@@ -2419,7 +2812,8 @@
                  (change.attributeName === "controls" && change.target.localName === "video" &&
                   change.target.controls && navigationIdentity(change.target)) ||
                  (["class", "id"].includes(change.attributeName) && !attributeTargets.has(change.target) &&
-                   change.target.matches(platform.players.join(",")) && change.target.querySelector("video")))) {
+                   change.target.matches(platform.players.join(",")) && !inFeed(change.target) && !isPreview(change.target) &&
+                   change.target.querySelector("video")))) {
         return discoverSoon();
       } else if (!best && discovery?.hiddenVisibility?.has(change.target)) {
         return discoverSoon();
@@ -2432,7 +2826,7 @@
         if (promoted.has(change.target) && !change.target.hasAttribute("popover")) schedule();
       } else if (change.attributeName === "video-id" && best && withinPlayer(best.media, change.target)) {
         return discoverSoon();
-      } else if (change.target === best?.media || change.target === best?.player) {
+      } else if (change.target === best?.media || change.target === best?.player || change.target === best?.stage) {
         if (change.attributeName === "src" && change.target.localName === "iframe") return discoverSoon();
         if (identityAttributes.includes(change.attributeName)) return discoverSoon();
         // UI state classes on the selected player/video don't affect their
@@ -2474,6 +2868,7 @@
     root.addEventListener("beforetoggle", onPortalChange, true);
     root.addEventListener("close", onPortalChange, true);
     for (const type of visualEvents) root.addEventListener(type, onVisualChange, true);
+    for (const type of visibilityEvents) root.addEventListener(type, signalVisibility, true);
     root.addEventListener("fullscreenchange", onFullscreenChange, true);
     root.defaultView?.addEventListener("resize", onVisualChange);
     if (root.host) root.addEventListener("slotchange", onSlotChange);
@@ -2492,6 +2887,9 @@
     observers.set(root, observer);
   }
   function syncObservers(result) {
+    const media = result.best?.media;
+    watchFrameNavigation(media?.ownerDocument ?? pendingNavigation?.frame ?? selection?.best.media.ownerDocument,
+      media?.contentDocument);
     watchControls(result.best?.scope);
     if (result.best?.stage && !result.best.layoutFailed && menuStage !== result.best.stage) {
       menuStage = result.best.stage;
@@ -2504,7 +2902,16 @@
     waitingSizes.disconnect();
     watchVisibility(result.best || (result.hiddenVisibility?.size && selection?.best));
     if (result.best) {
-      cancelShadowChecks();
+      const scope = result.best.scope;
+      for (const host of pendingShadowHosts.keys()) {
+        if (!scope?.parents.has(host) && !scope?.nearby.has(host)) pendingShadowHosts.delete(host);
+      }
+      if (scope && platform.id === "custom") {
+        for (const host of scope.parents) watchControlHost(host);
+        for (const host of scope.nearby) watchControlHost(host);
+      }
+      if (pendingShadowHosts.size) startShadowChecks();
+      else cancelShadowChecks();
       waitingSizes.observe(result.best.media);
       for (const frame of result.best.enclosing) waitingSizes.observe(frame);
     } else {
@@ -2543,8 +2950,12 @@
     }
     if (targets.size !== attributeTargets.size || [...targets].some(node => !attributeTargets.has(node))) {
       playerAttributes.disconnect();
+      siblingObserver.disconnect();
       for (const node of targets) playerAttributes.observe(node, {attributes: true});
       attributeTargets = targets;
+      for (const node of targets) {
+        for (const sibling of childrenOf(node)) observeSibling(sibling);
+      }
     }
     for (const [root, observer] of observers) {
       if (result.roots.has(root)) continue;
@@ -2602,12 +3013,14 @@
     resetMenus();
     openPortals.clear();
     cancelShadowChecks();
+    checkedHosts = new WeakSet();
     discovery = null;
     needsDiscovery = true;
     url = undefined;
     clearTimeout(timer); timer = 0;
     refreshPending = false;
     visibilityDirty = false;
+    transitionsDirty = false;
     layoutDirty = false;
     dirtyStyles.clear();
     for (const [root, observer] of observers) {
@@ -2621,15 +3034,17 @@
     }
     observers.clear();
     playerAttributes.disconnect();
+    siblingObserver.disconnect();
     waitingPopovers.disconnect();
     controlObserver.disconnect();
     controlsDirty = false;
     waitingSizes.disconnect();
+    watchVisibility(null);
     visibilityObserver.disconnect();
-    visibilityTargets.clear();
     attributeTargets.clear();
     rootOptions = searchOptions;
     for (const frame of frameListeners) forgetFrame(frame);
+    watchFrameNavigation();
     window.removeEventListener("popstate", schedule);
     window.navigation?.removeEventListener("currententrychange", schedule);
     layout(null);
@@ -2723,12 +3138,17 @@
       }).catch(() => {});
     }
   }, {signal: lifetime.signal});
-  // Inside the closed root the trusted target is available even when focus
-  // was cancelled by the page or zoom rounded the mouse coordinates.
-  function handlePanelClick(event) {
+  // Some sites swallow all off-player clicks in document capture. Resolve
+  // only our closed panel at the window, leaving uncertain hits to the root.
+  function capturePanelClick(event) {
+    if (!panelRoot || !event.isTrusted || panel.inert) return;
+    const hit = event.detail ? panelRoot.elementFromPoint(event.clientX, event.clientY) : panelRoot.activeElement;
+    if (hit && hit.getRootNode() === panelRoot && hit.closest("button[data-action]")) handlePanelClick(event, hit);
+  }
+  function handlePanelClick(event, hit = event.target) {
     if (!active || !event.isTrusted || event.button !== 0 || panel.inert || document.fullscreenElement) return;
     event.stopImmediatePropagation();
-    const control = event.target.closest("button[data-action]");
+    const control = hit.closest("button[data-action]");
     if (!control || control.disabled) return;
     event.preventDefault();
     if (event.detail > 0) {
@@ -2741,23 +3161,30 @@
     } else windowAction(action);
   }
   function handlePopupClick(event) {
-    if (!active || !event.isTrusted || event.button !== 0 || event.target === panel || document.fullscreenElement ||
+    if (event.target === panel) return capturePanelClick(event);
+    if (!active || !event.isTrusted || event.button !== 0 || document.fullscreenElement ||
         event.target?.ownerDocument?.fullscreenElement) return;
     const target = discovery?.best?.stage;
     if (!target) return;
     const path = event.composedPath();
-    const button = path.find(el => el.matches?.('button,[role=button],input[type=button],a[href]'));
+    // Prefer the actual action over a nested decorative icon. Plain
+    // div/span controls need a recognized label or an adapter selector.
+    const button = path.find(el => el.matches?.('button,[role=button],input[type=button],a[href]')) ||
+      path.find(el => el.matches?.(platform.fullscreenButton) ||
+        (el.matches?.("div,span") && discovery.best.scope?.watched.has(el) && controlKind(el) === "screen"));
     if (!button || !withinPlayer(button, target) || button.matches(':disabled,[aria-disabled=true]') ||
-        path.some(el => el !== target && el.matches?.('dialog,[role=dialog],[role=menu],[role=listbox],[role=slider],[role=menuitem]'))) return;
+        path.some(el => el !== target && !isPlayerDialog(el) &&
+          el.matches?.('dialog,[role=dialog],[role=menu],[role=listbox],[role=slider],[role=menuitem]'))) return;
     let name = (button.getAttribute("aria-label") || button.title || "").trim();
     if (!name && discovery.best.scope?.watched.has(button)) name = buttonCaption(button);
-    // A platform can localize the label. Match the button itself, never a
-    // child icon, and let a conflicting control description take precedence.
+    // A web component may put the action on its host and use an unlabelled
+    // shadow button. Never infer it from a child icon or override a label.
     if (!fullscreenName.test(name)) {
-      if (!button.matches(platform.fullscreenButton)) return;
-      const kind = controlKind(button);
-      if (kind && kind !== "screen") return;
-      if (/극장|영화관|미니|채팅|화면\s*속\s*화면|theat(?:er|re)|mini|chat|picture[\s-]*in[\s-]*picture/i.test(name)) return;
+      const host = !name && !controlKind(button) &&
+        path.find(el => el.shadowRoot && el.matches(platform.fullscreenButton) && withinPlayer(button, el));
+      if (host && (!withinPlayer(host, target) || host.matches("[disabled],[aria-disabled=true]"))) return;
+      const action = host || button;
+      if (!action.matches(platform.fullscreenButton) || controlKind(action) !== "screen" || conflictingScreen.test(name)) return;
     }
     windowAction("restore");
     event.preventDefault();
@@ -2800,6 +3227,7 @@
         }
         if (msg.method !== "config") {
           if (!active) globalThis.broadcastPlayer.start(msg.method === "open");
+          if (msg.method === "open" && discovery?.best?.layoutFailed) throw new Error(noLayoutSpace);
           result.metrics = measureWindow();
         }
         if (typeof msg.fullscreen === "boolean") setFullscreenLabel(msg.fullscreen);

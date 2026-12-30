@@ -42,7 +42,7 @@ async function exerciseSessionEdges() {
   try {
     context.setDefaultTimeout(5000);
     const {worker, id: extensionId} = await loadPlatforms(context, ["custom.example", "www.youtube.com",
-      "chzzk.naver.com", "play.sooplive.com", "www.twitch.tv", "player.twitch.tv", "clips.twitch.tv"]);
+      "chzzk.naver.com", "play.sooplive.com", "vod.sooplive.com", "www.twitch.tv", "player.twitch.tv", "clips.twitch.tv"]);
     await exercisePlayerTools(context, worker, extensionId);
     for (const scenario of [backgroundRoundTrip, shadowBackground, backgroundNavigation, measureBackground,
       shorthandCache, visibilityAndCopies, layoutRoundTrip, audioCandidate, pendingChat, narrowBar]) {
@@ -610,9 +610,25 @@ async function exerciseControlInteraction(fixture) {
         d.show();
         d.focus();
       });
+      const hit = el => {
+        const r = el.getBoundingClientRect();
+        return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el;
+      };
+      assert.equal(await page.locator("dialog button").evaluate(hit), false);
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await evaluate("sent.splice(0)"),["restore"]);
+      assert.equal(await page.locator("dialog").getAttribute("popover"),null);
+      await page.evaluate(() => {
+        const d = document.querySelector("dialog");
+        d.close();
+        document.querySelector("article").append(d);
+        d.style.cssText = "position:absolute;top:80px;left:20px";
+        d.show();
+      });
+      assert.equal(await page.locator("dialog button").evaluate(hit), true);
       await page.keyboard.press("Escape");
       assert.deepEqual(await evaluate("sent"),[]);
-      assert.equal(await page.locator("dialog").getAttribute("popover"),null);
+      console.log("PASS covered non-modal dialogs yield Escape and hit-tested foreground dialogs keep it");
       await page.evaluate(() => document.querySelector("dialog").close());
       await player("stop");
       await page.evaluate(() => {
@@ -620,6 +636,11 @@ async function exerciseControlInteraction(fixture) {
         document.querySelector("#site").showPopover();
       });
       await player("open");
+      assert.equal(await page.locator("#site button").evaluate(hit), false);
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await evaluate("sent.splice(0)"),["restore"]);
+      await page.locator("#site").evaluate(el => { el.hidePopover(); el.showPopover(); });
+      assert.equal(await page.locator("#site button").evaluate(hit), true);
       await page.keyboard.press("Escape");
       assert.deepEqual(await evaluate("sent"),[]);
       await player("stop");
@@ -789,7 +810,11 @@ async function exerciseAdaptiveLayout(fixture) {
 
     // Force an otherwise valid vertical layout to collapse only on promotion.
     await sheet("article{display:flex;flex-direction:column}article[popover] .controls{height:100%;flex:none}");
-    assert.ok((await player("open")).ok);
+    assert.equal((await player("open")).ok, false);
+    assert.equal(await page.locator(":popover-open").count(), 0);
+    assert.equal(await video.getAttribute("style"), null);
+    assert.ok((await player("start")).ok);
+    assert.equal((await player("open")).ok, false);
     await evaluate("scans=0");
     await page.waitForTimeout(520);
     assert.equal(await evaluate("scans"),0);
@@ -847,6 +872,333 @@ async function exerciseAdaptiveLayout(fixture) {
     }
     console.log("PASS A04 hidden flow siblings and nested calc tracks preserve the visible rows");
   });
+
+  await fixture("custom.example/optional-stage", css + '<section><article class=video-js style="visibility:visible">' +
+    '<video></video></article><div class=vjs-control-bar><button>Mute</button></div></section>',
+    async ({page, player}) => {
+      const outer = page.locator("section");
+      for (const popover of [false, true]) {
+        await outer.evaluate((el, popover) => {
+          el.style.visibility = popover ? "visible" : "hidden";
+          if (popover) { el.popover = "manual"; el.showPopover(); }
+        }, popover);
+        assert.ok((await player("open")).ok);
+        assert.equal(await page.locator("article:popover-open").count(), 1);
+        assert.equal(await page.locator("video").evaluate(el => el.clientWidth === innerWidth), true);
+        await player("stop");
+        assert.equal(await outer.evaluate(el => el.matches(":popover-open")), popover);
+      }
+    });
+  console.log("PASS unavailable outer control stages preserve a visible player and leave site popovers intact");
+
+  await fixture("custom.example/cancel-outer", css + '<section><article class=video-js><video></video>' +
+    '<div class=controls><button>Mute</button></div></article><div class=vjs-control-bar><button>Play</button></div></section>',
+    async ({page, player}) => {
+      const outer = page.locator("section");
+      await outer.evaluate(el => {
+        el.addEventListener("beforetoggle", e => {
+          if (e.target !== el || e.newState !== "open") return;
+          el.dataset.cancelled = "yes";
+          e.preventDefault();
+        });
+      });
+      const result = await player("open");
+      assert.ok(result.ok, result.message);
+      assert.equal(await outer.getAttribute("data-cancelled"), "yes");
+      assert.equal(await outer.getAttribute("popover"), null);
+      assert.equal(await outer.getAttribute("style"), null);
+      assert.equal(await page.locator("article:popover-open").count(), 1);
+      assert.equal(await page.locator("video").evaluate(el => el.clientWidth === innerWidth), true);
+      await page.locator("article button").click();
+      await player("stop");
+      assert.equal(await page.locator("[popover], article[style], video[style]").count(), 0);
+      console.log("PASS cancelling only the outer stage keeps the visible inner player and its toolbar usable");
+    });
+
+  await fixture("custom.example/shared-geometry", markup, async ({page, player, evaluate}) => {
+    await page.setViewportSize({width:720, height:450});
+    const sheet = rules => page.locator("#layout").evaluate((el, text) => { el.textContent = text; }, rules);
+    const video = page.locator("video");
+    const geometry = () => video.evaluate(el => {
+      const v = el.getBoundingClientRect(), m = document.querySelector("#mute"), r = m.getBoundingClientRect();
+      return [v.x, v.y, v.width, v.height, document.elementFromPoint(r.x+r.width/2,r.y+r.height/2) === m,
+        el.style.getPropertyPriority("width")];
+    });
+    for (const [layout, width, height] of [
+      ["article{display:flex;flex-flow:row wrap}.controls{width:100%;flex:none}", 720, 410],
+      ["article{display:grid;grid-template-columns:1fr 120px;grid-template-rows:270px}video,.controls{height:100%}",600,450],
+      ["article{display:grid;grid-template-columns:1fr 120px;grid-template-rows:270px 30px}video,.controls{height:100%}",600,420]
+    ]) {
+      await sheet(layout);
+      assert.ok((await player("open")).ok, layout);
+      assert.deepEqual(await geometry(), [0,0,width,height,true,"important"], layout);
+      await player("stop");
+    }
+    console.log("PASS a wrapped full-width flex bar stays below the picture and only the shared grid row expands");
+
+    const overlay = ".controls{position:absolute;bottom:0;left:0;z-index:2}";
+    for (const css of ["transform:scale(1.25)", "left:80px", "top:50%;bottom:0;transform:translateY(-50%)",
+      "left:50%;right:0;transform:translateX(-50%)"]) {
+      await sheet(overlay + "video{position:absolute;" + css + "}");
+      assert.ok((await player("open")).ok, css);
+      assert.deepEqual(await geometry(), [0,0,720,450,true,"important"], css);
+      await player("stop");
+    }
+    await sheet(overlay + "video{position:absolute;inset:0 160px 0 0}" +
+      "article.expanded video,article:has(.controls[hidden]) video{right:0}");
+    await evaluate("globalThis.scans=0; const query=document.querySelectorAll;" +
+      "document.querySelectorAll=function(s){if(s==='*')scans++;return query.call(this,s)};0");
+    assert.ok((await player("open")).ok);
+    assert.deepEqual(await geometry(), [0,0,560,450,true,"important"]);
+    await evaluate("scans=0");
+    for (const expanded of [true, false]) {
+      await page.locator("article").evaluate((el, value) => el.classList.toggle("expanded", value), expanded);
+      await page.waitForFunction(width => document.querySelector("video").clientWidth === width, expanded ? 720 : 560);
+    }
+    for (const hidden of [true, false]) {
+      await page.locator(".controls").evaluate((el, value) => { el.hidden = value; }, hidden);
+      await page.waitForFunction(width => document.querySelector("video").clientWidth === width, hidden ? 720 : 560);
+    }
+    await video.evaluate(el => { el.style.right = "0px"; });
+    await page.waitForFunction(() => document.querySelector("video").clientWidth === 720);
+    assert.equal(await evaluate("scans"), 0);
+    await player("stop");
+    assert.equal(await video.evaluate(el => el.style.right), "0px");
+    await video.evaluate(el => {
+      const wrapper = document.createElement("section");
+      wrapper.style.cssText = "position:absolute;top:25px;transform:scale(1.25)";
+      el.before(wrapper);
+      wrapper.append(el);
+    });
+    await sheet(overlay + "video{position:relative;z-index:100}");
+    assert.ok((await player("open")).ok);
+    assert.deepEqual(await geometry(), [0,0,720,450,true,"important"]);
+    await player("stop");
+    assert.equal(await page.locator("section").evaluate(el => el.style.top), "25px");
+    console.log("PASS centered, offset and scaled shared surfaces fit; inset repairs preserve stacking and site edits");
+  });
+}
+
+async function exerciseCustomCompatibility(fixture) {
+  const css = '<style>article{position:relative;width:480px;height:270px}video{display:block;width:100%;height:220px}' +
+    '.row{position:absolute;bottom:0;left:0;height:36px;width:100%}.action{display:inline-block;padding:5px}</style>';
+  const video = '<video></video>';
+  await fixture("custom.example/light-slot", css + '<article><slot><video controls></video>' +
+    '<div class=controls><button onclick="if(event.isTrusted)this.dataset.hit=1">Mute</button></div></slot></article>',
+    async ({page, player}) => {
+      for (const method of ["probe", "open"]) {
+        const result = await player(method);
+        assert.ok(result.ok, result.message);
+      }
+      assert.equal(await page.locator("video").evaluate(el => el.clientWidth === innerWidth), true);
+      await page.locator("slot button").click();
+      assert.equal(await page.locator("slot button").getAttribute("data-hit"), "1");
+      await player("stop");
+      assert.equal(await page.locator("slot[popover], slot[style], article[style]").count(), 0);
+      console.log("PASS a light DOM slot without a shadow host supports both the video and the local controls");
+    });
+
+  await fixture("custom.example/legacy", css + "<article></article>", async ({page, player, evaluate}) => {
+    const shell = page.locator("article");
+    await evaluate("globalThis.calls=[];chrome.runtime.sendMessage=async m=>{calls.push(m.action);return {ok:true}};0");
+    for (const [library, controls, action] of [
+      ["", "", '<button aria-label="Watch in fullscreen">Full</button>'],
+      ["", "", '<button data-plyr="fullscreen" title="Plein écran">⛶</button>'],
+      ["", "", '<div title="전체화면으로 전환">⛶</div>'],
+      ["", "", '<span aria-label="Enter fullscreen mode">⛶</span>'],
+      ["", "", '<button><span>Fullscreen (Alt+Enter)</span></button>'],
+      ["", "", '<div class="vjs-fullscreen-control"><span>⛶</span></div>'],
+      ["art-video-player", "art-controls", '<div class="art-control-fullscreen"><i>⛶</i></div>'],
+      ["flowplayer", "fp-controls", '<a class="fp-fullscreen">⛶</a>']
+    ]) {
+      await shell.evaluate((el, {library, controls, action, video}) => {
+        el.className = library;
+        el.innerHTML = video + '<div class="row ' + controls + '">' + action + "</div>";
+        const button = el.lastChild.firstChild;
+        button.classList.add("action");
+        button.onclick = e => { if (e.isTrusted) button.dataset.native = "yes"; };
+      }, {library, controls, action, video});
+      const control = shell.locator(".action");
+      await control.click();
+      assert.equal(await control.getAttribute("data-native"), "yes");
+      await control.evaluate(el => delete el.dataset.native);
+      assert.ok((await player("probe")).ok, action);
+      assert.ok((await player("open")).ok, action);
+      assert.equal(await shell.evaluate(el => el.matches(":popover-open")), true, action);
+      await control.click();
+      assert.deepEqual(await evaluate("calls.splice(0)"), ["restore"], action);
+      assert.equal(await control.getAttribute("data-native"), null);
+      await player("stop");
+    }
+    console.log("PASS custom localized, nested, Video.js, Artplayer and Flowplayer fullscreen actions restore only while active");
+
+    const fullscreen = '<button class=row title="Fullscreen">Expand</button>';
+    for (const content of [
+      video + '<iframe hidden></iframe>' + fullscreen,
+      video + '<div class=ads><button>Play</button></div>' + fullscreen,
+      "<section>".repeat(7) + video + "</section>".repeat(7) + fullscreen,
+      video + '<div>' + "<i></i>".repeat(90) + "</div>" + fullscreen,
+      "<section>" + video + '<button class=row>Play</button></section><button class=row>Volume</button>'
+    ]) {
+      await shell.evaluate((el, content) => { el.className = ""; el.innerHTML = content; }, content);
+      assert.ok((await player("open")).ok, content);
+      assert.equal(await shell.evaluate(el => el.matches(":popover-open")), true, content);
+      await player("stop");
+    }
+    console.log("PASS hidden embeds, ad siblings, seven wrappers and unrelated badge budgets preserve adjacent control evidence");
+  });
+
+  await fixture("custom.example/video-skin", css + "<video-skin></video-skin>", async ({page, player}) => {
+    await page.locator("video-skin").evaluate(el => {
+      el.style.cssText = "display:block;position:relative;width:480px;height:270px";
+      const root = el.attachShadow({mode:"open"});
+      root.innerHTML = '<media-container style="display:block"><video width=420 height=220></video></media-container>' +
+        '<media-controls style="display:block;position:absolute;bottom:0;left:0">' +
+        "<div>" + "<i></i>".repeat(90) + "</div>" + "<div>".repeat(9) +
+        '<button>Play</button><button>Volume</button><input type=range aria-label=Seek>' +
+        "</div>".repeat(9) + "</media-controls>";
+      root.querySelector("button").onclick = e => { if (e.isTrusted) el.dataset.hit = "yes"; };
+    });
+    assert.ok((await player("open")).ok);
+    await page.locator("video-skin:popover-open button").first().click();
+    assert.equal(await page.locator("video-skin").getAttribute("data-hit"), "yes");
+    console.log("PASS Video.js 10 open shadow skin retains a deeply nested media-controls bar beyond the branch budget");
+  });
+
+  await fixture("custom.example/control-upgrade", css + '<article><video controls></video><x-bar class=row></x-bar></article>',
+    async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      await page.locator("video:popover-open").waitFor();
+      await evaluate('globalThis.scans=0;for(const p of [Document.prototype,DocumentFragment.prototype,Element.prototype]){' +
+        'const q=p.querySelectorAll;p.querySelectorAll=function(s){if(s==="*")scans++;return q.call(this,s)}};0');
+      await page.waitForTimeout(210);
+      await page.locator("x-bar").evaluate(el => {
+        el.attachShadow({mode:"open"}).innerHTML = '<div class=controls><button>Mute</button></div>';
+      });
+      await page.locator("article:popover-open button").click();
+      assert.equal(await evaluate("scans"), 0);
+      await player("stop");
+      await page.locator("x-bar").evaluate(el => { el.outerHTML = '<div class=row><button>▶</button></div>'; });
+      assert.ok((await player("open")).ok);
+      await page.locator("video:popover-open").waitFor();
+      await evaluate("scans=0");
+      await page.locator(".row").evaluate(el => el.classList.add("controls"));
+      await page.locator("article:popover-open .controls button").click();
+      assert.equal(await page.locator(".controls").evaluate(el => el.style.contentVisibility), "");
+      assert.equal(await evaluate("scans"), 0);
+      await player("stop");
+      await page.locator("article").evaluate(el => {
+        el.innerHTML = '<video controls></video><div class=controls><i>▶</i></div>';
+        const icon = el.querySelector("i");
+        icon.onclick = event => { if (event.isTrusted) icon.dataset.hit = "yes"; };
+      });
+      assert.ok((await player("open")).ok);
+      assert.equal(await page.locator(".controls").evaluate(el => el.style.contentVisibility), "");
+      const icon = page.locator(".controls i");
+      const box = await icon.boundingBox();
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      assert.equal(await icon.getAttribute("data-hit"), "yes");
+      await player("stop");
+      console.log("PASS icon-only controls beside native video receive a real click in the expanded player");
+      await page.locator("article").evaluate(el => { el.outerHTML = "<x-late></x-late>"; });
+      assert.ok((await player("start")).ok);
+      await page.locator("x-late").evaluate(el => {
+        el.attachShadow({mode:"open"}).innerHTML = "<video controls></video>";
+      });
+      await page.locator("x-late video:popover-open").waitFor();
+      console.log("PASS existing hosts upgrade after start and external native controls recover without active full scans");
+    });
+}
+
+async function exerciseShadowUpgrades(fixture) {
+  await fixture("custom.example/late-bar", '<article style="position:relative"><video controls></video></article>',
+    async ({page, player, evaluate}) => {
+      await evaluate(`(() => {
+        const observers = new Set(), timers = new Set(), listeners = [];
+        globalThis.cost = {scans:0};
+        globalThis.resources = () => [observers.size, timers.size, listeners.length];
+        for (const proto of [Document.prototype, DocumentFragment.prototype, Element.prototype]) {
+          const query = proto.querySelectorAll;
+          proto.querySelectorAll = function(s) { if (s === "*") cost.scans++; return query.call(this, s); };
+        }
+        function track(proto, key, update) {
+          const original = proto[key];
+          proto[key] = function(...args) {
+            update(this, ...args);
+            return original.apply(this, args);
+          };
+        }
+        for (const {prototype} of [MutationObserver, ResizeObserver, IntersectionObserver]) {
+          track(prototype, "observe", ob => observers.add(ob));
+          track(prototype, "disconnect", ob => observers.delete(ob));
+        }
+        const timeout = window.setTimeout;
+        window.setTimeout = (fn, delay, ...args) => {
+          const id = timeout(() => { timers.delete(id); fn(...args); }, delay);
+          timers.add(id);
+          return id;
+        };
+        track(window, "clearTimeout", (_, id) => timers.delete(id));
+        track(EventTarget.prototype, "addEventListener", (el, type, fn) => listeners.push({el,type,fn}));
+        track(EventTarget.prototype, "removeEventListener", (el, type, fn) => {
+          const i = listeners.findIndex(r => r.el === el && r.type === type && r.fn === fn);
+          if (i >= 0) listeners.splice(i, 1);
+        });
+      })()`);
+      assert.ok((await player("open")).ok);
+      await page.locator("video:popover-open").waitFor();
+      // Let all checks for hosts present at startup expire first.
+      await page.waitForTimeout(1000);
+      await evaluate("cost.scans=0");
+      await page.locator("article").evaluate(el => {
+        const host = el.appendChild(document.createElement("x-bar"));
+        host.style.cssText = "position:absolute;bottom:0;left:0";
+      });
+      await page.waitForTimeout(230);
+      await page.locator("x-bar").evaluate(el => {
+        const root = el.attachShadow({mode:"open"});
+        root.innerHTML = '<div class=controls><button>Mute</button></div>';
+        root.querySelector("button").onclick = e => { if (e.isTrusted) el.dataset.hit = "yes"; };
+      });
+      await page.locator("article:popover-open x-bar button").click();
+      assert.equal(await page.locator("x-bar").getAttribute("data-hit"), "yes");
+      assert.equal(await evaluate("cost.scans"), 0);
+      // Stop while a second host has a pending upgrade check.
+      await page.locator("article").evaluate(el => el.appendChild(document.createElement("x-pending")));
+      await page.waitForTimeout(210);
+      assert.ok(await evaluate("resources().every(n => n > 0)"));
+      assert.deepEqual(await evaluate("broadcastPlayer.stop(); resources()"), [0, 0, 0]);
+      console.log("PASS a bar inserted after startup upgrades in place with zero full scans and stop clears pending checks");
+    });
+
+  await fixture("custom.example/skin-fullscreen", '<video-skin style="display:block;position:relative"></video-skin>',
+    async ({page, player, evaluate}) => {
+      await page.locator("video-skin").evaluate(el => {
+        const skin = el.attachShadow({mode:"open"});
+        skin.innerHTML = '<video></video><media-controls style="position:absolute;bottom:0;left:0">' +
+          '<media-fullscreen-button></media-fullscreen-button></media-controls>';
+        const root = skin.querySelector("media-fullscreen-button").attachShadow({mode:"open"});
+        root.innerHTML = "<button><span>⛶</span></button>";
+        window.hits = 0;
+        root.querySelector("button").onclick = e => { if (e.isTrusted) hits++; };
+      });
+      await evaluate("globalThis.sent=[];chrome.runtime.sendMessage=async m=>{sent.push(m.action);return {ok:true}};0");
+      const button = page.locator("media-fullscreen-button button");
+      await button.click();
+      assert.equal(await page.evaluate(() => hits), 1);
+      assert.ok((await player("open")).ok);
+      await button.click();
+      assert.deepEqual(await evaluate("sent"), ["restore"]);
+      assert.equal(await page.evaluate(() => hits), 1);
+      await button.evaluate(el => el.setAttribute("aria-label", "Mute"));
+      await button.click();
+      await player("stop");
+      await button.evaluate(el => el.removeAttribute("aria-label"));
+      await button.click();
+      assert.deepEqual(await evaluate("sent"), ["restore"]);
+      assert.equal(await page.evaluate(() => hits), 3);
+      console.log("PASS a Video.js shadow button inherits its fullscreen host action only while active and without a conflicting label");
+    });
 }
 
 async function exerciseControlUpdates(fixture) {
@@ -953,9 +1305,11 @@ async function exerciseControlUpdates(fixture) {
       await button.click();
       await button.evaluate(el => { el.innerHTML = "<span>Fullscreen</span>"; });
       await button.click();
-      assert.deepEqual(await evaluate("sent"),["restore","restore"]);
+      await button.evaluate(el => { el.innerHTML = '<span class="icon" aria-hidden="true">Fullscreen</span>'; });
+      await button.click();
+      assert.deepEqual(await evaluate("sent"),["restore","restore","restore"]);
       assert.equal(await page.evaluate(() => hits),2);
-      console.log("PASS A11 exact leaf captions restore only the active player and nested icons stay native");
+      console.log("PASS A11 visible fullscreen captions restore only the active player and nested icons stay native");
     });
 }
 
@@ -1039,6 +1393,135 @@ async function exerciseMenuVisibility(fixture) {
       assert.equal(await page.locator("#alerts").evaluate(el => getComputedStyle(el).contentVisibility),"hidden");
       console.log("PASS A09 fixed notifications cannot claim input intended for the next unlinked menu");
     });
+
+  await fixture("custom.example/menu-ownership", base +
+    '<button id=mute style="position:absolute;left:140px;bottom:0">Mute</button></article>' +
+    '<section id=adshelf></section><section id=portal style="position:absolute;left:20px;top:30px"></section>',
+    async ({page, player, evaluate}) => {
+      await evaluate(capture);
+      await page.evaluate(() => {
+        const banner = () => {
+          document.querySelector("#adshelf").innerHTML =
+            '<div style="position:fixed;top:50px;left:60px"><button>Subscribe</button></div>' +
+            '<div role=dialog style="position:fixed;top:80px"><button>Sign up</button></div>';
+        };
+        document.querySelector("#mute").onclick = banner;
+        const gear = document.querySelector("#settings");
+        gear.onclick = () => {
+          banner();
+          const mode = gear.dataset.mode;
+          setTimeout(() => {
+            const menu = document.createElement("div");
+            menu.id = "options";
+            menu.style.cssText = "top:50px;left:60px;position:" + (mode === "absolute" ? "absolute" : "fixed");
+            if (mode !== "absolute") menu.setAttribute("role","listbox");
+            if (mode === "large") menu.style.cssText += ";width:90vw;height:85vh";
+            document.querySelector("#portal").append(menu);
+            const fill = () => {
+              menu.innerHTML = "<button>1080p</button>";
+              menu.firstChild.onclick = e => { if (e.isTrusted) menu.dataset.hit = "yes"; };
+            };
+            if (mode === "delayed") setTimeout(fill,850);
+            else fill();
+          },0);
+        };
+      });
+      assert.ok((await player("open")).ok);
+      await page.locator("#mute").click();
+      const assertSuspended = async () => {
+        assert.equal(await page.locator("#adshelf [popover]").count(),0);
+        assert.equal(await page.locator("#adshelf").evaluate(el => el.style.contentVisibility),"hidden");
+      };
+      await assertSuspended();
+      for (const mode of ["absolute","delayed","large"]) {
+        await page.locator("#settings").evaluate((el, mode) => { el.dataset.mode = mode; }, mode);
+        await page.locator("#settings").click();
+        const menu = page.locator("#options:popover-open");
+        await menu.waitFor();
+        await assertSuspended();
+        const {x,y} = await menu.boundingBox();
+        assert.deepEqual([x,y],mode === "absolute" ? [80,80] : [60,50]);
+        await page.mouse.click(x + 10,y + 10);
+        assert.equal(await menu.getAttribute("data-hit"),"yes",mode);
+        await page.keyboard.press("Escape");
+        assert.deepEqual(await evaluate("sent"),[],mode);
+        await menu.evaluate(el => el.remove());
+        await page.waitForFunction(() => document.querySelector("#portal").style.contentVisibility === "hidden");
+      }
+      console.log("PASS Mute and Settings leave subscription banners suspended while absolute, delayed and large menus receive clicks");
+    });
+
+  await fixture("custom.example/menu-clip", base +
+    '<div id=clipbox style="position:absolute;left:80px;top:100px;width:0;height:0;overflow:hidden">' +
+    '<div role=listbox style="width:125px;height:48px"><button role=option>HD</button></div></div></article>',
+    async ({page, player, evaluate}) => {
+      await evaluate(capture);
+      assert.ok((await player("open")).ok);
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await evaluate("sent.splice(0)"),["restore"]);
+      await page.locator("#clipbox").evaluate(el => { el.style.overflow = "visible"; });
+      await page.locator("[role=option]").click();
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await evaluate("sent"),[]);
+      console.log("PASS a clipped listbox yields Escape until an item is reachable");
+    });
+
+  await fixture("custom.example/quality-overflow",
+    '<article class=video-js style="display:flex;flex-direction:column;width:480px;height:270px">' +
+    '<section style="position:relative"><video width=400 height=190></video></section>' +
+    '<div class=controls style="height:55px;flex:none"><button>Mute</button></div></article>',
+    async ({page, player}) => {
+      for (const late of [false,true]) {
+        if (late) assert.ok((await player("open")).ok);
+        await page.locator("section").evaluate(el => el.insertAdjacentHTML("beforeend",
+          '<div role=menu style="position:absolute;bottom:-40px;left:150px;z-index:1">' +
+          '<button onclick="if(event.isTrusted)this.dataset.hit=1">1080p</button></div>'));
+        if (!late) assert.ok((await player("open")).ok);
+        const option = page.locator("[role=menu] button");
+        await option.click();
+        assert.equal(await option.getAttribute("data-hit"),"1");
+        assert.ok((await option.boundingBox()).y > (await page.locator(".controls").boundingBox()).y);
+        await player("stop");
+        await page.locator("[role=menu]").evaluate(el => el.remove());
+      }
+      console.log("PASS existing and late quality choices can extend out of the media wrapper over a flow bar");
+    });
+
+  await fixture("custom.example/dialog-host", '<main role=dialog>' + base +
+    '<button id=full aria-label=Fullscreen style="position:absolute;right:8px;bottom:8px">Full</button>' +
+    '<section role=dialog hidden style="position:absolute;inset:0"><button aria-label=Fullscreen>Details</button></section>' +
+    '</article></main>', async ({page, player, evaluate}) => {
+    await evaluate(capture);
+    await page.evaluate(() => {
+      document.addEventListener("click", e => {
+        if (!e.target.closest("article")) e.stopImmediatePropagation();
+      }, true);
+    });
+    assert.ok((await player("open")).ok);
+    await page.mouse.move(12,150);
+    await page.mouse.move(12,4);
+    await page.locator("body>div:popover-open").waitFor();
+    const point = await evaluate(`(() => {
+      const ui=chrome.dom.openOrClosedShadowRoot(document.querySelector("body>div[popover]"));
+      globalThis.fit=ui.querySelector("[data-action=fitAspect]");
+      const r=fit.getBoundingClientRect();
+      return [r.x+r.width/2,r.y+r.height/2];
+    })()`);
+    await page.mouse.click(...point);
+    await evaluate("fit.focus();0");
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await evaluate("sent.splice(0)"),["fitAspect","fitAspect"]);
+    await page.locator("#full").click();
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await evaluate("sent.splice(0)"),["restore","restore"]);
+    await page.locator("section").evaluate(el => { el.hidden = false; });
+    await page.mouse.move(20,4);
+    assert.equal(await page.locator("body>div:popover-open").count(),0);
+    await page.locator("section button").click();
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await evaluate("sent"),[]);
+    console.log("PASS permanent dialog wrappers allow hover and fullscreen restore, panel capture works once and real dialogs keep input");
+  });
 }
 
 async function exerciseToolsStability(fixture) {
@@ -1526,6 +2009,583 @@ async function exerciseHoverBar(fixture) {
     });
 }
 
+async function exercisePlatformNavigation(fixture) {
+  for (const route of ["custom.example/embeds", "play.sooplive.com/channel/embed", "play.sooplive.com/channel/12/embed"]) {
+    await fixture(route, "", async ({page, player}) => {
+      const cases = [
+        ["vod.sooplive.com/player/12/embed", true], ["play.sooplive.com/channel/embed", true],
+        ["play.sooplive.com/channel/12/embed", true], ["play.sooplive.com/channel", true],
+        ["play.sooplive.com/login/callback", false], ["vod.sooplive.com/player/not-a-number/embed", false]
+      ];
+      if (route.startsWith("custom.")) cases.push(
+        ["geo.dailymotion.com/player/X1.html?video=x1234", true], ["geo.dailymotion.com/player/X1.html?video=%20", false],
+        ["tv.kakao.com/embed/player/cliplink/12345", true], ["tv.kakao.com/embed/player/cliplink/abc", false]);
+      for (const [src, expected] of cases) {
+        await page.evaluate(src => {
+          const frame = document.createElement("iframe");
+          frame.src = "https://" + src;
+          document.body.replaceChildren(frame);
+        }, src);
+        assert.equal((await player("open")).ok, expected, src);
+        assert.equal(await page.locator("iframe:popover-open").count(), Number(expected), src);
+        await player("stop");
+      }
+    });
+  }
+  console.log("PASS SOOP live and VOD paths, Dailymotion and KakaoTV embeds accept only valid player URLs");
+
+  for (const [route, attr] of [
+    ["chzzk.naver.com/video/", "class=pzp"], ["play.sooplive.com/channel/", "id=player"],
+    ["vod.sooplive.com/player/", "id=player"]
+  ]) {
+    const main = '<main><article ' + attr + '><video data-video-id=111 width=400 height=240></video></article></main>';
+    await fixture(route + "111", main + '<video controls data-video-id=333 width=720 height=405></video>',
+      async ({page, player}) => {
+        assert.ok((await player("open")).ok);
+        assert.equal(await page.locator("main article:popover-open").count(), 1, route);
+        await page.evaluate(() => {
+          history.pushState({}, "", location.pathname.replace("111", "222"));
+          document.querySelector("main video").outerHTML = "<video data-video-id=222></video>";
+        });
+        await page.waitForFunction(() => document.querySelector("main video").style.width === "100%");
+        assert.equal(await page.locator("main article:popover-open").count(), 1, route);
+      });
+  }
+  console.log("PASS numeric CHZZK and SOOP DOM IDs agree with route IDs on open and SPA replacement");
+
+  for (const [route, query, attr] of [
+    ["www.youtube.com/embed?list=A", "?list=B", "class=html5-video-player"],
+    ["www.youtube.com/embed/videoseries?list=A", "?list=B", "class=html5-video-player"],
+    ["player.twitch.tv/?collection=A", "?collection=B", "class=video-player"]
+  ]) {
+    await fixture(route, '<article ' + attr + ' data-video-id=A><video></video></article>', async ({page, player}) => {
+      assert.ok((await player("open")).ok, route);
+      await page.evaluate(({query, attr}) => {
+        history.pushState({}, "", query);
+        document.querySelector("article").outerHTML = '<article ' + attr + ' data-video-id=B><video></video></article>';
+      }, {query, attr});
+      await page.locator("article[data-video-id=B]:popover-open").waitFor();
+    });
+  }
+  await fixture("player.twitch.tv/?channel=live&video=v111",
+    '<article class=video-player data-video-id=111><video width=640></video></article>' +
+    '<article class=video-player data-channel=live data-video-id=222><video width=320></video></article>',
+    async ({page, player}) => {
+      assert.ok((await player("open")).ok);
+      assert.equal(await page.locator("[data-channel]:popover-open").count(), 1);
+    });
+  console.log("PASS YouTube playlist and Twitch collection changes select replacements and Twitch channel takes priority");
+
+  await fixture("www.youtube.com/watch?v=A",
+    '<main><article id=movie_player data-video-id=A><video></video></article></main><aside></aside>',
+    async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      await page.evaluate(() => {
+        history.pushState({}, "", "/watch?v=B");
+        document.querySelector("main").replaceChildren();
+        document.querySelector("aside").innerHTML = '<div class=html5-video-player><video width=120 height=68></video></div>';
+      });
+      await page.waitForTimeout(260);
+      await evaluate("performance.now = () => Performance.prototype.now.call(performance) + 9000; 0");
+      await page.evaluate(() => history.replaceState({}, "", "/watch?v=B&t=1"));
+      await page.waitForTimeout(260);
+      assert.equal(await page.locator("aside :popover-open").count(), 0);
+      await page.locator("main").evaluate(el => { el.innerHTML = '<article id=movie_player><video></video></article>'; });
+      await page.locator("#movie_player:popover-open").waitFor();
+      await evaluate("delete performance.now");
+      await page.evaluate(() => {
+        history.pushState({}, "", "/watch?v=C");
+        document.querySelector("main").innerHTML = '<video controls width=640 height=360></video>';
+      });
+      await page.waitForTimeout(260);
+      await evaluate("performance.now = () => Performance.prototype.now.call(performance) + 9000; 0");
+      await page.evaluate(() => history.replaceState({}, "", "/watch?v=C&t=1"));
+      await page.locator("main video:popover-open").waitFor();
+      assert.equal(await page.locator("aside :popover-open").count(), 0);
+      await evaluate("delete performance.now");
+    });
+  console.log("PASS desktop watch timeout skips an ID-less sidebar and accepts the delayed main player");
+
+  await fixture("custom.example/app#/watch/A", '<article class=video-js data-video-id=A><video></video></article>',
+    async ({page, player}) => {
+      assert.ok((await player("open")).ok);
+      await page.evaluate(() => {
+        history.replaceState({}, "", "#/watch/A?quality=hd");
+        document.querySelector("article").outerHTML = '<article class=video-js data-video-id=other><video></video></article>';
+      });
+      await page.waitForTimeout(260);
+      assert.equal(await page.locator("article:popover-open").count(), 0);
+      await page.locator("article").evaluate(el => { el.dataset.videoId = "A"; });
+      await page.locator("article:popover-open").waitFor();
+    });
+  console.log("PASS hash quality changes preserve the selected video identity across an ad");
+
+  async function trackFrame(evaluate) {
+    await evaluate('(' + (() => {
+      const nav = document.querySelector("iframe").contentWindow.navigation;
+      globalThis.frameListeners = globalThis.frameScans = globalThis.innerScans = 0;
+      globalThis.frameObservers = new Set();
+      for (const {prototype} of [MutationObserver, ResizeObserver, IntersectionObserver]) {
+        const {observe, disconnect} = prototype;
+        prototype.observe = function(...args) { frameObservers.add(this); return observe.apply(this, args); };
+        prototype.disconnect = function() { frameObservers.delete(this); return disconnect.call(this); };
+      }
+      for (const method of ["addEventListener", "removeEventListener"]) {
+        const original = nav[method];
+        nav[method] = function(type, ...args) {
+          if (type === "currententrychange") frameListeners += method === "addEventListener" ? 1 : -1;
+          return original.call(this, type, ...args);
+        };
+      }
+      for (const doc of [document, document.querySelector("iframe").contentDocument]) {
+        const query = doc.querySelectorAll;
+        doc.querySelectorAll = function(selector) {
+          if (selector === "*") {
+            if (doc === document) frameScans++;
+            else innerScans++;
+          }
+          return query.call(this, selector);
+        };
+      }
+    }) + ')()');
+  }
+
+  await fixture("custom.example/outer", "", async ({page, player, evaluate}) => {
+    await page.route("https://custom.example/watch/**", r => r.fulfill({contentType: "text/html",
+      body: '<article class=video-js data-video-id=A><video></video></article>'}));
+    await page.evaluate(() => {
+      const frame = document.createElement("iframe");
+      frame.src = "/watch/A";
+      document.body.append(frame);
+    });
+    const frame = page.frameLocator("iframe");
+    await frame.locator("video").waitFor();
+    await trackFrame(evaluate);
+    assert.ok((await player("open")).ok);
+    const before = await evaluate("frameScans");
+    await frame.locator("article").evaluate(() => history.pushState({}, "", "/watch/B"));
+    await page.waitForTimeout(260);
+    assert.deepEqual(await evaluate("[frameListeners, frameScans]"), [1, before + 1]);
+    await frame.locator("article").evaluate(el => {
+      el.outerHTML = '<article class=video-js data-video-id=B><video></video></article>';
+    });
+    await frame.locator("article[data-video-id=B]:popover-open").waitFor();
+    assert.equal(await page.locator("iframe:popover-open").count(), 1);
+    await player("stop");
+    assert.deepEqual(await evaluate("[frameListeners, frameObservers.size]"), [0, 0]);
+    assert.equal(await frame.locator("article:popover-open").count(), 0);
+  });
+  console.log("PASS same-origin iframe history replacement keeps both enclosing frame and video enlarged");
+
+  await fixture("www.youtube.com/watch?v=outer", "", async ({page, player}) => {
+    await page.setViewportSize({width:900, height:510});
+    await page.route("https://www.youtube.com/embed/A", r => r.fulfill({contentType:"text/html",
+      body: '<article id=movie_player data-video-id=A><video width=480 height=270></video></article>'}));
+    await page.evaluate(() => {
+      document.body.innerHTML = '<iframe width=900 height=510 src="/embed/A"></iframe>';
+    });
+    const frame = page.frameLocator("iframe");
+    await frame.locator("video").waitFor();
+    assert.ok((await player("open")).ok);
+    assert.deepEqual(await frame.locator("video").evaluate(el => [el.getBoundingClientRect().width,
+      el.style.getPropertyPriority("width")]), [900, "important"]);
+    await frame.locator("article").evaluate(el => {
+      history.pushState({}, "", "/embed/B");
+      el.outerHTML = '<article id=movie_player data-video-id=B><video width=480 height=270></video></article>';
+    });
+    await frame.locator("article[data-video-id=B]:popover-open").waitFor();
+    assert.equal(await page.locator("iframe:popover-open").count(), 1);
+    assert.equal(await frame.locator("video").evaluate(el => el.getBoundingClientRect().width), 900);
+  });
+  console.log("PASS a same-origin YouTube embed selects its smaller video and tracks the embedded history");
+
+  for (const order of ["insert-first", "same-task", "history-first"]) {
+    await fixture("www.youtube.com/watch?v=outer", "", async ({page, player, evaluate}) => {
+      await page.setViewportSize({width:900, height:510});
+      await page.route("https://www.youtube.com/embed/A", r => r.fulfill({contentType:"text/html",
+        body: '<main></main><div class=chat></div>'}));
+      await page.evaluate(() => {
+        document.body.innerHTML = '<iframe width=900 height=510 src="/embed/A"></iframe>';
+      });
+      const frame = page.frameLocator("iframe");
+      const main = frame.locator("main");
+      await main.waitFor({state:"attached"});
+      await trackFrame(evaluate);
+      assert.ok((await player("open")).ok);
+      assert.equal(await page.locator("iframe:popover-open").count(), 1);
+      const before = await evaluate("[frameScans, innerScans]");
+      await frame.locator(".chat").evaluate(el => {
+        el.innerHTML = '<article class=html5-video-player><video controls></video></article>';
+        el.firstChild.dataset.videoId = "B";
+      });
+      await page.waitForTimeout(230);
+      assert.deepEqual(await evaluate("[frameScans, innerScans]"), before);
+      if (order === "history-first") {
+        await main.evaluate(() => history.pushState({}, "", "/embed/B"));
+        await page.waitForTimeout(230);
+        assert.equal(await evaluate("frameScans"), before[0] + 1);
+        assert.equal(await page.locator("iframe:popover-open").count(), 1);
+        assert.equal(await frame.locator(".chat :popover-open").count(), 0);
+      }
+      await main.evaluate(async (el, order) => {
+        const id = order === "insert-first" ? "A" : "B";
+        el.innerHTML = '<article id=movie_player data-video-id=' + id + '><video width=480 height=270></video></article>';
+        if (order === "insert-first") {
+          const video = el.querySelector("video"), canvas = document.createElement("canvas");
+          video.muted = true;
+          video.srcObject = canvas.captureStream(4);
+          canvas.getContext("2d").fillRect(0, 0, 40, 40);
+          await video.play();
+        }
+        if (order === "same-task") history.pushState({}, "", "/embed/B");
+      }, order);
+      const size = () => frame.locator("main video").evaluate(el => [el.getBoundingClientRect().width,
+        el.style.getPropertyPriority("width")]);
+      await frame.locator("main article:popover-open").waitFor();
+      assert.deepEqual(await size(), [900, "important"], order);
+      if (order === "insert-first") {
+        await main.evaluate(() => history.pushState({}, "", "/embed/B"));
+        await page.waitForTimeout(230);
+        assert.deepEqual(await size(), [900, "important"]);
+        await main.evaluate(el => {
+          for (const track of el.querySelector("video").srcObject.getTracks()) track.stop();
+          el.innerHTML = '<article id=movie_player data-video-id=B><video width=480 height=270></video></article>';
+        });
+      }
+      await frame.locator("article[data-video-id=B]:popover-open").waitFor();
+      assert.deepEqual(await size(), [900, "important"]);
+      assert.equal(await evaluate("frameListeners"), 1);
+      await player("stop");
+      assert.deepEqual(await evaluate("[frameListeners, frameObservers.size]"), [0, 0]);
+      assert.deepEqual(await size(), [480, ""]);
+    });
+  }
+  console.log("PASS an initially empty same-origin embed promotes its video before, during or after pushState without scanning chat");
+
+  for (const delay of [0, 260]) {
+    await fixture("custom.example/frame-reload", "", async ({page, player, evaluate}) => {
+      await page.route("https://custom.example/watch/**", r => r.fulfill({contentType:"text/html",
+        body: '<article class=video-js data-video-id=' + r.request().url().split("/").pop() + '><video></video></article>'}));
+      await page.evaluate(() => { document.body.innerHTML = '<iframe src="/watch/A"></iframe>'; });
+      const frame = page.frameLocator("iframe");
+      await frame.locator("article[data-video-id=A]").waitFor();
+      assert.ok((await player("open")).ok);
+      await frame.locator("article").evaluate(delay => {
+        history.pushState({}, "", "/watch/B");
+        setTimeout(() => location.reload(), delay);
+      }, delay);
+      await frame.locator("article[data-video-id=B]").waitFor();
+      await frame.locator("article[data-video-id=B]:popover-open").waitFor();
+      await evaluate("performance.now=()=>Performance.prototype.now.call(performance)+9000;0");
+      await page.evaluate(() => history.replaceState({}, "", "#time"));
+      await page.waitForTimeout(260);
+      assert.equal(await frame.locator("article:popover-open").count(), 1);
+      await evaluate("delete performance.now");
+      await frame.locator("article").evaluate(el => {
+        history.pushState({}, "", "/watch/C");
+        el.outerHTML = '<article class=video-js data-video-id=C><video></video></article>';
+      });
+      await frame.locator("article[data-video-id=C]:popover-open").waitFor();
+      assert.equal(await page.locator("iframe:popover-open").count(), 1);
+    });
+  }
+  console.log("PASS an iframe reload before or after a pending history update rebinds the new document and follows the next video");
+}
+
+async function exerciseVisibilityTransitions(fixture) {
+  await fixture("custom.example/opacity-transition",
+    '<style>video{opacity:.75;transition:opacity .25s ease-in 40ms, transform .1s linear}</style>' +
+    '<article class=video-js><video></video></article>', async ({page, player, evaluate}) => {
+      const video = page.locator("video"), stage = page.locator("article:popover-open");
+      for (const mode of ["rule", "priority", "inline", "inline-priority"]) {
+        const raw = await video.evaluate((el, mode) => {
+          const style = document.styleSheets[0].cssRules[0].style;
+          style.setProperty("transition", "opacity .25s ease-in 40ms, transform .1s linear", mode === "priority" ? "important" : "");
+          if (mode.startsWith("inline")) el.style.setProperty("transition", "opacity .35s ease-out",
+            mode === "inline-priority" ? "important" : "");
+          return el.getAttribute("style");
+        }, mode);
+        const transition = () => video.evaluate(el => getComputedStyle(el).transition);
+        const original = await transition();
+        assert.ok((await player("open")).ok);
+        await stage.waitFor();
+        await page.waitForTimeout(350);
+        await evaluate('globalThis.widthReads=0; if(!globalThis.savedRead){' +
+          'globalThis.savedRead=CSSStyleDeclaration.prototype.getPropertyValue;' +
+          'CSSStyleDeclaration.prototype.getPropertyValue=function(k){if(k==="width")widthReads++;return savedRead.call(this,k)}};0');
+        await video.evaluate(el => el.classList.toggle("hover"));
+        await page.waitForTimeout(240);
+        assert.equal(await evaluate("widthReads"), 0);
+        assert.ok((await transition()).includes(original), original);
+        // No playback or interaction to rescue a missed CSSOM notification.
+        await page.evaluate(() => document.styleSheets[0].insertRule("video{visibility:hidden!important}", 0));
+        await stage.waitFor({state:"detached", timeout:1500});
+        await page.evaluate(() => document.styleSheets[0].deleteRule(0));
+        await stage.waitFor({timeout:1500});
+        await player("stop");
+        assert.equal(await transition(), original);
+        assert.equal(await video.getAttribute("style"), raw);
+        assert.equal(await page.evaluate(() => document.adoptedStyleSheets.length), 0);
+      }
+      console.log("PASS CSSOM visibility releases idle translucent video without replacing site opacity and transform transitions");
+    });
+}
+
+async function exerciseDynamicVisibility(fixture) {
+  for (const mode of ["dynamic", "zero"]) {
+    await fixture("custom.example/visibility-" + mode,
+      '<style>video{opacity:.75}.fade{transition:opacity 200ms}.zero{transition:all 0s}</style>' +
+      '<article class=video-js><video class="' + mode + '"></video></article>', async ({page, player, evaluate}) => {
+        const video = page.locator("video"), stage = page.locator("article:popover-open");
+        assert.ok((await player("open")).ok);
+        await stage.waitFor();
+        await page.waitForTimeout(350);
+        await evaluate('globalThis.reads=0;const get=CSSStyleDeclaration.prototype.getPropertyValue;' +
+          'CSSStyleDeclaration.prototype.getPropertyValue=function(k){if(k==="width")reads++;return get.call(this,k)};0');
+        if (mode === "dynamic") {
+          await video.evaluate(el => el.classList.add("fade"));
+          await page.waitForTimeout(250);
+          assert.match(await video.evaluate(el => getComputedStyle(el).transition), /opacity 0\.2s/);
+        }
+        assert.equal(await evaluate("reads"), 0);
+        await page.evaluate(() => document.styleSheets[0].insertRule("video{visibility:hidden!important}", 0));
+        await stage.waitFor({state:"detached", timeout:1500});
+        await page.evaluate(() => document.styleSheets[0].deleteRule(0));
+        await stage.waitFor({timeout:1500});
+        await player("stop");
+        assert.equal(await page.evaluate(() => document.adoptedStyleSheets.length), 0);
+        assert.equal(await video.getAttribute("style"), null);
+        console.log("PASS CSSOM visibility releases and restores idle translucent video with " +
+          (mode === "dynamic" ? "a late opacity transition" : "an initial zero-duration all transition"));
+      });
+  }
+}
+
+async function exerciseVisibilitySignals(fixture) {
+  await fixture("custom.example/visibility-signals", '<style>article{position:relative;width:500px;height:260px}' +
+    '.vjs-control-bar{position:absolute;bottom:0;left:0;width:100%;height:90px;background:#fff}' +
+    'article:has(.off) video{visibility:hidden!important}</style>' +
+    '<article><div class=video-js><video></video></div><div class=vjs-control-bar><button>Mute</button></div><i></i></article>',
+    async ({page, player, evaluate}) => {
+      const stage = page.locator("article:popover-open");
+      assert.ok((await player("open")).ok);
+      await stage.waitFor();
+      await page.waitForTimeout(350);
+      await evaluate('globalThis.reads=0;const get=CSSStyleDeclaration.prototype.getPropertyValue;' +
+        'CSSStyleDeclaration.prototype.getPropertyValue=function(s){if(s==="width")reads++;return get.call(this,s)};0');
+      await page.locator("i").evaluate(el => el.classList.add("hover"));
+      await page.waitForTimeout(250);
+      assert.equal(await evaluate("reads"), 0);
+      await page.locator("i").evaluate(el => el.classList.add("off"));
+      await stage.waitFor({state:"detached"});
+      await page.locator("i").evaluate(el => el.classList.remove("off"));
+      await stage.waitFor();
+      console.log("PASS a sibling :has() rule releases and reselects covered media while unrelated class changes read no widths");
+      for (const [selector, event] of [["video", null], ["video", "timeupdate"], [".video-js", "playing"], ["article", "keydown"]]) {
+        await page.waitForTimeout(320);
+        await page.evaluate(({selector, event}) => {
+          document.styleSheets[0].insertRule(selector + "{visibility:hidden!important}", 0);
+          if (event) document.querySelector("video").dispatchEvent(new Event(event));
+        }, {selector, event});
+        await stage.waitFor({state:"detached"});
+        await page.evaluate(event => {
+          document.styleSheets[0].deleteRule(0);
+          if (event) document.querySelector("video").dispatchEvent(new Event("play"));
+        }, event);
+        await stage.waitFor();
+      }
+      console.log("PASS covered video, player and stage respond to CSSOM visibility while idle and on playback and input");
+    });
+  await fixture("custom.example/translucent", '<style></style><iframe style="opacity:.85" ' +
+    'srcdoc="<article class=video-js><video></video></article>"></iframe><i></i>', async ({page, player}) => {
+      const active = page.locator("iframe:popover-open");
+      await page.frameLocator("iframe").locator("video").waitFor();
+      assert.ok((await player("open")).ok);
+      await active.waitFor();
+      await page.waitForTimeout(350);
+      await page.evaluate(() => document.styleSheets[0].insertRule("iframe{visibility:hidden!important}", 0));
+      await active.waitFor({state:"detached"});
+      await page.evaluate(() => document.styleSheets[0].deleteRule(0));
+      await active.waitFor();
+      await player("stop");
+      assert.deepEqual(await page.locator("iframe").evaluate(el => [document.adoptedStyleSheets.length,
+        el.contentDocument.adoptedStyleSheets.length, el.getAttributeNames().some(k => k.startsWith("data-broadcast-layout-"))]),
+        [0, 0, false]);
+      console.log("PASS a translucent frame releases and recovers on CSSOM alone and stop removes all visibility observers and rules");
+    });
+}
+
+async function exerciseFeedNavigation(fixture) {
+  await fixture("www.youtube.com/watch?v=A", '<main><article id=movie_player data-video-id=A><video></video></article></main>' +
+    '<section class=feed></section><div role=feed></div><section class=playlist></section>', async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      await page.evaluate(() => history.pushState({}, "", "/watch?v=B"));
+      await page.waitForTimeout(300);
+      await evaluate('globalThis.stars=0;for(const proto of [Document.prototype,DocumentFragment.prototype,Element.prototype]){' +
+        'const q=proto.querySelectorAll;proto.querySelectorAll=function(s){if(s==="*")stars++;return q.call(this,s)}};0');
+      await page.locator(".feed").evaluate(el => { el.innerHTML = "<video controls width=120 height=68></video>"; });
+      await page.waitForTimeout(240);
+      const added = await evaluate("stars");
+      await page.locator(".feed video").evaluate(el => { el.dataset.videoId = "other"; });
+      await page.waitForTimeout(240);
+      assert.deepEqual([added, await evaluate("stars")], [0, 0]);
+      await page.locator("[role=feed]").evaluate(el => {
+        el.innerHTML = '<article class=html5-video-player><video controls></video></article>';
+        el.firstChild.dataset.videoId = "B";
+        el.querySelector("video").dispatchEvent(new Event("loadedmetadata"));
+      });
+      await page.waitForTimeout(240);
+      assert.equal(await evaluate("stars"), 0);
+      assert.equal(await page.locator("#movie_player:popover-open").count(), 1);
+      await page.locator(".playlist").evaluate(el => { el.innerHTML = "<video data-video-id=B controls></video>"; });
+      await page.locator(".playlist video:popover-open").waitFor();
+      console.log("PASS feed video insertion, identity and metadata updates trigger zero scans while a playlist can finish navigation");
+    });
+}
+
+async function exerciseInlinePreview(fixture) {
+  await fixture("www.youtube.com/watch?v=A", '<main><article id=movie_player data-video-id=A><video></video></article></main>' +
+    '<section></section>', async ({page, player}) => {
+      assert.ok((await player("open")).ok);
+      await page.evaluate(() => {
+        history.pushState({}, "", "/watch?v=B");
+        document.querySelector("main").replaceChildren();
+        document.querySelector("section").innerHTML =
+          '<div id=inline-preview-player class=html5-video-player><video width=900 height=500></video></div>';
+      });
+      await page.waitForTimeout(320);
+      assert.equal(await page.locator("#inline-preview-player:popover-open").count(), 0);
+      await page.locator("main").evaluate(el => { el.innerHTML = '<article id=movie_player data-video-id=B><video></video></article>'; });
+      await page.locator("#movie_player:popover-open").waitFor();
+      await player("stop");
+      await page.locator("main").evaluate(el => el.remove());
+      assert.equal((await player("probe")).ok, false);
+      await page.locator("#inline-preview-player").evaluate(el => {
+        el.innerHTML = '<div id=movie_player><video controls></video></div>';
+      });
+      assert.equal((await player("probe")).ok, false);
+      console.log("PASS YouTube inline preview and its nested player cannot claim open or a pending watch destination");
+    });
+}
+
+async function exerciseSelectionSafety(fixture) {
+  await fixture("custom.example/preview", '<main><article class=video-js><video width=640 height=360></video></article></main>',
+    async ({page, player}) => {
+      for (const extra of [
+        '<aside><video width=120 height=68 controls muted></video></aside>',
+        '<div class=aside><video width=120 height=68 controls muted></video></div>',
+        '<div><video width=900 height=500 controls></video></div>',
+        '<div class=chat><article><video width=120 height=68 muted></video><button>Fullscreen</button></article></div>',
+        '<article><video width=900 height=500></video><button class=btn>Fullscreen</button></article>',
+        '<article><video width=900 height=500 id=demo></video><button aria-controls=demo>Expand</button></article>'
+      ]) {
+        await page.evaluate(async extra => {
+          document.querySelector("main").insertAdjacentHTML("afterend", extra);
+          const clip = document.querySelector("main + * video");
+          if (!clip.muted) return;
+          const source = document.createElement("canvas");
+          clip.srcObject = source.captureStream(4);
+          source.getContext("2d").fillRect(0,0,45,40);
+          await clip.play();
+        }, extra);
+        assert.ok((await player("open")).ok);
+        assert.equal(await page.locator("main article:popover-open").count(), 1, extra);
+        assert.equal((await player("reselect")).count, 2);
+        assert.equal(await page.locator("main article:popover-open").count(), 0, extra);
+        assert.equal(await page.locator("main + * :popover-open, main + :popover-open").count(), 1, extra);
+        await player("stop");
+        await page.locator("main + *").evaluate(el => {
+          el.querySelector("video").srcObject?.getTracks().forEach(track => track.stop());
+          el.remove();
+        });
+      }
+      console.log("PASS automatic selection rejects playing sidebar and chat clips and large source-less hints while cycling keeps them");
+    });
+
+  await fixture("custom.example/native-placeholder", '<video width=900 height=500 controls></video>' +
+    '<main><video width=480 height=270 controls></video></main>', async ({page, player}) => {
+      await page.locator("main video").evaluate(el => { el.srcObject = document.createElement("canvas").captureStream(); });
+      assert.ok((await player("open")).ok);
+      assert.equal(await page.locator("main video:popover-open").count(), 1);
+      assert.equal((await player("reselect")).count, 2);
+      assert.equal(await page.locator("body > video:popover-open").count(), 1);
+      console.log("PASS a paused native stream outranks a larger source-less video with controls and both remain selectable");
+    });
+
+  await fixture("custom.example/embed-previews", '<video width=90 height=60 controls></video>', async ({page, player}) => {
+    for (const src of ["https://player.vimeo.com/video/123", "https://www.youtube.com/embed/B"]) {
+      await page.route(src, route => route.fulfill({contentType:"text/html",body:"<main>Video</main>"}));
+      await page.evaluate(src => {
+        const frame = document.createElement("iframe");
+        frame.width = 700;
+        frame.height = 400;
+        frame.src = src;
+        document.body.append(frame);
+      }, src);
+      await page.frameLocator("iframe").locator("main").waitFor();
+      for (const [width, height] of [[90, 60], [900, 500]]) {
+        await page.locator("video").evaluate((el, size) => Object.assign(el, size), {width, height});
+        assert.ok((await player("open")).ok);
+        assert.equal(await page.locator("iframe:popover-open").count(), 1);
+        assert.equal((await player("reselect")).count, 2);
+        assert.equal(await page.locator("video:popover-open").count(), 1);
+        await player("stop");
+      }
+      await page.locator("iframe").evaluate(el => el.remove());
+    }
+    console.log("PASS a supported embed outranks small and oversized source-less previews without preventing manual selection");
+  });
+
+  await fixture("www.youtube.com/watch?v=A", '<article id=movie_player data-video-id=A><video></video></article>' +
+    '<div class=chat></div><section class=playlist></section>', async ({page, player, evaluate}) => {
+      assert.ok((await player("open")).ok);
+      await page.evaluate(() => history.pushState({}, "", "/watch?v=B"));
+      await page.waitForTimeout(300);
+      await evaluate('globalThis.scans=0;const q=Document.prototype.querySelectorAll;' +
+        'Document.prototype.querySelectorAll=function(s){if(s==="*")scans++;return q.call(this,s)};0');
+      await page.locator(".chat").evaluate(el => {
+        el.innerHTML = '<article><video data-video-id=B width=120 height=68></video><button>Fullscreen</button></article>';
+        el.querySelector("video").dispatchEvent(new Event("loadedmetadata"));
+      });
+      await page.waitForTimeout(300);
+      assert.equal(await evaluate("scans"), 0);
+      assert.equal(await page.locator("#movie_player:popover-open").count(), 1);
+      await page.locator(".playlist").evaluate(el => { el.innerHTML = "<video data-video-id=B controls></video>"; });
+      await page.locator(".playlist video:popover-open").waitFor();
+      assert.equal(await page.locator(".chat :popover-open").count(), 0);
+      console.log("PASS pending watch navigation ignores an inferred chat player without a scan and accepts the playlist destination");
+    });
+
+  await fixture("custom.example/quality-switch", '<article data-video-id=A><video controls></video>' +
+    '<button style="position:absolute;bottom:0">Fullscreen</button></article>', async ({page, player}) => {
+      const replace = mode => page.locator("video").first().evaluate((el, mode) => {
+        const next = document.createElement("video");
+        next.controls = true;
+        next.srcObject = document.createElement("canvas").captureStream();
+        next.id = mode;
+        if (mode === "ad") next.className = "ad";
+        if (mode === "duplicates") el.before(next.cloneNode());
+        el.replaceWith(next);
+      }, mode);
+      await replace("before");
+      assert.ok((await player("open")).ok);
+      await replace("after");
+      await page.waitForFunction(() => document.querySelector("#after").style.getPropertyPriority("width") === "important");
+      assert.equal(await page.locator("article:popover-open").count(), 1);
+      for (const mode of ["ad", "duplicates"]) {
+        await replace(mode);
+        await page.locator("article:popover-open").waitFor({state:"detached"});
+        assert.equal(await page.locator("video:popover-open").count(), 0);
+        await player("stop");
+        if (mode === "ad") {
+          await replace("before");
+          assert.ok((await player("open")).ok);
+        }
+      }
+      console.log("PASS a stable native control stage survives a stream switch but rejects replacement ads and duplicate videos");
+    });
+}
+
 async function exercisePlayerSelection(fixture) {
   const video = '<video width=640 height=360></video>';
   for (const [route, primary] of [
@@ -1612,9 +2672,12 @@ async function exercisePlayerSelection(fixture) {
       await button.evaluate(el => el.setAttribute("aria-label", "Fullscreen chat preferences"));
       assert.equal((await player("open")).ok, false);
       await button.evaluate(el => { el.removeAttribute("aria-label"); el.innerHTML = "<span>Fullscreen</span>"; });
+      assert.ok((await player("open")).ok);
+      await player("stop");
+      await button.evaluate(el => { el.firstChild.setAttribute("aria-hidden", "true"); });
       assert.equal((await player("open")).ok, false);
     });
-  console.log("PASS PL-13 styled leaf fullscreen captions identify the player without accepting conflicts or icons");
+  console.log("PASS PL-13 styled fullscreen captions identify the player without accepting conflicts or icons");
 }
 
 async function exercisePlayerLayers(fixture) {
@@ -1842,12 +2905,21 @@ async function exercisePlayerTools(context, worker, extensionId) {
       await page.close();
     }
   }
+  await exercisePlatformNavigation(fixture);
   await exercisePlayerSelection(fixture);
+  await exerciseFeedNavigation(fixture);
+  await exerciseInlinePreview(fixture);
+  await exerciseSelectionSafety(fixture);
+  await exerciseVisibilityTransitions(fixture);
+  await exerciseDynamicVisibility(fixture);
+  await exerciseVisibilitySignals(fixture);
   await exercisePlayerLayers(fixture);
   await exercisePlayerZoom(fixture);
   await exerciseControlSurfaces(fixture);
   await exerciseAdaptiveLayout(fixture);
   await exerciseControlUpdates(fixture);
+  await exerciseShadowUpgrades(fixture);
+  await exerciseCustomCompatibility(fixture);
   await exerciseMenuVisibility(fixture);
   await exerciseHoverBar(fixture);
   await exerciseToolsStability(fixture);

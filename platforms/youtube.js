@@ -4,16 +4,22 @@
   platforms.youtube = {
     id: "youtube",
     hosts: ["www.youtube.com", "youtube.com", "m.youtube.com", "www.youtube-nocookie.com"],
-    route: /^\/(watch(?:\/|$)|live\/|embed\/|shorts\/|clip\/)/,
+    route: /^\/(watch(?:\/|$)|live\/|embed(?:\/|$)|shorts\/|clip\/)/,
     fullscreenButton: ".ytp-fullscreen-button, .fullscreen-icon",
     players: ["#movie_player", ".html5-video-player"],
+    preview: "#inline-preview-player",
     controlBars: ".ytp-chrome-bottom, .ytp-chrome-top, .ytp-chrome-controls, .ytp-progress-bar-container, .player-controls-content",
     identityContainer: "ytd-watch-flexy, ytd-watch-grid, ytd-reel-video-renderer, ytm-reel-video-renderer",
     navigationKey(url) {
-      return /^\/watch\/?$/.test(url.pathname) ? url.pathname + "?v=" + (url.searchParams.get("v") || "") : url.pathname;
+      if (/^\/watch\/?$/.test(url.pathname)) return url.pathname + "?v=" + (url.searchParams.get("v") || "");
+      if (/^\/embed(?:\/videoseries)?\/?$/.test(url.pathname)) {
+        return url.pathname + "?" + ["v", "list", "playlist"].map(name =>
+          name + "=" + encodeURIComponent(url.searchParams.get(name) || "")).join("&");
+      }
+      return url.pathname;
     },
     navigationId(url) {
-      return /^\/watch\/?$/.test(url.pathname) ? url.searchParams.get("v")
+      return /^\/(?:watch|embed(?:\/videoseries)?)\/?$/.test(url.pathname) ? url.searchParams.get("v")
         : url.pathname.match(/^\/(?:live|shorts|embed)\/([^/]+)/)?.[1];
     },
     matchFrame(url) {
@@ -26,13 +32,13 @@
       return location.pathname.startsWith("/shorts/") &&
         !!player.closest(':is(ytd-reel-video-renderer, ytm-reel-video-renderer)[is-active]:not([is-active="false"])');
     },
-    // Embedded, live and mobile layouts can omit the watch ID altogether.
+    // A rebuilt desktop player can appear before the new watch ID does.
     allowsIdlessPlayer(player) {
-      return (/^\/(?:live|embed)\//.test(location.pathname) ||
-        (location.hostname === "m.youtube.com" && /^\/watch\/?$/.test(location.pathname))) &&
+      return /^\/(?:live\/|embed(?:\/|$)|watch\/?$)/.test(player.ownerDocument.location.pathname) &&
         player.matches("#movie_player, .html5-video-player") && !player.closest("aside, ytd-reel-video-renderer, ytm-reel-video-renderer");
     },
-    contentId(player) {
+    contentId(player, media, domId) {
+      if (domId) return domId;
       const reel = player.closest("ytd-reel-video-renderer, ytm-reel-video-renderer");
       if (reel) return reel.getAttribute("video-id") || reel.getAttribute("data-video-id");
       if (player.id === "movie_player") {

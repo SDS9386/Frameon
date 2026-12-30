@@ -19,7 +19,8 @@
     },
     surfaces: [".pzp-pc__video", ".webplayer-internal-video"],
     contentIdFromURL: true,
-    contentId(player, media) {
+    contentId(player, media, domId) {
+      if (domId) return /^\d+$/.test(domId) ? "chzzk-vod-" + domId : domId;
       // CHZZK can rebuild its source at another resolution. Only use the VOD
       // route for the single primary content video, never an ad or a preview.
       const doc = media.ownerDocument;
