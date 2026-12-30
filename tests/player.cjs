@@ -1041,6 +1041,220 @@ async function exerciseMenuVisibility(fixture) {
     });
 }
 
+async function exerciseToolsStability(fixture) {
+  const movie = '<article id=movie class=video-js><video id=clip width=420 height=230></video></article>';
+  await fixture("custom.example/tools-stability", movie + '<input id=steal><aside>chat</aside>',
+    async ({page, player, evaluate, setZoom, tabActive}) => {
+      await page.mouse.move(20, 180);
+      assert.ok((await player("open")).ok);
+      await evaluate(`globalThis.host = document.querySelector("body>div[popover]");
+        globalThis.ui = chrome.dom.openOrClosedShadowRoot(host);
+        globalThis.control = action => ui.querySelector('[data-action="' + action + '"]');
+        globalThis.toolsOpen = () => !host.inert && host.matches(":popover-open") &&
+          !ui.getElementById("tools").hidden && control("more").getAttribute("aria-expanded") === "true";
+        globalThis.point = (action, edge) => {
+          const r = control(action).getBoundingClientRect();
+          // Older Chrome returns unzoomed DOMRects for a zoomed document root.
+          const scale = innerWidth / document.documentElement.getBoundingClientRect().width;
+          return [(edge ? r.left + 1 : r.x + r.width/2) * scale, (r.y + r.height/2) * scale];
+        };
+        globalThis.commands = [];
+        chrome.runtime.sendMessage = async m => {
+          commands.push(m.action);
+          return {ok:true,targets:[{kind:"self"},{kind:"window",tabId:12},{kind:"window",tabId:13}]};
+        };0`);
+      const more = async (edge = false) => {
+        await page.mouse.move(8, 4);
+        const [x, y] = await evaluate('point("more",' + edge + ')');
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + 1, y);
+        await page.mouse.up();
+        assert.equal(await evaluate("toolsOpen()"), true, "tools after moving with buttons=1");
+      };
+      const exit = async () => {
+        await page.mouse.move(8, 300);
+        assert.equal(await evaluate('host.inert && ui.getElementById("tools").hidden'), true);
+      };
+      const cdp = await page.context().newCDPSession(page);
+      for (const width of [170, 238, 312, 480, 1280]) {
+        await page.setViewportSize({width, height: 320});
+        await more(true);
+        const gap = await evaluate(`(() => {
+          const r = ui.querySelector('[role="group"]').getBoundingClientRect();
+          return [r.x + r.width / 2, r.bottom + 1];
+        })()`);
+        await page.mouse.move(...gap, {steps: 8});
+        assert.equal(await page.evaluate(([x, y]) => document.elementFromPoint(x,y) ===
+          document.querySelector("body>div[popover]"), gap), true);
+        await page.mouse.click(...gap);
+        assert.equal(await evaluate("toolsOpen() && commands.length === 0"), true);
+        for (const action of ["toggleBgBypass", "reselect", "swapCell"]) {
+          const [x,y] = await evaluate('point("' + action + '")');
+          assert.ok(x > 0 && x < width && y > 0 && y < 320, action + " at " + width);
+          await page.mouse.move(x, y, {steps: 8});
+          await page.mouse.click(x, y);
+          assert.equal(await evaluate("toolsOpen()"), true, action + " at " + width);
+          if (action === "reselect") assert.equal(await evaluate('ui.querySelector("[role=status]").hasAttribute("data-error")'), true);
+        }
+        assert.equal(await evaluate('control("toggleBgBypass").textContent'), "이 창 절전 켜기");
+        assert.equal(await evaluate('ui.querySelector("[role=status]").hasAttribute("data-error")'), false);
+        assert.equal(await evaluate('commands.pop() === "swapTargets" && !ui.getElementById("swap-picker").hidden'), true);
+        await player("toggleBgBypass");
+        await exit();
+      }
+      console.log("PASS U01 trusted 1px press movement, edge clicks, gaps and all tools work at 170–1280px");
+      await cdp.send("Emulation.setDeviceMetricsOverride", {width: 800, height: 400, deviceScaleFactor: 1.5, mobile: false});
+      await page.evaluate(() => { document.documentElement.style.zoom = "1.25"; });
+      await page.evaluate(() => {
+        window.presses = 0;
+        for (const target of [window, document]) for (const type of ["pointerdown", "mousedown"]) {
+          target.addEventListener(type, e => {
+            presses++;
+            document.querySelector("#steal").focus();
+            e.preventDefault();
+          }, true);
+        }
+      });
+      // The click must not depend on reconstructing a target from rounded coordinates.
+      await evaluate("ui.elementFromPoint = () => null; 0");
+      await more();
+      assert.ok(await page.evaluate(() => presses > 0));
+      await exit();
+      await page.evaluate(() => { document.documentElement.style.zoom = ""; });
+      await cdp.send("Emulation.clearDeviceMetricsOverride");
+      try {
+        await setZoom(1.25);
+        await more();
+        await exit();
+      } finally { await setZoom(1); }
+      console.log("PASS U01 150% DPI, CSS zoom, tab zoom and cancelled focus use the actual closed-root click target");
+      const other = await page.context().newPage();
+      try {
+        await cdp.send("Emulation.setFocusEmulationEnabled", {enabled:false});
+        await other.bringToFront();
+        // In Chrome 114 headless, hasFocus() can stay true on an inactive tab.
+        assert.equal(await tabActive(), false);
+        await more();
+        await exit();
+      } finally {
+        await other.close();
+        await page.bringToFront();
+        await cdp.detach();
+      }
+      await page.mouse.move(10, 4);
+      await evaluate('control("more").focus();0');
+      await page.keyboard.press("Enter");
+      assert.equal(await evaluate('toolsOpen() && ui.activeElement === control("more")'), true);
+      await page.keyboard.press("Space");
+      assert.equal(await evaluate('toolsOpen()'), false);
+      await evaluate('control("more").blur();0');
+      await exit();
+      await page.mouse.down();
+      await page.mouse.move(10, 4);
+      assert.equal(await evaluate("host.inert"), true);
+      await page.mouse.up();
+      console.log("PASS U01 inactive tab first click, keyboard activation and dragging over a closed panel");
+    });
+
+  await fixture("custom.example/linked-bars",
+    '<section style="display:flex;flex-direction:column">' + movie + '<div id=outer></div></section>',
+    async ({page, player}) => {
+      const outer = page.locator("#outer");
+      const bar = '<div class=vjs-control-bar><button aria-controls=clip onclick="this.dataset.hit=1">Play</button>' +
+        '<button class=chat-toggle>Chat</button><a href="#info" class=playlist-toggle>Queue</a></div>';
+      for (const [cls, content] of [["", bar], ["playlist-controls", bar.replace("vjs-control-bar", "plain")],
+        ["playlist-controls", bar.replace("aria-controls=clip", "aria-label=Play")]]) {
+        await outer.evaluate((el, cls) => { el.className = cls; el.replaceChildren(); }, cls);
+        await player("open");
+        await outer.evaluate((el, html) => { el.innerHTML = html; }, content);
+        await page.locator("section:popover-open").waitFor();
+        await outer.locator("button").first().click();
+        assert.equal(await outer.locator("button").first().getAttribute("data-hit"), "1");
+        await player("stop");
+      }
+      await outer.evaluate(el => { el.innerHTML = "<button>Play</button><button>Volume</button>"; });
+      await player("open");
+      assert.equal(await page.locator("article:popover-open").count(), 1, "unlinked playlist buttons");
+      await player("stop");
+      for (const excluded of ["<aside>chat</aside>", "<div role=log></div>", "<div role=feed></div>",
+        "<video></video>", "<div class=chat>comments</div>"]) {
+        await outer.evaluate((el, html) => { el.innerHTML = html; }, bar + excluded);
+        await player("open");
+        assert.equal(await page.locator("article:popover-open").count(), 1, excluded);
+        await player("stop");
+      }
+      console.log("PASS E01 linked playlist controls with chat actions remain clickable and exclude real feeds and videos");
+    });
+
+  await fixture("custom.example/shadow-cover", movie, async ({page, player, evaluate}) => {
+    await player("open");
+    await page.mouse.move(10, 15);
+    await evaluate(`globalThis.host = document.querySelector("body>div[popover]");
+      globalThis.button = chrome.dom.openOrClosedShadowRoot(host).querySelector("button");
+      globalThis.onTop = () => {
+        const r = button.getBoundingClientRect();
+        return document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === host;
+      };globalThis.opens=0; host.addEventListener("beforetoggle", e => { if(e.newState === "open") opens++; });0`);
+    assert.equal(await evaluate("onTop()"), true);
+    await page.evaluate(() => {
+      const root = document.querySelector("article").appendChild(document.createElement("section")).attachShadow({mode:"open"});
+      const el = root.appendChild(document.createElement("div"));
+      el.popover = "manual";
+      el.style.cssText = "position:fixed;inset:0;width:100vw;height:100vh;margin:0";
+      el.showPopover();
+    });
+    assert.equal(await evaluate("onTop()"), false);
+    await page.mouse.move(15, 18);
+    await page.mouse.move(25, 18);
+    assert.deepEqual(await evaluate("[onTop(), opens]"), [true, 1]);
+    console.log("PASS E04 a same-task shadow popover yields to the next hover exactly once");
+  });
+  await fixture("custom.example/scale-frame", movie.replace("</article>",
+    '<iframe style="position:absolute;left:0;top:0;border:0;width:800px;height:250px;transform-origin:0 0" ' +
+    'srcdoc="<body style=margin:0></body>"></iframe></article>'), async ({page, player}) => {
+    await player("open");
+    const frame = page.locator("iframe");
+    for (const [scale, top, y, visible] of [[0.5,0,40,true], [2,0,65,false], [1,-80,20,true]]) {
+      await page.mouse.move(100, 570);
+      await frame.evaluate((el, [scale, top]) => {
+        el.style.scale = scale;
+        el.style.top = top + "px";
+      }, [scale, top]);
+      await page.mouse.move(100, y);
+      assert.equal(await page.locator("body>div[popover]:popover-open").count(), Number(visible));
+    }
+    console.log("PASS E05 scaled and negatively offset child frame coordinates match the outer hover band");
+  });
+
+  await fixture("custom.example/style-cache", movie + '<aside style="content-visibility:auto!important">chat</aside>',
+    async ({player, evaluate}) => {
+      await evaluate(`globalThis.originalSet=Map.prototype.set;
+        Map.prototype.set=function(k,v){
+          if (typeof k==="string" && typeof v?.hadStyle === "boolean") globalThis.cache=this;
+          return originalSet.call(this,k,v);
+        };0`);
+      await player("open");
+      assert.deepEqual(await evaluate(`(async()=>{
+        Map.prototype.set=originalSet;
+        const aside=document.querySelector("aside"), copy=aside.cloneNode(true);
+        for(let i=0;i<300;i++){
+          aside.style.contentVisibility="var(--v-"+i+",auto)";
+          await Promise.resolve();
+        }
+        const host = document.createElement("section");
+        host.attachShadow({mode:"open"}).append(copy);
+        document.querySelector("article").append(host);
+        await Promise.resolve();
+        return [cache.size<=64,copy.style.contentVisibility,copy.style.getPropertyPriority("content-visibility"),
+          copy.getAttributeNames().some(name=>name.startsWith("data-broadcast-layout-"))];
+      })()`), [true, "auto", "important", false]);
+      await player("stop");
+      assert.equal(await evaluate("cache.size"), 0);
+      console.log("PASS E06 bounded suspension cache restores an evicted stamp inside a new shadow and clears on stop");
+    });
+}
+
 async function exerciseHoverBar(fixture) {
   const css = '<style>article{position:relative;width:480px;height:270px}video{display:block;width:100%;height:100%}' +
     '#surface{position:absolute;inset:0;width:100%;height:100%;padding:0;border:0}' +
@@ -1330,7 +1544,9 @@ async function exercisePlayerTools(context, worker, extensionId) {
         assert.ok(!result.exceptionDetails, result.exceptionDetails?.exception?.description);
         return result.result.value;
       };
-      await test({page, player, send, evaluate});
+      const setZoom = factor => worker.evaluate(({tabId, factor}) => chrome.tabs.setZoom(tabId, factor), {tabId, factor});
+      const tabActive = () => worker.evaluate(async tabId => (await chrome.tabs.get(tabId)).active, tabId);
+      await test({page, player, send, evaluate, setZoom, tabActive});
       assert.equal((await player("stop")).ok, true);
     } finally {
       await page.close();
@@ -1341,6 +1557,7 @@ async function exercisePlayerTools(context, worker, extensionId) {
   await exerciseControlUpdates(fixture);
   await exerciseMenuVisibility(fixture);
   await exerciseHoverBar(fixture);
+  await exerciseToolsStability(fixture);
   await exerciseControlInteraction(fixture);
   for (const [route, attr] of [
     ["www.youtube.com/watch?v=A", 'id="movie_player"'], ["chzzk.naver.com/live/a", 'class="pzp"'],

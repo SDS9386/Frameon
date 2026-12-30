@@ -2,6 +2,14 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const {chromium} = require(process.env.PLAYWRIGHT_PATH || "playwright");
 
+async function clickWithMovement(page, button) {
+  await button.hover();
+  const box = await button.boundingBox();
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 1, box.y + box.height / 2);
+  await page.mouse.up();
+}
+
 // Model failures between a permission grant and a completed registration.
 // The Chrome prompt itself requires a separate interactive smoke test.
 async function exercisePermissions() {
@@ -686,7 +694,7 @@ async function exerciseSites() {
       assert.equal(await toolbar.locator("details").count(), 0);
       assert.match(await toolbar.locator("#open-manage").textContent(), /사이트 관리 페이지 열기 \(0\)/);
       await fits(toolbar);
-      await Promise.all([toolbar.waitForEvent("close"), toolbar.locator("#open-manage").click()]);
+      await Promise.all([toolbar.waitForEvent("close"), clickWithMovement(toolbar, toolbar.locator("#open-manage"))]);
     };
     const checkManager = async manager => {
       await manager.locator("body.manage-page #add-site:enabled").waitFor();
@@ -2486,7 +2494,7 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
       async unregisterContentScripts({ids}) { for (const id of ids) scripts.delete(id); }
     }
   };
-  beforeStartup?.({chrome, tab, win, local});
+  beforeStartup?.({chrome, tab, win, local, events, origin});
   const notices = [];
   class BroadcastChannel {
     constructor(name) { this.name = name; }
@@ -2495,7 +2503,7 @@ async function withWorkerFixture(test, {popup = true, session = {}, connectNativ
   const api = vm.runInNewContext(read("layout.js") + "\n" + read("background.js") +
     "\n({manageSite, perform, registerSite, siteStatus, normalizeAddress, enqueue, onGrantMessage, popupStore," +
     "activeNative: () => borderlessActive, wait: () => pending," +
-    "active: () => [...activeTabsCache], connected: () => !!nativePort, draining: () => !!restoringHost," +
+    "active: () => activeTabsCache && [...activeTabsCache], connected: () => !!nativePort, draining: () => !!restoringHost," +
     "waitNative: () => nativePending, tokens: () => [...nativeTokens], nativeCount: () => borderlessCount})",
     {chrome, importScripts() {}, URL, URLSearchParams, btoa, crypto, BroadcastChannel,
       setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); }});
@@ -2848,6 +2856,98 @@ async function failedNativeRestore({chrome, api, tab, events, advance}) {
     assert.equal(disconnected, 1);
     console.log("PASS native " + scenario + " failure keeps the inactive port until the final restore event");
   }
+}
+
+async function exerciseInactiveTools(worker, page, tabId) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setFocusEmulationEnabled", {enabled: false});
+  const other = await worker.evaluate(async () => (await chrome.windows.create({url: "about:blank", focused: true})).id);
+  try {
+    await worker.evaluate(async id => chrome.windows.update((await chrome.tabs.get(id)).windowId, {focused: false}), tabId);
+    await page.waitForFunction(() => !document.hasFocus());
+    await page.mouse.move(20, 4);
+    const inspect = () => worker.evaluate(async tabId => {
+      const win = await chrome.windows.get((await chrome.tabs.get(tabId)).windowId);
+      const [{result}] = await chrome.scripting.executeScript({target: {tabId}, func: () => {
+        const host = document.querySelector("body > div[popover]:not(#movie_player)");
+        const root = chrome.dom.openOrClosedShadowRoot(host);
+        const button = root.querySelector('[data-action="more"]');
+        const rect = button.getBoundingClientRect();
+        return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2,
+          open: !host.inert && !root.getElementById("tools").hidden && button.getAttribute("aria-expanded") === "true"};
+      }});
+      return {...result, type: win.type, focused: win.focused};
+    }, tabId);
+    const {x, y, open, type, focused} = await inspect();
+    assert.deepEqual([type, focused, open], ["popup", false, false]);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 1, y);
+    await page.mouse.up();
+    assert.equal((await inspect()).open, true);
+    await page.mouse.move(30, 300);
+    console.log("PASS U01 the first click in an unfocused Chrome popup opens tools even with 1px press movement");
+  } finally {
+    await worker.evaluate(id => chrome.windows.remove(id), other);
+    await cdp.detach();
+  }
+}
+
+async function exercisePopupRecovery() {
+  for (const scenario of ["during", "retry", "other-mode", "empty"]) {
+    let snapshots = 0, reads = 0;
+    await withWorkerFixture(async ({api, tab, events, messages, chrome}) => {
+      if (scenario === "retry") assert.equal(api.active(), null);
+      if (scenario === "empty") {
+        const get = chrome.storage.local.get;
+        chrome.storage.local.get = keys => { reads++; return get(keys); };
+      }
+      if (scenario !== "during") events.update(tab.id, {status: "complete"});
+      await api.wait();
+      const live = scenario === "during" || scenario === "retry";
+      assert.deepEqual(Array.from(api.active()), live ? [7] : []);
+      assert.equal(messages.filter(m => m.method === "start").length, Number(live));
+      assert.equal(snapshots, scenario === "retry" ? 2 : scenario === "empty" ? 0 : 1);
+      assert.equal(reads, 0);
+    }, {popup: scenario !== "empty", beforeStartup({chrome, tab, events, origin, local}) {
+      if (scenario === "other-mode") local["window-tab-7"].incognito = true;
+      chrome.scripting.getRegisteredContentScripts = async () => [{id:"site-test", matches:[origin]}];
+      const send = chrome.tabs.sendMessage, getAll = chrome.windows.getAll;
+      chrome.tabs.sendMessage = async (id, msg) => ({...await send(id, msg), active: false});
+      chrome.windows.getAll = async options => {
+        snapshots++;
+        if (scenario === "retry" && snapshots === 1) throw Error("temporary failure");
+        if (scenario === "during" && snapshots === 1) events.update(tab.id, {status: "complete"});
+        return getAll(options);
+      };
+    }});
+  }
+  console.log("PASS E02 a cold completion queues behind the snapshot, retries a failed read and skips known empty and other-mode tabs");
+
+  for (const incognito of [false, true]) for (const moved of [false, true]) {
+    const key = incognito ? "layout-undo-private" : "layout-undo-regular";
+    const other = incognito ? "layout-undo-regular" : "layout-undo-private";
+    const session = {[other]: [{saved: {tabId: 7, popup: 2}}]};
+    await withWorkerFixture(async ({api, tab, win, events, grants, origin}) => {
+      grants.add(origin);
+      await api.registerSite(origin);
+      const before = {...win};
+      await api.perform("tile", tab.id, {left: -1920, top: 0, width: 1920, height: 1080});
+      assert.equal(session[key][0].saved.tabId, 7);
+      tab.id = 11;
+      await events.replace(11, 7);
+      assert.equal(session[key][0].saved.tabId, 11);
+      assert.equal(session[other][0].saved.tabId, 7);
+      if (moved) win.left++;
+      const expected = moved ? {...win} : before;
+      await api.perform("undoLayout", tab.id);
+      assert.deepEqual(win, expected);
+      assert.equal(session[key], undefined);
+    }, {session, beforeStartup({tab, win, local}) {
+      tab.incognito = win.incognito = local["window-tab-7"].incognito = incognito;
+    }});
+  }
+  console.log("PASS E03 replacement migrates matching layout undo in memory and session, respecting mode and manual movement");
 }
 
 async function exerciseStaleCompletions() {
@@ -3222,6 +3322,7 @@ async function exerciseV2Worker() {
   await exerciseRetiredAudio();
   await exerciseSwapTargets();
   await exerciseOrdinarySwap();
+  await exercisePopupRecovery();
   await exerciseStaleCompletions();
   const receive = (events, msg) => new Promise(resolve => events.receive(msg, {}, resolve));
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -3589,7 +3690,7 @@ async function exerciseV2Chrome() {
     assert.deepEqual(arranged.map(w => [w.width, w.height]), [[1040, 900], [560, 450], [560, 450]]);
     const swapButton = toolbar.locator("#swap-cell"), picker = toolbar.locator("#swap-picker");
     const pickTab = id => picker.locator('[data-tab-id="' + id + '"]').click();
-    await swapButton.click();
+    await clickWithMovement(toolbar, swapButton);
     await picker.waitFor();
     assert.equal(await picker.locator("button:enabled").count(), 2);
     assert.equal(await picker.locator('[aria-current="true"]:disabled').count(), 1);
@@ -3739,6 +3840,125 @@ async function exerciseV2Chrome() {
   }
 }
 
+async function exerciseManagerRecovery(manager) {
+  await manager.evaluate(async () => {
+    window.savedSend = chrome.runtime.sendMessage.bind(chrome.runtime);
+    window.savedRows = [...list.children];
+    list.children[14].querySelector(".edit").click();
+    chrome.runtime.sendMessage = async () => { throw Error("목록 조회 실패"); };
+    await refreshManagement();
+  });
+  await manager.keyboard.press("Escape");
+  assert.deepEqual(await manager.evaluate(() => [
+    editing, $("#status").textContent, $("#retry-load").hidden, $("#retry-load").disabled,
+    addInput.disabled, list.querySelectorAll(":enabled").length, savedRows.filter(el => el.isConnected).length
+  ]), [null, "목록 조회 실패", false, false, true, 0, 500]);
+  await manager.evaluate(async () => {
+    chrome.runtime.sendMessage = savedSend;
+    await refreshManagement();
+    delete window.savedSend;
+    delete window.savedRows;
+  });
+  assert.equal(await manager.locator("#site-list :disabled, #add-input:disabled").count(), 0);
+  console.log("PASS E07 Escape after a failed read keeps the replacement row disabled and preserves retry and 500 neighbors");
+
+  assert.deepEqual(await manager.evaluate(async () => {
+    const original = chrome.runtime.sendMessage, request = chrome.permissions.request;
+    const saved = site, rows = [...list.children];
+    const sites = saved.sites.map((entry, i) => i === 12 ? {...entry, enabled: !entry.enabled} : entry);
+    let release, signal, reads = 0, sync = false;
+    const started = new Promise(resolve => { signal = resolve; });
+    const waiting = new Promise(resolve => { release = resolve; });
+    try {
+      chrome.runtime.sendMessage = async () => {
+        if (++reads === 1) { signal(); await waiting; return saved; }
+        return {...saved, sites};
+      };
+      chrome.permissions.request = async () => { sync = true; return false; };
+      const pending = refreshManagement();
+      await started;
+      const cancelled = changeSite({action: "addSite", origin: "https://denied.test/*"});
+      const immediate = sync;
+      await cancelled;
+      release();
+      await pending;
+      return [reads, immediate, list.children[12].querySelector("input").checked === sites[12].enabled,
+        rows.filter(row => row.isConnected).length, $("#status").textContent];
+    } finally {
+      release();
+      chrome.runtime.sendMessage = original;
+      chrome.permissions.request = request;
+      showSite(saved, true);
+    }
+  }), [2, true, true, 500, "사이트 등록을 취소했습니다."]);
+  console.log("PASS E08 permission denial replays an invalidated management read once and keeps the synchronous gesture");
+
+  assert.deepEqual(await manager.evaluate(() => {
+    const saved = site, origin = site.sites[14].origin;
+    editRow(origin);
+    const input = list.querySelector('input[type="text"]');
+    input.value = "my-draft.test";
+    const missing = {...saved, sites: saved.sites.filter(entry => entry.origin !== origin)};
+    showSite(missing, true);
+    const warned = $("#status").textContent.includes("다른 곳에서 등록을 해제");
+    showSite(saved, true);
+    const cleared = $("#status").textContent;
+    showSite(missing, true);
+    $("#status").textContent = "다른 오류";
+    showSite(saved, true);
+    const result = [warned, cleared, $("#status").textContent, input.isConnected, input.value,
+      input.closest("li") === list.children[14]];
+    editRow(null);
+    return result;
+  }), [true, "", "다른 오류", true, "my-draft.test", true]);
+  console.log("PASS E09 re-registering the edited address clears only the deletion warning and preserves the draft");
+
+  assert.deepEqual(await manager.evaluate(async () => {
+    const randomUUID = crypto.randomUUID, request = chrome.permissions.request;
+    const session = chrome.storage.session, set = session.set, remove = session.remove;
+    const post = grantChannel.postMessage, results = [];
+    let requests = 0;
+    try {
+      chrome.permissions.request = async () => { requests++; return false; };
+      const fail = () => { throw Error("테스트 예외"); };
+      for (const stage of ["token", "storage", "channel"]) {
+        crypto.randomUUID = stage === "token" ? fail : randomUUID;
+        session.set = async () => {};
+        session.remove = stage === "storage" ? fail : async () => {};
+        grantChannel.postMessage = message => { if (stage === "channel" && message.type === "grantEnd") fail(); };
+        await changeSite({action: "addSite", origin: "https://test.invalid/*"});
+        results.push(!busy && !requesting && !addInput.disabled && !list.querySelector(":disabled"));
+      }
+      return [...results, requests];
+    } finally {
+      crypto.randomUUID = randomUUID;
+      session.set = set;
+      session.remove = remove;
+      grantChannel.postMessage = post;
+      chrome.permissions.request = request;
+    }
+  }), [true, true, true, 2]);
+  console.log("PASS H01 token setup, session cleanup and grant channel exceptions always release the site controls");
+
+  assert.deepEqual(await manager.evaluate(async () => {
+    const manifest = chrome.runtime.getManifest, send = chrome.runtime.sendMessage, versions = [];
+    try {
+      chrome.runtime.sendMessage = async () => ({installed: true, version: "1.2.3"});
+      for (const read of [undefined, () => ({}), () => { throw Error("no context"); }]) {
+        chrome.runtime.getManifest = read;
+        await checkHelper();
+        versions.push($("#helper-version").textContent);
+      }
+      return versions;
+    } finally {
+      chrome.runtime.getManifest = manifest;
+      chrome.runtime.sendMessage = send;
+      await checkHelper();
+    }
+  }), Array(3).fill("v1.2.3 / 확인 불가"));
+  console.log("PASS missing or unreadable manifest shows an unknown recommended version without changing the installed version");
+}
+
 async function exerciseV2Manager(context, worker, url) {
   await worker.evaluate(async () => {
     const saved = Array.from({length: 500}, (_, i) => "https://s" + String(i).padStart(3, "0") + ".test/*");
@@ -3833,6 +4053,7 @@ async function exerciseV2Manager(context, worker, url) {
     await Promise.all([refreshManagement(), refreshManagement(), refreshManagement()]);
     return [reads, peak];
   }), [1, 1]);
+  await exerciseManagerRecovery(manager);
   await manager.evaluate(async () => {
     chrome.runtime.sendMessage = async () => { throw Error("Could not establish connection. Receiving end does not exist."); };
     await refreshManagement();
@@ -3922,6 +4143,7 @@ async function run() {
       return [origin, solo.id];
     }, ids);
     const testIndices = [0, 4];
+    await exerciseInactiveTools(worker, pages[4], ids[4]);
     const times = await Promise.all(testIndices.map(i => pages[i].evaluate(() => performance.timeOrigin)));
     await manager.locator("extensions-item").filter({hasText: "프레임온"}).locator("#dev-reload-button").click();
     for (const [index, time] of times.entries()) {

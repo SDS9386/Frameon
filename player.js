@@ -203,11 +203,18 @@
     '[role=complementary],[role=feed],[role=log],[role=list],[role=listitem],ytd-watch-grid,ytd-watch-flexy,' +
     'ytd-reel-video-renderer,ytm-reel-video-renderer';
   const unrelated = /(?:^|[\s_-])(?:chat|chatroom|sidebar|comments?|recommend(?:ed|ations?)?|playlist|feed|cards?|ads?|advert(?:ising)?)(?:$|[\s_-])/i;
-  function unrelatedName(node) {
-    return unrelated.test(node.id + " " + (node.getAttribute("class") || ""));
+  // A chat toggle is an action. A wrapper such as playlist-controls needs
+  // adapter or media evidence in its own branch before it can be promoted.
+  const directControl = 'button,a[href],input,select,[role=button],[role=slider],[role=link]';
+  const namedControls = /(?:^|[\s_-])(?:playlist|chat|comments?|feed|cards?)[_-](?:controls?|control[_-]?bar|toolbar)(?:$|[\s_-])/i;
+  function controlName(node) {
+    return node.id + " " + (node.getAttribute("class") || "");
   }
-  function offTopic(node) {
-    return node.matches(boundary) || unrelatedName(node);
+  function controlBranch(node) {
+    if (node.matches(boundary)) return "blocked";
+    const name = controlName(node);
+    if (!unrelated.test(name) || node.matches(directControl)) return "normal";
+    return namedControls.test(name) ? "ambiguous" : "blocked";
   }
   function childrenOf(node) {
     if (node.localName === "slot") {
@@ -236,19 +243,24 @@
     let truncated = false, blocked = false;
     let stage = player, outside = !player || player === media, depth = 0, budget = 240;
     for (let branch = media, container; (container = parent(branch)); branch = container) {
-      if (outside && (++depth > (player && player !== media ? 2 : 6) || offTopic(container))) break;
+      if (outside && ++depth > (player && player !== media ? 2 : 6)) break;
+      const outerBranch = outside && controlBranch(container);
+      if (outerBranch === "blocked") break;
       const bars = [], kinds = new Set();
-      let specificBar = false, linked = false, local = false, allowance;
+      let specificBar = false, linked = false, local = false, allowance, evidence = 0;
       function inspect(el, level) {
         budget--;
         allowance--;
         if (el === panel || el.localName === "script" || el.localName === "style") return false;
+        const branch = controlBranch(el);
         if (el.localName === "video" || el.localName === "iframe" ||
-            (offTopic(el) && el.localName !== "footer")) {
+            (branch === "blocked" && el.localName !== "footer")) {
           blocked = true;
           return false;
         }
         const specific = el.matches(platform.controlBars);
+        const ambiguous = branch === "ambiguous";
+        const before = evidence;
         const bar = specific || el.matches(controlBars);
         const action = el.matches(controlsSelector) || el.matches(platform.fullscreenButton);
         if (action || bar || level <= 1) watched.add(el);
@@ -260,13 +272,15 @@
         const controlsMedia = media.id && el.getAttribute("aria-controls")?.split(/\s+/).includes(media.id);
         if (kind) kinds.add(kind);
         if (controlsMedia) linked = true;
+        if (specific || controlsMedia) evidence++;
         let found = !!(kind || controlsMedia);
-        if (!action) {
+        if (!action || ambiguous) {
           for (const child of childrenOf(el)) {
             if (allowance <= 0 || level >= 8) { truncated = true; break; }
             if (inspect(child, level + 1)) found = true;
           }
         }
+        if (ambiguous && evidence === before) blocked = true;
         if (el.localName === "footer" && !bar && !local && !linked) blocked = true;
         if (bar && found) local = true;
         if (specific) specificBar = true;
@@ -301,7 +315,7 @@
       // After finding an inner overlay, only an adapter-specific or explicitly
       // linked outer bar can justify expanding beyond the identified player.
       if (bars.length && (!outside || specificBar || linked ||
-          (!truncated && !layers.size && (pair || kinds.has("screen") || local || clickLayer)))) {
+          (outerBranch === "normal" && !truncated && !layers.size && (pair || kinds.has("screen") || local || clickLayer)))) {
         // A slot is a projection point, not a box. Slotted media can have
         // controls in a second slot, or inside an adjacent custom element.
         if (outside) stage = container.localName === "slot" ? container.getRootNode().host : container;
@@ -931,7 +945,10 @@
   // referencing a shared value record, never an element or the site's cssText.
   const bgStamp = stamp + "-bg";
   const bgStyles = new Map();
+  // Only intern common values. A clone can outlive its original and this
+  // bounded cache, so its stamp also carries the complete declaration.
   const bgValues = new Map();
+  const maxBackgroundValues = 64;
   const bgParents = new Map();
   const openPortals = new Set();
   const portalOwners = new Set();
@@ -981,7 +998,10 @@
     const priority = el.style.getPropertyPriority(bgProperty);
     const raw = el.getAttribute("style");
     const key = JSON.stringify([value, priority, raw !== null]);
-    if (!bgValues.has(key)) bgValues.set(key, {value, priority, hadStyle: raw !== null});
+    if (!bgValues.has(key)) {
+      if (bgValues.size >= maxBackgroundValues) bgValues.delete(bgValues.keys().next().value);
+      bgValues.set(key, {value, priority, hadStyle: raw !== null});
+    }
     bgStyles.set(el, bgValues.get(key));
     el.setAttribute(bgStamp, key);
     // Preserve the original spelling/order when there are no site edits.
@@ -1003,7 +1023,19 @@
     bgStyles.delete(el);
   }
   function cleanBackgroundCopy(el) {
-    if (!bgStyles.has(el)) revealBackground(el, bgValues.get(el.getAttribute(bgStamp)));
+    if (bgStyles.has(el)) return;
+    const key = el.getAttribute(bgStamp);
+    let saved = bgValues.get(key);
+    if (!saved) {
+      let fields;
+      try { fields = JSON.parse(key); } catch { return; }
+      if (!Array.isArray(fields) || fields.length !== 3) return;
+      const [value, priority, hadStyle] = fields;
+      if (typeof value !== "string" || (value && !CSS.supports(bgProperty, value)) ||
+          (priority !== "" && priority !== "important") || typeof hadStyle !== "boolean") return;
+      saved = {value, priority, hadStyle};
+    }
+    revealBackground(el, saved);
   }
   function updateSibling(el) {
     const pathNode = bgParents.get(el.parentNode);
@@ -1060,7 +1092,12 @@
     if (menuStage && (hasAttributes || menuIntent || linkedMenus.has(el))) inspectMenu(el);
     if (el.localName === "dialog") dialogObserver.observe(el, {attributes: true, attributeFilter: ["open"]});
     else if (!hasAttributes || !el.hasAttribute("popover")) return;
-    if (!promoted.has(el) && el.matches("dialog[open], :popover-open")) openPortals.add(el);
+    if (!promoted.has(el) && el.matches("dialog[open], :popover-open")) {
+      // A new shadow can open its popover before observeRoot sees beforetoggle.
+      if (!openPortals.has(el) && el.ownerDocument === document && el.matches(":popover-open") &&
+          panel?.matches(":popover-open")) panelCovered = true;
+      openPortals.add(el);
+    }
   }
   // Keep site dialogs and site popovers in their native lifecycle. Only a
   // separately rendered, player-owned menu may borrow our own top-layer slot.
@@ -1587,8 +1624,7 @@
     queueMicrotask(() => { if (session === sessionId) hideWhenIdle(); });
   }
   const hintMenu = menuRole + ',dialog,[aria-modal=true],[role=alertdialog],[role^=menuitem],[role=option]';
-  const hintControl = 'button,a[href],input,select,textarea,summary,[contenteditable=true],' +
-    '[role=button],[role=slider],[role=link]';
+  const hintControl = directControl + ',textarea,summary,[contenteditable=true]';
   function hoverPath(event) {
     const path = event.composedPath();
     let hit = path[0];
@@ -1636,15 +1672,20 @@
       const frame = win.frameElement;
       if (!frame) return;
       // Promoted enclosing frames are fixed, borderless and fill the viewport.
-      if (!promoted.has(frame)) top += frame.getBoundingClientRect().top + frame.clientTop;
+      if (!promoted.has(frame)) {
+        const rect = frame.getBoundingClientRect(), height = frame.offsetHeight;
+        top = rect.top + (top + frame.clientTop) * (height ? rect.height / height : 1);
+      }
     }
     const band = Math.min(48, Math.max(24, window.innerHeight / 4));
     // On entry Chrome dispatches pointerenter once per ancestor. Only the
     // actual hit may activate the bar, never a toolbar surrounding a button.
     if (event.type === "pointerenter" && (top > band || !event.target.matches ||
         view.document.elementFromPoint(event.clientX, event.clientY) !== event.target)) return;
-    let inside = !event.buttons && top >= 0 &&
-      (top <= band || (!panel.inert && (event.target === panel || top <= panel.getBoundingClientRect().bottom + 2)));
+    // A small movement during a press must not turn the following blur into
+    // a pointer exit. A drag over the page still cannot open a closed panel.
+    let inside = (!panel.inert && event.target === panel) || (!event.buttons && top >= 0 &&
+      (top <= band || (!panel.inert && top <= panel.getBoundingClientRect().bottom + 2)));
     if (inside && event.target !== panel) {
       const path = hoverPath(event);
       if (!path) return;
@@ -1684,10 +1725,12 @@
         button > span { pointer-events:none; }
         button[data-active="true"], button[aria-expanded=true] {
           color:#ffbea8; background:#593a36; box-shadow:inset 0 0 0 1px #ff9474; }
-        #tools { margin-top:2px; }
+        /* Keep the row gap inside the hit area without intercepting clicks outside the controls. */
+        div { pointer-events:auto; }
+        #tools { border-top:2px solid transparent; background-clip:padding-box; }
         #swap-picker:not([hidden]) { display:block; }
         #swap-picker { contain:inline-size; box-sizing:border-box; max-height:clamp(42px,100vh - 84px,320px);
-          overflow:auto; overscroll-behavior:contain; pointer-events:auto; direction:ltr;
+          overflow:auto; overscroll-behavior:contain; direction:ltr;
           margin-top:2px; padding:6px; font-size:clamp(11px,3vw,12px); border-radius:12px; }
         #swap-picker section { display:grid; gap:4px; grid-template-columns:repeat(var(--cols),minmax(0,1fr)); }
         @media (min-width:190px) {
@@ -1786,6 +1829,7 @@
       bypassButton = button(tools, "toggleBgBypass", "이 창 절전 끄기");
       panelRoot.append(styles, bar, tools, swapPicker, label);
       panelRoot.addEventListener("focusout", onPanelFocusOut);
+      panelRoot.addEventListener("click", handlePanelClick, true);
     }
     if (!panel.isConnected) document.body?.append(panel);
   }
@@ -1827,7 +1871,7 @@
     if (scope.truncated && !scope.blocked && old.stage !== scope.stage &&
         withinPlayer(scope.stage, old.stage) && isVisible(old.stage) &&
         [...old.layers].every(([node, {branch, bars}]) => parent(branch) === node &&
-          bars.every(bar => bar.isConnected && parent(bar) === node && !offTopic(bar)))) return false;
+          bars.every(bar => bar.isConnected && parent(bar) === node && controlBranch(bar) !== "blocked"))) return false;
     best.scope = scope;
     best.stage = scope.stage;
     watchControls(scope);
@@ -2103,8 +2147,10 @@
       // The player and a suspended chat may share an outer wrapper. These
       // branches are excluded from the control walk even inside that wrapper.
       if (p.localName === "aside" || p.localName === "nav" || p.localName === "main") return false;
-      if (bgStyles.has(p) && p.localName !== "footer" &&
-          (p.getAttribute("role") === "log" || unrelatedName(p))) return false;
+      if (bgStyles.has(p) && p.localName !== "footer") {
+        const name = controlName(p);
+        if (p.getAttribute("role") === "log" || (unrelated.test(name) && !namedControls.test(name))) return false;
+      }
     }
     return false;
   }
@@ -2455,6 +2501,7 @@
     originals.clear();
     showHint(false);
     panelRoot?.removeEventListener("focusout", onPanelFocusOut);
+    panelRoot?.removeEventListener("click", handlePanelClick, true);
     panel?.remove();
     panel = panelRoot = tileButton = fullscreenButton = label = null;
     moreButton = bypassButton = tools = null;
@@ -2539,23 +2586,26 @@
       }).catch(() => {});
     }
   }, {signal: lifetime.signal});
-  function handlePopupClick(event) {
-    if (!active || !event.isTrusted || event.button !== 0 || document.fullscreenElement ||
-        event.target?.ownerDocument?.fullscreenElement) return;
-    // The existing capture listener sees the closed shadow host, not the button.
-    if (event.target === panel && !panel.inert) {
-      const control = event.detail ? panelRoot.elementFromPoint(event.clientX, event.clientY) : panelRoot.activeElement;
-      if (control?.dataset.action) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (event.detail > 0) control.blur();
-        const {action, tabId, slot} = control.dataset;
-        if (action === "swapTarget") {
-          windowAction("swapCell", false, tabId !== undefined ? {targetTabId: Number(tabId)} : {targetSlot: Number(slot)});
-        } else windowAction(action);
-      }
-      return;
+  // Inside the closed root the trusted target is available even when focus
+  // was cancelled by the page or zoom rounded the mouse coordinates.
+  function handlePanelClick(event) {
+    if (!active || !event.isTrusted || event.button !== 0 || panel.inert || document.fullscreenElement) return;
+    event.stopImmediatePropagation();
+    const control = event.target.closest("button[data-action]");
+    if (!control || control.disabled) return;
+    event.preventDefault();
+    if (event.detail > 0) {
+      pointerInside = true;
+      control.blur();
     }
+    const {action, tabId, slot} = control.dataset;
+    if (action === "swapTarget") {
+      windowAction("swapCell", false, tabId !== undefined ? {targetTabId: Number(tabId)} : {targetSlot: Number(slot)});
+    } else windowAction(action);
+  }
+  function handlePopupClick(event) {
+    if (!active || !event.isTrusted || event.button !== 0 || event.target === panel || document.fullscreenElement ||
+        event.target?.ownerDocument?.fullscreenElement) return;
     const target = discovery?.best?.stage;
     if (!target) return;
     const path = event.composedPath();

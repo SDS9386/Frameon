@@ -16,6 +16,9 @@ const managing = () => mode === "management";
 let shortcut;
 let refreshVersion = 0;
 let refreshAfterChange = false;
+let managementFailed = false;
+let deletedDraft = false;
+const deletedDraftMessage = "다른 곳에서 등록을 해제했습니다. 입력한 주소를 복사하거나 편집을 취소하세요.";
 let targetGone = false;
 let tileActive = false;
 let tileOpenCount = 0;
@@ -114,15 +117,18 @@ function updateLayoutButtons() {
 function setBusy(value) {
   busy = value;
   if (value && swapPicker.hidden === false) closeSwapPicker();
-  if (managing() && value) refreshVersion++;
+  if (managing() && value) {
+    if (refreshFlight) refreshAfterChange = true;
+    refreshVersion++;
+  }
   $("#open-manage").disabled = value;
-  $("#add-site").disabled = addInput.disabled = value;
+  $("#add-site").disabled = addInput.disabled = value || managementFailed;
   toggle.disabled = value;
   updateLayoutButtons();
   $("#fit-aspect").disabled = $("#fullscreen").disabled = value;
   siteButton.disabled = value || !site?.origin;
   $("#confirm").disabled = $("#cancel").disabled = value;
-  for (const control of list.querySelectorAll("button, input")) control.disabled = value;
+  for (const control of list.querySelectorAll("button, input")) control.disabled = value || managementFailed;
 }
 
 function showSite(result, refresh = false) {
@@ -162,7 +168,7 @@ function needsGrant(origin) {
 }
 
 function saveAddress(input, oldOrigin) {
-  if (busy || !site) return;
+  if (busy || managementFailed || !site) return;
   try {
     const origin = normalizeAddress(input.value);
     if (origin === oldOrigin) throw new Error("변경된 내용이 없습니다.");
@@ -210,7 +216,11 @@ function renderList(refresh = false) {
   if (draft && draft.parentNode !== rows) {
     // Keep the address available for copying if another tab deleted the site.
     rows.prepend(draft);
-    status.textContent = "다른 곳에서 등록을 해제했습니다. 입력한 주소를 복사하거나 편집을 취소하세요.";
+    deletedDraft = true;
+    status.textContent = deletedDraftMessage;
+  } else if (deletedDraft) {
+    deletedDraft = false;
+    if (status.textContent === deletedDraftMessage) status.textContent = "";
   }
   list.replaceChildren(rows);
   if (focused) focused.focus({preventScroll: true});
@@ -260,10 +270,11 @@ function siteRow({origin, display, enabled, optimized}) {
 }
 
 function editRow(origin) {
-  if (busy) return;
+  if (busy || (managementFailed && origin)) return;
   const previous = editing;
   editing = origin;
-  status.textContent = "";
+  deletedDraft = false;
+  if (!managementFailed) status.textContent = "";
   let target;
   for (const key of new Set([previous, origin])) {
     if (!key) continue;
@@ -272,6 +283,7 @@ function editRow(origin) {
     if (!row) continue;
     if (!data) { row.remove(); continue; }
     const next = siteRow(data);
+    if (managementFailed) for (const control of next.querySelectorAll("button, input")) control.disabled = true;
     row.replaceWith(next);
     target = next.querySelector(origin ? "input" : ".edit");
   }
@@ -323,7 +335,7 @@ function restoreListFocus(origin, index) {
 }
 
 async function changeSite(msg, open = false, source) {
-  if (busy) return;
+  if (busy || managementFailed) return;
   const focusIndex = source && document.activeElement === source ? site.sites.findIndex(s => s.origin === msg.origin) : -1;
   // Disabling a focused field while Chrome asks for access can blur it.
   let retryInput = managing() && (msg.action === "addSite" ? addInput :
@@ -332,14 +344,14 @@ async function changeSite(msg, open = false, source) {
   status.textContent = "";
   const origin = msg.newOrigin || msg.origin;
   const requestAccess = msg.action !== "removeSite" && msg.enabled !== false;
-  const grant = grantChannel && requestAccess ? {origin, token: crypto.randomUUID(), startedAt: Date.now(), expiresAt: Date.now() + 120000,
-    oldOrigin: msg.oldOrigin, newOrigin: msg.newOrigin} : null;
-  let intent;
+  let grant, intent;
   let approved = false;
   let focusEdited = false;
   try {
     // Keep the request in the click/Enter handler's synchronous call stack.
-    if (grant) {
+    if (grantChannel && requestAccess) {
+      grant = {origin, token: crypto.randomUUID(), startedAt: Date.now(), expiresAt: Date.now() + 120000,
+        oldOrigin: msg.oldOrigin, newOrigin: msg.newOrigin};
       requesting = grant;
       msg = {...msg, grantToken: grant.token, grantStartedAt: grant.startedAt};
       // Start persisting synchronously. Waiting here would lose the user gesture.
@@ -381,12 +393,20 @@ async function changeSite(msg, open = false, source) {
     status.textContent = describeError(error);
   } finally {
     requesting = null;
-    if (grant) {
-      await intent;
-      chrome.storage.session?.remove("frameon-grant-" + grant.token).catch(() => {});
-      grantChannel.postMessage({...grant, type: "grantEnd", approved});
+    try {
+      if (grant) {
+        try {
+          await intent;
+          chrome.storage.session?.remove("frameon-grant-" + grant.token).catch(() => {});
+        } finally {
+          grantChannel.postMessage({...grant, type: "grantEnd", approved});
+        }
+      }
+    } catch {
+      // Cleanup is best effort if the extension context was invalidated.
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
     if (targetGone) window.close();
     if (retryInput?.isConnected && document.activeElement === document.body && document.hasFocus()) {
       retryInput.focus();
@@ -608,13 +628,15 @@ async function readManagement() {
     const result = await readSiteStatus({fromManage: true});
     if (version !== refreshVersion) return;
     if (!result.ok) throw new Error(result.message);
-    if (!retry.hidden) status.textContent = "";
+    if (managementFailed) status.textContent = "";
+    managementFailed = false;
     retry.hidden = true;
     showSite(result, true);
     // Only the initial load and error recovery need to enable the whole list.
     if (addInput.disabled) setBusy(false);
   } catch (error) {
     if (version === refreshVersion) {
+      managementFailed = true;
       status.textContent = describeError(error);
       retry.hidden = retry.disabled = false;
       $("#add-site").disabled = addInput.disabled = true;
@@ -632,9 +654,10 @@ async function checkHelper() {
   $("#extension-id").textContent = "확장 ID: " + chrome.runtime.id;
   try {
     const result = await chrome.runtime.sendMessage({action: "helperStatus"});
-    const version = chrome.runtime.getManifest?.().version || "2.0.0";
+    let version;
+    try { version = chrome.runtime.getManifest?.()?.version; } catch {}
     const installed = result.version ? "v" + result.version : "확인 불가";
-    $("#helper-version").textContent = installed + " / v" + version +
+    $("#helper-version").textContent = installed + " / " + (version ? "v" + version : "확인 불가") +
       (result.outdated ? " · 새 배포본에서 도우미를 다시 설치하세요." : "");
     $("#helper-session").textContent = result.pendingRestore ? "복원 대기 " + result.pendingRestore + "개" :
       result.active ? "프레임리스 적용 중 · " + result.count + "개" : "분할 해제";

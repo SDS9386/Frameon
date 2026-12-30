@@ -22,13 +22,14 @@ const popupStore = {
     for (const [win, entry] of popupWindows) if (entry.tabId === id) popupWindows.delete(win);
   },
   async reconcile(records) {
-    activeTabsCache = new Set();
     const saved = Object.entries(records).filter(([name, item]) =>
       Number.isInteger(item?.tabId) && name === key(item.tabId)).map(([, item]) => item);
-    if (!saved.length) return;
-    const windows = await chrome.windows?.getAll?.({windowTypes: ["popup"], populate: true});
+    // Until the snapshot arrives, a completion must queue behind us. A
+    // confirmed empty set, on the other hand, can skip ordinary tabs.
+    const windows = saved.length ? await chrome.windows?.getAll?.({windowTypes: ["popup"], populate: true}) : [];
     if (!windows) return;
     const live = new Map(windows.map(w => [w.id, w]));
+    activeTabsCache = new Set();
     await Promise.allSettled(saved.map(async item => {
       const win = live.get(item.popup);
       const tab = win?.tabs?.find(t => t.id === item.tabId);
@@ -61,6 +62,7 @@ let pending = Promise.resolve();
 // Only hints for the synchronous shortcut path. The queue checks Chrome's state again.
 let registeredCache = null;
 let activeTabsCache = null;
+let retryReconcile = false;
 const pendingPrompts = new Map();
 function rememberPrompt(tab, origin) {
   for (const [id, item] of pendingPrompts) if (item.expiresAt <= Date.now()) pendingPrompts.delete(id);
@@ -75,9 +77,20 @@ function forgetPrompt(prompt) {
 let promptWindowId = null;
 
 function enqueue(task) {
-  const result = pending.then(() => task());
+  const result = pending.then(async () => {
+    if (retryReconcile) await reconcilePopups();
+    return task();
+  });
   pending = result.catch(() => {});
   return result;
+}
+async function reconcilePopups(records) {
+  try {
+    await popupStore.reconcile(records ?? await windowRecords.get(null));
+  } catch {
+    // A transient windows.getAll failure leaves the cache unknown.
+  }
+  retryReconcile = activeTabsCache === null;
 }
 async function record(id) {
   return (await windowRecords.get(key(id)))[key(id)];
@@ -1644,6 +1657,12 @@ async function replaceTab(id, oldId, prompt) {
   // Write the successor first so an interrupted migration retains a return path.
   await popupStore.save(saved, win.state === "fullscreen");
   await forgetRecord(oldId);
+  const undo = layoutUndo.get(win.incognito);
+  const replaced = undo?.filter(change => change.saved?.tabId === oldId && change.saved.popup === win.id);
+  if (replaced?.length) {
+    for (const change of replaced) change.saved.tabId = id;
+    await rememberLayout(win.incognito, undo);
+  }
   try {
     const ready = await inject(id, siteOrigin(tab.url));
     if (!ready.active) await startPlayer(saved, ready.customOrigin);
@@ -1700,7 +1719,8 @@ chrome.tabs.onUpdated.addListener((id, {status}) => {
     if (!saved) return;
     // A newer navigation owns its own completion, even if it starts during injection.
     const current = await chrome.tabs.get(id).catch(() => null);
-    if (!current || current.windowId !== saved.popup || current.status === "loading") return;
+    if (!current || current.windowId !== saved.popup || current.status === "loading" ||
+        (saved.incognito != null && saved.incognito !== current.incognito)) return;
     try {
       const ready = await inject(id);
       if (ready.active) return;
@@ -2346,7 +2366,7 @@ enqueue(async () => {
     const undo = session?.[modeKey("layout-undo", incognito)];
     if (Array.isArray(undo)) layoutUndo.set(incognito, undo);
   }
-  await popupStore.reconcile(local);
+  await reconcilePopups(local);
 });
 
 chrome.runtime.onInstalled.addListener(() => enqueue(async () => {
@@ -2368,6 +2388,7 @@ chrome.runtime.onStartup.addListener(() => enqueue(async () => {
   const keys = Object.keys(await windowRecords.get(null)).filter(name => name.startsWith("window-tab-"));
   if (keys.length) await windowRecords.remove(keys);
   activeTabsCache = new Set();
+  retryReconcile = false;
   popupWindows.clear();
   await syncGrantedSites();
 }));
