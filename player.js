@@ -48,6 +48,9 @@
   const playerAttributes = new MutationObserver(onChanges);
   const sheetObserver = new MutationObserver(() => onSheetChange());
   const sheetSelector = 'style,link[rel~="stylesheet" i]';
+  function isSheet(el) {
+    return el.localName === "style" || (el.localName === "link" && el.matches(sheetSelector));
+  }
   function onSheetChange(remeasure = true) {
     if (!active) return;
     if (discovery?.best) {
@@ -57,7 +60,7 @@
     } else if (discovery?.hiddenVisibility?.size) discoverSoon();
   }
   function onSheetLoad(event) {
-    if (!event.target?.matches?.(sheetSelector)) return;
+    if (!isSheet(event.target)) return;
     observeSheet(event.target);
     onSheetChange();
   }
@@ -179,6 +182,10 @@
     return style?.visibility === "visible" && style.contentVisibility !== "hidden" &&
       (style.display === "contents" || el.checkVisibility?.() !== false);
   }
+  function visiblePath(media, player, stage, enclosing) {
+    return isVisible(media) && (player === media || isVisible(player)) &&
+      (stage === player || stage === media || isVisible(stage)) && enclosing.every(isVisible);
+  }
   function isOpaque(media) {
     for (let el = media; el; el = composedParent(el)) {
       if (el.nodeType === Node.ELEMENT_NODE && el.ownerDocument.defaultView?.getComputedStyle(el).opacity === "0") return false;
@@ -196,8 +203,11 @@
     '[role=complementary],[role=feed],[role=log],[role=list],[role=listitem],ytd-watch-grid,ytd-watch-flexy,' +
     'ytd-reel-video-renderer,ytm-reel-video-renderer';
   const unrelated = /(?:^|[\s_-])(?:chat|chatroom|sidebar|comments?|recommend(?:ed|ations?)?|playlist|feed|cards?|ads?|advert(?:ising)?)(?:$|[\s_-])/i;
+  function unrelatedName(node) {
+    return unrelated.test(node.id + " " + (node.getAttribute("class") || ""));
+  }
   function offTopic(node) {
-    return node.matches(boundary) || unrelated.test(node.id + " " + (node.getAttribute("class") || ""));
+    return node.matches(boundary) || unrelatedName(node);
   }
   function childrenOf(node) {
     if (node.localName === "slot") {
@@ -347,7 +357,7 @@
         if (el === panel) continue;
         if (active) {
           registerPortal(el);
-          if (el.matches(sheetSelector)) observeSheet(el);
+          if (isSheet(el)) observeSheet(el);
         }
         if (el.shadowRoot) visit(el.shadowRoot, enclosing);
         if (el.localName === "iframe") {
@@ -369,7 +379,7 @@
       const stage = scope?.stage ?? player;
       const rect = media.getBoundingClientRect();
       const hiddenFrames = enclosing.filter(isCollapsed);
-      const visible = isVisible(media) && isVisible(player) && (stage === player || isVisible(stage)) && enclosing.every(isVisible);
+      const visible = visiblePath(media, player, stage, enclosing);
       if (rect.width && rect.height && !hiddenFrames.length && visible) {
         const activeReel = !!platform.isActiveReel?.(player);
         candidates.push({media, player, stage, scope, enclosing, activeReel, priority, opaque: isOpaque(media), area: rect.width * rect.height});
@@ -1044,11 +1054,13 @@
     if (event.type === "beforetoggle") queueMicrotask(() => updatePortal(el));
     else updatePortal(el);
   }
-  function registerPortal(el) {
-    if (menuStage && el !== panel) inspectMenu(el);
+  function registerPortal(el, hasAttributes = el.hasAttributes()) {
+    if (el === panel) return;
+    // A role-less popup can follow a trusted click, even without attributes.
+    if (menuStage && (hasAttributes || menuIntent || linkedMenus.has(el))) inspectMenu(el);
     if (el.localName === "dialog") dialogObserver.observe(el, {attributes: true, attributeFilter: ["open"]});
-    if ((el.localName === "dialog" || el.hasAttribute("popover")) && el !== panel &&
-        !promoted.has(el) && el.matches("dialog[open], :popover-open")) openPortals.add(el);
+    else if (!hasAttributes || !el.hasAttribute("popover")) return;
+    if (!promoted.has(el) && el.matches("dialog[open], :popover-open")) openPortals.add(el);
   }
   // Keep site dialogs and site popovers in their native lifecycle. Only a
   // separately rendered, player-owned menu may borrow our own top-layer slot.
@@ -1114,17 +1126,20 @@
     }
   }
   function inspectMenu(el) {
-    if (el.matches(menuLink) && inMenuScope(el)) {
+    if ((el.hasAttribute("aria-controls") || el.hasAttribute("aria-owns") || el.hasAttribute("popovertarget")) &&
+        inMenuScope(el)) {
       menuLinks.add(el);
       syncMenus();
     }
-    if (linkedMenus.has(el) || (el.id && menuTargetIds.has(el.id))) syncMenus();
+    if (!menuIntent && !menuTargetIds.size && !linkedMenus.size) return;
+    if (linkedMenus.has(el) || (menuTargetIds.size && menuTargetIds.has(el.id))) syncMenus();
     if (menuIntent && performance.now() > menuIntent.until) clearMenuIntent();
-    if (!menuIntent || linkedMenus.has(el) || el.closest(notificationRole) ||
-        !(el.localName === "div" || el.matches(menuRole))) return;
+    if (!menuIntent || linkedMenus.has(el)) return;
+    const role = el.hasAttribute("role") && el.matches(menuRole);
+    if ((!role && el.localName !== "div") || el.closest(notificationRole)) return;
     const trigger = menuIntent.trigger.deref();
     if (!trigger?.isConnected || !inMenuScope(trigger) || trigger.ownerDocument !== el.ownerDocument ||
-        inMenuScope(el) || (!el.matches(menuRole) && !el.querySelector(menuItem)) || !eligibleMenu(el) ||
+        inMenuScope(el) || (!role && !el.querySelector(menuItem)) || !eligibleMenu(el) ||
         el.ownerDocument.defaultView?.getComputedStyle(el).position !== "fixed") return;
     const intent = menuIntent;
     const claim = () => {
@@ -1134,7 +1149,7 @@
       syncMenus();
     };
     // Allow a role or explicit link in the same insertion batch to win.
-    if (el.matches(menuRole)) claim();
+    if (role) claim();
     else queueMicrotask(claim);
   }
   function menuIds(control) {
@@ -1608,10 +1623,14 @@
     });
   }
   function trackPointer(event) {
-    if (!active || !panel || document.fullscreenElement || (hideHint && panel.inert) ||
+    if (!active || !panel) return;
+    // Only the outer window delivers viewport-relative coordinates. A child
+    // frame may start above the viewport, and an open bar can extend past 48px.
+    let top = event.clientY;
+    if (top > 48 && event.currentTarget === window && panel.inert) return;
+    if (document.fullscreenElement || (hideHint && panel.inert) ||
         event.pointerType === "touch" || event.sourceCapabilities?.firesTouchEvents) return;
     if (event.type !== "pointermove" && event.relatedTarget) return;
-    let top = event.clientY;
     const view = event.view || event.target.ownerDocument?.defaultView || event.currentTarget;
     for (let win = view; win && win !== window; win = win.parent) {
       const frame = win.frameElement;
@@ -1830,7 +1849,7 @@
         update = true;
       }
       controlsDirty = false;
-      if (visibilityDirty && best && ![best.media, best.player, best.stage, ...best.enclosing].every(isVisible)) {
+      if (visibilityDirty && best && !visiblePath(best.media, best.player, best.stage, best.enclosing)) {
         needsDiscovery = true;
         update = true;
       }
@@ -1864,7 +1883,7 @@
       const previous = transition.previous;
       const best = discovery?.best;
       if (best && best.media === previous.best.media && best.player === previous.best.player &&
-          targetConnected(best) && [best.media, best.player, best.stage, ...best.enclosing].every(isVisible)) {
+          targetConnected(best) && visiblePath(best.media, best.player, best.stage, best.enclosing)) {
         selection = previous;
         pendingNavigation = null;
         syncBackground(best);
@@ -1919,7 +1938,7 @@
       const {previous, fromURL} = pendingNavigation;
       const {best} = previous;
       const stillShowing = discovery?.best?.player === best.player && targetConnected(best) &&
-        [best.media, best.player, best.stage, ...best.enclosing].every(isVisible) &&
+        visiblePath(best.media, best.player, best.stage, best.enclosing) &&
         !isCollapsed(best.media) && !best.enclosing.some(isCollapsed);
       selection = url === pageURL && (url === fromURL || stillShowing) ? previous : null;
       pendingNavigation = null;
@@ -1965,6 +1984,9 @@
     }
     catch (error) {
       result.best = null;
+      // A cancelled promotion can leave measurements for elements that
+      // never reached applyStyle, so undoStyle cannot evict them.
+      boxModels = new WeakMap();
       layout(null);
       if (requirePlayer) throw error;
     }
@@ -2072,30 +2094,47 @@
     }
     shadowTimer = setTimeout(check, delays[0]);
   }
+  // Outer controls can live beside the stage. Use the same composed parents
+  // that controlScope inspected, even when that sibling is currently hidden.
+  function inControlBranch(container, scope) {
+    const body = container?.ownerDocument.body;
+    for (let p = container; p && p !== body; p = parent(p)) {
+      if (scope.parents.has(p)) return true;
+      // The player and a suspended chat may share an outer wrapper. These
+      // branches are excluded from the control walk even inside that wrapper.
+      if (p.localName === "aside" || p.localName === "nav" || p.localName === "main") return false;
+      if (bgStyles.has(p) && p.localName !== "footer" &&
+          (p.getAttribute("role") === "log" || unrelatedName(p))) return false;
+    }
+    return false;
+  }
   // Walk each added branch once. Do not return early on a candidate: later
   // descendants can still carry stamps, stylesheets, frames or open shadows.
-  function inspectBranch(node) {
+  function inspectBranch(node, inScope) {
     if (node.nodeType !== Node.ELEMENT_NODE || node === panel) return false;
     const walker = node.childElementCount && node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+    const best = discovery?.best, scope = best?.scope;
+    let checkHints = scope && !controlsDirty && (inScope ?? inControlBranch(parent(node), scope));
     let discover = false;
     for (let el = node; el; el = walker && walker.nextNode()) {
-      if (el.hasAttribute(stamp)) cleanCopy(el);
-      if (el.hasAttribute(bgStamp)) cleanBackgroundCopy(el);
+      const attributes = el.hasAttributes();
+      if (attributes && el.hasAttribute(stamp)) cleanCopy(el);
+      if (attributes && el.hasAttribute(bgStamp)) cleanBackgroundCopy(el);
       if (!el.isConnected) continue;
       if (!active) {
         if (el.shadowRoot) for (const child of el.shadowRoot.children) inspectBranch(child);
         continue;
       }
-      registerPortal(el);
-      if ((el.localName === "style" || el.localName === "link") && el.matches(sheetSelector)) {
+      registerPortal(el, attributes);
+      if (isSheet(el)) {
         observeSheet(el);
         onSheetChange();
       }
-      if (el === discovery.best?.media) discover = true;
-      if (discovery.best?.scope && el.matches(controlHints)) {
-        for (let p = parent(el); p && p !== el.ownerDocument.body; p = parent(p)) {
-          if (discovery.best.scope.parents.has(p)) { checkControls(); break; }
-        }
+      if (el === best?.media) discover = true;
+      if (scope && !controlsDirty) {
+        if (checkHints && (attributes || el.localName === "button") && el.matches(controlHints)) checkControls();
+        // An existing player path can itself move into an added wrapper.
+        if (!checkHints && scope.parents.has(el)) checkHints = true;
       }
       if (el.localName === "iframe") {
         if (frameNeedsDiscovery(el)) discover = true;
@@ -2105,14 +2144,14 @@
       }
       if (el.localName === "video" || el.localName === "source") {
         const media = el.localName === "source" ? el.parentElement : el;
-        if (!discovery.best || (pendingNavigation && media?.localName === "video" && playerForVideo(media))) discover = true;
-      } else if (!discovery.best && isLateControl(el)) discover = true;
+        if (!best || (pendingNavigation && media?.localName === "video" && playerForVideo(media))) discover = true;
+      } else if (!best && isLateControl(el)) discover = true;
       const root = el.shadowRoot;
       if (root) {
         discovery.roots.add(root);
         observeRoot(root);
         for (const child of root.children) if (inspectBranch(child)) discover = true;
-      } else if (!discovery.best) waitForShadow(el);
+      } else if (!best) waitForShadow(el);
     }
     return discover;
   }
@@ -2138,7 +2177,7 @@
     if (!active || !discovery) return;
     const best = discovery.best;
     const detached = best && !targetConnected(best);
-    const added = new Set(), siblings = new Set();
+    let added, siblings;
     let removed = false, discover = detached;
     for (const change of changes) {
       if (change.type !== "childList") continue;
@@ -2146,30 +2185,45 @@
       for (const node of change.removedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
         removed = true;
-        if (direct) siblings.add(node);
+        if (direct) (siblings ??= new Set()).add(node);
         if (best?.scope?.watched.has(node)) checkControls();
-        if (node.matches(sheetSelector) || node.querySelector(sheetSelector)) onSheetChange();
+        if (isSheet(node) || (node.childElementCount && node.querySelector(sheetSelector))) onSheetChange();
         if (best ? attributeTargets.has(node) : node.matches("video, source, iframe") ||
             node.querySelector("video, source, iframe")) discover = true;
       }
       for (const node of change.addedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        added.add(node);
+        (added ??= new Set()).add(node);
         if (best?.scope?.parents.has(change.target) && node !== panel) checkControls();
-        if (direct) siblings.add(node);
+        if (direct) (siblings ??= new Set()).add(node);
       }
     }
-    branches: for (const node of added) {
-      if (added.size > 1) {
-        for (let p = node.parentElement; p; p = p.parentElement) if (added.has(p)) continue branches;
+    if (added) {
+      // Siblings in a burst share both walks. Keep the answers only for this
+      // delivery, and distinguish the DOM parent from the assigned slot.
+      let outerParent, controlParent, inScope;
+      branches: for (const node of added) {
+        if (added.size > 1) {
+          if (changes.length > 1 && node.parentElement !== outerParent) {
+            for (let p = node.parentElement; p; p = p.parentElement) if (added.has(p)) continue branches;
+            outerParent = node.parentElement;
+          }
+          if (best?.scope && !controlsDirty) {
+            const container = parent(node);
+            if (controlParent !== container) {
+              controlParent = container;
+              inScope = inControlBranch(container, best.scope);
+            }
+          }
+        }
+        if (detached) waitForShadowTree(node);
+        if (inspectBranch(node, inScope)) discover = true;
       }
-      if (detached) waitForShadowTree(node);
-      if (inspectBranch(node)) discover = true;
     }
     if (removed && (observers.size > 1 || frameListeners.size)) pruneFrameScope();
     else if (removed) pruneMenus();
-    if ((added.size || removed) && (openPortals.size || portalOwners.size)) refreshPortals();
-    for (const node of siblings) updateSibling(node);
+    if ((added || removed) && (openPortals.size || portalOwners.size)) refreshPortals();
+    if (siblings) for (const node of siblings) updateSibling(node);
     if (discover) return discoverSoon();
     for (const change of changes) {
       if (best && change.type === "attributes" && attributeTargets.has(change.target)) {

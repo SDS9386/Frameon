@@ -766,6 +766,10 @@ async function exerciseAdaptiveLayout(fixture) {
     await evaluate(`globalThis.scans = 0;
       const query = document.querySelectorAll;
       document.querySelectorAll = function(s) { if (s === "*") scans++; return query.call(this,s); }; 0`);
+    await sheet("article{display:flex;flex-direction:column}");
+    await page.locator("article").evaluate(el => el.addEventListener("beforetoggle",
+      event => event.preventDefault(), {once: true}));
+    assert.equal((await player("open")).ok, false);
     for (const direction of ["row","row-reverse"]) {
       await sheet(`article{display:flex;flex-direction:` + direction + `}
         video{flex:1;min-width:0;height:100%}.controls{width:120px;height:100%;flex:none}`);
@@ -798,7 +802,7 @@ async function exerciseAdaptiveLayout(fixture) {
     await page.locator("article:popover-open").waitFor();
     assert.deepEqual(await geometry(), [0,0,800,420,true]);
     await player("stop");
-    console.log("PASS A01 row and reversed rails stay visible, self-collapse rolls back once and retries on CSS change");
+    console.log("PASS A01 fresh geometry after cancelled promotion, both rail directions and self-collapse recovery");
 
     for (const centered of [false,true]) {
       await sheet("video{position:absolute;" + (centered ? "top:50%;left:50%;transform:translate(-50%,-50%);height:100%" :
@@ -891,6 +895,20 @@ async function exerciseControlUpdates(fixture) {
       });
   }
   console.log("PASS A05 A06 bounded badge scans keep five linked outer controls, release actual removals and cost zero width reads");
+
+  await fixture("custom.example/late-outer", css + '<section><article class=video-js><video id=v></video></article>' +
+    '<div id=outer><div></div></div></section>', async ({page, player}) => {
+    assert.ok((await player("open")).ok);
+    await page.locator("article:popover-open").waitFor();
+    const outer = page.locator("#outer");
+    assert.equal(await outer.evaluate(el => el.style.contentVisibility), "hidden");
+    await outer.locator("div").evaluate(el => {
+      el.innerHTML = '<div><button aria-controls="v">Mute</button></div>';
+    });
+    await page.locator("section:popover-open").waitFor();
+    await outer.locator("button").click();
+    console.log("PASS a nested control arriving under a suspended outer sibling expands the player");
+  });
 
   await fixture("custom.example/explicit", css + '<section><article class=video-js><video id=v></video>' +
     '<button aria-label=Play style="position:absolute;top:0">Play</button></article>' +
@@ -1117,6 +1135,23 @@ async function exerciseHoverBar(fixture) {
       globalThis.fire=(type,y,extra={})=>document.querySelector("video").dispatchEvent(
         new PointerEvent(type,{view:window,clientX:15,clientY:y,pointerType:"mouse",...extra}));
       globalThis.opened=()=>host.isConnected && !host.inert && host.style.opacity==="1" && host.matches(":popover-open");0`);
+    assert.deepEqual(await evaluate(`(() => {
+      const height = Object.getOwnPropertyDescriptor(window, "innerHeight");
+      const rect = Element.prototype.getBoundingClientRect, path = Event.prototype.composedPath;
+      let views = 0, boxes = 0, paths = 0;
+      try {
+        Object.defineProperty(window, "innerHeight", {...height, get(){views++;return height.get.call(this)}});
+        Element.prototype.getBoundingClientRect = function(){boxes++;return rect.call(this)};
+        Event.prototype.composedPath = function(){paths++;return path.call(this)};
+        for (let i = 0; i < 1000; i++) fire("pointermove", 49 + i % 480);
+        return [host.inert, views, boxes, paths];
+      } finally {
+        Object.defineProperty(window, "innerHeight", height);
+        Element.prototype.getBoundingClientRect = rect;
+        Event.prototype.composedPath = path;
+      }
+    })()`), [true, 0, 0, 0]);
+    console.log("PASS 1000 moves below the inactive hint skip viewport, box and event path reads");
     for (const type of ["pointerenter","pointerover","mouseover"]) {
       assert.equal(await evaluate('fire("pointermove",150); fire("'+type+'",32);opened()'),true,type);
       assert.equal(await evaluate('fire("pointercancel",32); fire("pointerout",32);opened()'),true);
@@ -2428,6 +2463,24 @@ async function run() {
     assert.deepEqual(await evaluate("[stampQueries, walks]"), [0, 20]);
     await evaluate("delete document.createTreeWalker");
     console.log("PASS 400 nested live chat additions inspect only 20 outer branches for copied layout stamps");
+    assert.deepEqual(await evaluate(`(async () => {
+      const chat = document.querySelector("#chat"), matches = Element.prototype.matches;
+      const batch = document.createDocumentFragment();
+      for (let i = 0; i < 500; i++) {
+        const row = document.createElement("div");
+        row.className = "message";
+        row.append(document.createElement("span"), document.createElement("img"), document.createElement("span"));
+        batch.append(row);
+      }
+      let calls = 0;
+      Element.prototype.matches = function(s) { calls++; return matches.call(this, s); };
+      try {
+        chat.append(batch);
+        await Promise.resolve();
+        return [chat.style.contentVisibility, calls, fullScans];
+      } finally { Element.prototype.matches = matches; }
+    })()`), ["hidden", 0, 0]);
+    console.log("PASS 2000 suspended chat elements cost zero selector matches or full scans");
     await page.evaluate(async () => {
       const chat = document.querySelector("#chat");
       for (let i = 0; i < 20; i++) {

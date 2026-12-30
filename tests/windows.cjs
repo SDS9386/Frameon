@@ -3295,6 +3295,18 @@ async function exerciseV2Worker() {
     assert.equal((await api.siteStatus(tab)).ok, true);
   });
   console.log("PASS BG-08 unavailable script snapshots cannot fabricate an OFF result");
+  let sessionReads;
+  await withWorkerFixture(async ({chrome, events, api, tab}) => {
+    assert.equal(sessionReads(), 1);
+    const windows = count(chrome.windows, "getAll");
+    await events.install();
+    const reads = count(chrome.storage.local, "get"), tabs = count(chrome.tabs, "get");
+    await events.storage({"suspend-background": {newValue: false}}, "local");
+    await events.storage({"hide-top-hint": {newValue: true}}, "local");
+    await assert.rejects(api.perform("undoLayout", tab.id), /되돌릴/);
+    assert.deepEqual([windows(), reads(), tabs()], [0, 0, 1]);
+  }, {popup: false, beforeStartup({chrome}) { sessionReads = count(chrome.storage.session, "get"); }});
+  console.log("PASS one cold session read and no empty popup lookups for install, settings or undo");
   await withWorkerFixture(async ({api, events, grants, local, chrome}) => {
     local["saved-sites"] = [];
     for (let i = 0; i < 40; ++i) {
@@ -3757,21 +3769,16 @@ async function exerciseV2Manager(context, worker, url) {
   assert.match(await manager.locator("#helper-status").textContent(), /연결됨/);
   await manager.locator("#recover-windows").click();
   await manager.locator("#recovery-status").filter({hasText: "복구 2개"}).waitFor();
-  assert.match(await manager.locator("#bandwidth-total").textContent(), /32Mbps/);
-  let requests = 0;
-  manager.on("request", () => requests++);
-  await manager.locator("#stream-rate").fill("30");
-  assert.match(await manager.locator("#bandwidth-total").textContent(), /120Mbps.*초과/);
-  assert.equal(requests, 0);
+  assert.equal(await manager.locator("#bandwidth").count(), 0);
   for (const width of [288, 320, 400, 520, 521, 680, 800]) {
     await manager.setViewportSize({width, height: 600});
     assert.deepEqual(await manager.evaluate(() => [document.documentElement.scrollWidth - innerWidth,
-      ...["#manage", "#helper", "#bandwidth", "#site-list"].map(s => {
+      ...["#manage", "#helper", "#site-list"].map(s => {
         const el = document.querySelector(s);
         return el.scrollWidth - el.clientWidth;
-      })]), [0, 0, 0, 0, 0], String(width));
+      })]), [0, 0, 0, 0], String(width));
   }
-  console.log("PASS UI-03/05 manager alias, raced settings, diagnostics, offline bitrate and 288–800px overflow");
+  console.log("PASS UI-03/05 manager alias, raced settings, diagnostics, no bandwidth panel and 288–800px overflow");
   await manager.setViewportSize({width: 400, height: 480});
   await manager.locator("#add-input").fill("chrome://settings");
   await manager.keyboard.press("Enter");
@@ -3791,6 +3798,17 @@ async function exerciseV2Manager(context, worker, url) {
     return [rows.length, before, rows.filter(r => r.isConnected).length];
   });
   assert.deepEqual(reused, [501, 500, 500]);
+  assert.deepEqual(await manager.evaluate(() => {
+    const saved = site;
+    const rows = [...list.children];
+    const sites = saved.sites.map((s, i) => i === 12 ? {...s, enabled: !s.enabled} : s);
+    showSite({...saved, sites}, true);
+    const reused = rows.filter(row => row.isConnected).length;
+    const changed = list.children[12].querySelector("input").checked === sites[12].enabled;
+    showSite(saved, true);
+    return [reused, changed];
+  }), [500, true]);
+  console.log("PASS one site state change preserves all 500 unaffected rows");
   for (const key of ["Enter", "click"]) {
     const row = manager.locator("#site-list li").nth(14);
     await row.locator(".edit").click();

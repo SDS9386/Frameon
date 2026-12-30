@@ -129,10 +129,22 @@ function showSite(result, refresh = false) {
   const previous = site;
   site = mergeGrants(result);
   grantChanges.clear();
-  $("#site-count").textContent = site.siteCount ?? site.sites.length;
+  if (!managing() || previous?.sites.length !== site.sites.length) {
+    $("#site-count").textContent = site.siteCount ?? site.sites.length;
+  }
   if (managing()) {
-    if (refresh && previous?.sites.length === site.sites.length &&
-        site.sites.every((s, i) => s.origin === previous.sites[i].origin && s.enabled === previous.sites[i].enabled)) return;
+    // A permission change usually affects just one row. Keep the other
+    // controls (and any unsaved draft) in place while the order is stable.
+    if ((refresh || !editing) && previous?.sites.length === site.sites.length &&
+        site.sites.every((s, i) => s.origin === previous.sites[i].origin) &&
+        (!editing || list.childElementCount === site.sites.length)) {
+      for (let i = 0; i < site.sites.length; i++) {
+        const next = site.sites[i], old = previous.sites[i];
+        if (next.origin !== editing && (next.enabled !== old.enabled || next.display !== old.display ||
+            next.optimized !== old.optimized)) list.children[i].replaceWith(siteRow(next));
+      }
+      return;
+    }
     if (!refresh) editing = null;
     renderList(refresh);
     return;
@@ -179,9 +191,9 @@ function renderList(refresh = false) {
   $("#manage-count").textContent = site.sites.length + "개";
   const draft = refresh && editing && list.querySelector('input[type="text"]')?.closest("li");
   const focused = draft && draft.contains(document.activeElement) && document.activeElement;
-  list.replaceChildren();
+  const rows = document.createDocumentFragment();
   if (!site.sites.length) {
-    const empty = list.appendChild(document.createElement("li"));
+    const empty = rows.appendChild(document.createElement("li"));
     empty.className = "empty";
     empty.appendChild(document.createElement("strong")).textContent = "아직 등록한 사이트가 없습니다.";
     if (shortcut) {
@@ -192,18 +204,15 @@ function renderList(refresh = false) {
       empty.append("위 입력창에 주소를 입력하거나, 원하는 사이트의 확장 메뉴에서 ‘이 사이트 추가’를 누르세요.");
     }
   }
-  for (const {origin, display, enabled, optimized} of site.sites) {
-    if (draft && editing === origin) {
-      list.appendChild(draft);
-      continue;
-    }
-    list.appendChild(siteRow({origin, display, enabled, optimized}));
+  for (const entry of site.sites) {
+    rows.appendChild(draft && editing === entry.origin ? draft : siteRow(entry));
   }
-  if (draft && !draft.isConnected) {
+  if (draft && draft.parentNode !== rows) {
     // Keep the address available for copying if another tab deleted the site.
-    list.prepend(draft);
+    rows.prepend(draft);
     status.textContent = "다른 곳에서 등록을 해제했습니다. 입력한 주소를 복사하거나 편집을 취소하세요.";
   }
+  list.replaceChildren(rows);
   if (focused) focused.focus({preventScroll: true});
 }
 
@@ -602,7 +611,8 @@ async function readManagement() {
     if (!retry.hidden) status.textContent = "";
     retry.hidden = true;
     showSite(result, true);
-    setBusy(false);
+    // Only the initial load and error recovery need to enable the whole list.
+    if (addInput.disabled) setBusy(false);
   } catch (error) {
     if (version === refreshVersion) {
       status.textContent = describeError(error);
@@ -654,19 +664,6 @@ async function recoverWindows() {
   } finally { button.disabled = $("#check-helper").disabled = false; }
 }
 
-function loadCalculator() {
-  const count = $("#stream-count"), rate = $("#stream-rate");
-  const update = () => {
-    const total = count.valueAsNumber * rate.valueAsNumber;
-    $("#bandwidth-total").textContent = !count.validity.valid || !rate.validity.valid ?
-      "방송 수와 방송당 전송량을 확인하세요." :
-      "예상 합계 " + Number(total.toFixed(1)) + "Mbps · 100Mbps " +
-        (total > 100 ? "초과" : "기준 약 " + Number(total.toFixed(1)) + "%");
-  };
-  for (const input of [count, rate]) input.addEventListener("input", update);
-  update();
-}
-
 async function loadDisplaySettings() {
   const defaults = {"auto-fit-aspect": true, "hide-top-hint": false,
     "suspend-background": true, "borderless-cover-taskbar": true};
@@ -714,7 +711,6 @@ async function loadManagement() {
   $("#manage").hidden = false;
   $("#check-helper").addEventListener("click", checkHelper);
   $("#recover-windows").addEventListener("click", recoverWindows);
-  loadCalculator();
   checkHelper();
   loadDisplaySettings().catch(() => { status.textContent = "영상 창 표시 설정을 불러올 수 없습니다."; });
   $("#retry-load").addEventListener("click", refreshManagement);

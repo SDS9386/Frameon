@@ -110,16 +110,6 @@
         <small id="extension-id"></small>
       </div>
     </section>
-    <section id="bandwidth" aria-labelledby="bandwidth-title">
-      <h2 id="bandwidth-title">다중 방송 화질 가이드</h2>
-      <p>100Mbps 회선에서 끊기면 보조 방송부터 화질을 낮춰 보세요. 다른 기기의 사용량과 순간적인 전송량 증가도 고려하세요.</p>
-      <div class="calculator">
-        <label>방송 수<input id="stream-count" type="number" min="1" max="100" value="4" required></label>
-        <label>방송당 Mbps<input id="stream-rate" type="number" min="0.1" step="0.1" max="1000" value="8" required></label>
-      </div>
-      <output id="bandwidth-total" for="stream-count stream-rate"></output>
-      <small>입력값으로만 계산한 추정치입니다. 회선 속도를 측정하지 않습니다.</small>
-    </section>
     <section aria-labelledby="access-title" class="site-access">
       <h2 id="access-title">Chrome 사이트 액세스 연동</h2>
       <p>개별 사이트의 ON/OFF는 Chrome ‘사이트 액세스’와 자동 동기화됩니다. Chrome에서 모든 사이트 접근을 허용했다면 여기서 꺼도 일괄 허용은 유지됩니다. YouTube·치지직·Twitch·숲TV는 추가 시 전용 최적화가 자동 적용됩니다.</p>

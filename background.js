@@ -86,6 +86,7 @@ async function forgetRecord(id) {
   return popupStore.close(id);
 }
 function popupRecords() {
+  if (activeTabsCache?.size === 0) return Promise.resolve({});
   return windowRecords.get(activeTabsCache ? Array.from(activeTabsCache, key) : null);
 }
 async function floatingFrom(windowId) {
@@ -1308,7 +1309,8 @@ async function perform(action, tabId, area, layout, expectedOrigin, fromEscape =
   if (action === "helperStatus") return probeHelper(tabId != null && (await chrome.tabs.get(tabId)).incognito);
   const tab = tabId == null && action === "tile" && borderlessFor(false) ? null : await chrome.tabs.get(tabId);
   if (action === "swapTargets") return swapTargets(tab);
-  const saved = tab && action !== "status" && action !== "tile" && action !== "swapCell" && await record(tabId);
+  const saved = tab && action !== "status" && action !== "tile" && action !== "swapCell" &&
+    action !== "undoLayout" && await record(tabId);
   const inPopup = saved && tab.windowId === saved.popup;
   let message = "";
   const snapshot = {currentMonitor: mode === "preset-current"};
@@ -1681,14 +1683,14 @@ async function handleAttachment(id, info) {
   if (current.windowId === saved.popup) return;
   await finishPlayer(id);
 }
-chrome.tabs.onUpdated.addListener((id, change) => {
-  if (change.status === "loading" && (accessTab === undefined || accessTab?.id === id)) {
+chrome.tabs.onUpdated.addListener((id, {status}) => {
+  if (status === "loading" && (accessTab === undefined || accessTab?.id === id)) {
     // On worker wake-up, wait for the session lookup before invalidating the ID.
     return enqueue(async () => {
       if (accessTab?.id === id && accessTab.loaded) await rememberAccessTab(null);
     });
   }
-  if (change.status !== "complete") return;
+  if (status !== "complete") return;
   // A normal tab's completion must not follow a queued toggle into its new popup.
   if (accessTab !== undefined && accessTab?.id !== id && activeTabsCache?.has(id) === false && !replacing.has(id)) return;
   enqueue(async () => {
@@ -1970,7 +1972,7 @@ const revokedIntentKey = token => "frameon-invalidated-" + token;
 const intentKeys = token => [grantKey(token), revokedIntentKey(token)];
 async function restoreGrantIntents(onlyOrigin) {
   const saved = await chrome.storage.session?.get(null).catch(() => null);
-  if (!saved) return !chrome.storage.session;
+  if (!saved) return chrome.storage.session ? null : {};
   for (const [name, intent] of Object.entries(saved)) {
     if (name.startsWith("frameon-invalidated-") && !saved[grantKey(name.slice("frameon-invalidated-".length))]) {
       await chrome.storage.session.remove(name).catch(() => {});
@@ -1997,7 +1999,7 @@ async function restoreGrantIntents(onlyOrigin) {
       settleGrant(origin, state);
     }
   }
-  return true;
+  return saved;
 }
 function grantState(origin) {
   if (!managedGrants.has(origin)) managedGrants.set(origin, {tokens: new Map(), pending: false, generation: 0, removal: 0, approval: 0});
@@ -2324,8 +2326,11 @@ chrome.permissions.onRemoved.addListener(({origins = []} = {}) => {
 });
 
 enqueue(async () => {
-  await restoreGrantIntents();
-  const session = await chrome.storage.session?.get(["accessTab", "helperAvailable", "helperInfo", "layout-undo-regular", "layout-undo-private"]).catch(() => null);
+  // The grant scan already reads the whole session. Retry just the window
+  // settings if that read failed, without treating a failure as a grant.
+  const session = await restoreGrantIntents() || await chrome.storage.session?.get([
+    "accessTab", "helperAvailable", "helperInfo", "layout-undo-regular", "layout-undo-private"
+  ]).catch(() => null);
   accessTab = session?.accessTab ?? null;
   // A direct helperStatus request can complete while storage is being read.
   if (!helperInfo.checkedAt && session?.helperInfo) helperInfo = session.helperInfo;
@@ -2347,6 +2352,7 @@ enqueue(async () => {
 chrome.runtime.onInstalled.addListener(() => enqueue(async () => {
   await syncGrantedSites();
   const entries = Object.entries(await windowRecords.get(null)).filter(([name]) => name.startsWith("window-tab-"));
+  if (!entries.length) return;
   const popups = await chrome.windows.getAll({windowTypes: ["popup"], populate: true});
   for (const [name, saved] of entries) {
     const exists = popups.some(win => win.id === saved.popup && win.tabs.some(tab => tab.id === saved.tabId));
