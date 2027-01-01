@@ -156,9 +156,10 @@ function popupRecords() {
 async function floatingFrom(windowId) {
   return Object.values(await popupRecords()).filter(saved => saved?.origin === windowId);
 }
-async function player(tabId, method, documentId, expectedOrigin, hideHint, fullscreen, token, borderless, helper, suspend) {
+async function player(tabId, method, documentId, expectedOrigin, hideHint, fullscreen, token, borderless, helper, suspend, requestId) {
   const target = documentId ? {documentId} : {frameId: 0};
   const message = {action: "player", method};
+  if (requestId !== undefined) message.requestId = requestId;
   if (token !== undefined) message.token = token;
   if (hideHint !== undefined) message.hideHint = hideHint;
   if (typeof fullscreen === "boolean") message.fullscreen = fullscreen;
@@ -416,7 +417,7 @@ async function openPlayer(tab, expectedOrigin) {
   const win = await chrome.windows.get(tab.windowId);
   if (win.type !== "normal") throw new Error("일반 Chrome 창의 영상 탭에서 실행하세요.");
   const {customOrigin: origin} = await inject(tab.id, expectedOrigin || siteOrigin(tab.url));
-  await player(tab.id, "probe", undefined, origin);
+  const {requestId} = await player(tab.id, "probe", undefined, origin);
   const floating = await floatingFrom(win.id);
   const siblings = await chrome.tabs.query({windowId: win.id});
   const source = siblings.find(t => t.id === tab.id);
@@ -458,7 +459,7 @@ async function openPlayer(tab, expectedOrigin) {
     const settings = await chrome.storage.local.get(["auto-fit-aspect", "hide-top-hint", "suspend-background"]);
     const {metrics} = await player(tab.id, "open", undefined, origin, settings["hide-top-hint"] === true,
       popup.state === "fullscreen", undefined, borderlessFor(tab.incognito), helperForPlayer(tab.incognito),
-      settings["suspend-background"] !== false);
+      settings["suspend-background"] !== false, requestId);
     await checkTarget(tab.id, origin);
     if (settings["auto-fit-aspect"] !== false && validRatio(metrics?.ratio)) {
       // A failed resize must not undo a successful open.
@@ -1503,6 +1504,7 @@ async function perform(action, tabId, area, layout, expectedOrigin, fromEscape =
   if (state.active && action === "status") {
     const ready = await player(tab.id, "ready").catch(() => null);
     state.bgBypass = !!ready?.bgBypass;
+    if (ready?.entry) state.entry = ready.entry;
   }
   return {ok: true, message, ...state};
 }

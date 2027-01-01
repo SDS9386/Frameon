@@ -6,6 +6,8 @@
     hosts: ["chzzk.naver.com"],
     route: /^\/(live|video|clips|embed)\//,
     fullscreenButton: ".pzp-pc-fullscreen-button, .fullscreen-button, .fullscreen_button",
+    adLayers: ".pzp-pc__ad, .pzp-pc__ad-layer, .pzp-ad, .pzp-pc__ad-container",
+    mainVideo: "video.webplayer-internal-video",
     players: [".pzp", ".pzp-pc", ".chzzk_player", "#live_player_layout", '[class*="player_container"]', '[class*="player_wrap"]'],
     controlBars: ".pzp-pc__bottom, .pzp-pc__top, .pzp-pc__controls, .pzp-pc__control-bar, .pzp-pc__progress",
     navigationKey(url) { return url.pathname; },

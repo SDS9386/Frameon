@@ -5,6 +5,13 @@
   const lifetime = new AbortController();
   let active = false;
   let selection = null;
+  // The selected broadcast never borrows an ad's media ID, source, or stream.
+  let entry = null;
+  let openRequest = null;
+  let openingOwner = null;
+  let entryDirty = false;
+  let entryDeadline;
+  let entryLost = false;
   let pendingNavigation = null;
   let navigationTimer;
   let frameNavigation, embedNavigation;
@@ -42,7 +49,8 @@
   const frameListeners = new Set();
   const visibilityAttributes = new Set(["class", "style", "hidden", "aria-hidden", "data-state"]);
   const identityAttributes = ["data-video-id", "data-content-id", ...(platform.identityAttributes || [])];
-  const attributeFilter = ["controls", "src", "srcdoc", "id", ...visibilityAttributes, "popover", ...identityAttributes, "video-id", "is-active"];
+  const attributeFilter = ["controls", "src", "srcdoc", "id", ...visibilityAttributes, "popover", ...identityAttributes,
+    "video-id", "is-active", "data-ad", "data-ad-id"];
   const treeOptions = {subtree: true, childList: true};
   const discoveryOptions = {...treeOptions, attributes: true, attributeFilter};
   const linkAttributes = ["aria-controls", "aria-owns", "popovertarget"];
@@ -90,7 +98,7 @@
     }
     const best = discovery?.best;
     onSheetChange(event.type === "resize" && event.isTrusted && !!best &&
-      (best.media.ownerDocument.defaultView === event.target ||
+      (best.player.ownerDocument.defaultView === event.target ||
        best.enclosing.some(frame => frame.ownerDocument.defaultView === event.target)));
   }
   function onFullscreenChange() {
@@ -99,6 +107,9 @@
   const waitingSizes = new ResizeObserver(entries => {
     if (!active) return;
     const best = discovery?.best;
+    if (entry && entries.some(({target}) => entry.collapsed.has(target) && !isCollapsed(target))) {
+      checkEntry();
+    }
     if (entries.some(({target}) => {
       const collapsed = isCollapsed(target);
       return best ? collapsed && (best.media === target || best.enclosing.includes(target)) : !collapsed;
@@ -178,11 +189,12 @@
     for (const {target, isVisible} of entries) {
       if (!visibilityTargets.has(target) || !target.isConnected) continue;
       if (!isVisible) watchOccluded(target);
-      if (discovery?.best ? !isVisible : isVisible) signalVisibility();
+      if (entry?.hidden.includes(target) || (discovery?.best ? !isVisible : isVisible)) signalVisibility();
     }
   }, {trackVisibility: true, delay: 150});
   function watchVisibility(best) {
-    const next = new Set(best ? [best.media, best.player, best.stage, ...best.enclosing].filter(el => el.isConnected) : []);
+    const next = new Set(best ? [best.media, best.player, best.stage, ...best.enclosing].filter(el => el?.isConnected) : []);
+    if (entry) for (const node of entry.hidden) if (node.isConnected) next.add(node);
     for (const el of visibilityTargets) {
       const watch = visibilitySheets.get(el);
       if (!next.has(el) || (watch && watch.root !== el.getRootNode())) {
@@ -252,13 +264,18 @@
     if (!raw || el.hasAttribute("srcdoc") || excludedFrame(el)) return false;
     try {
       const u = new URL(raw, el.ownerDocument.baseURI);
+      if (platform.embeds?.has(u.hostname)) {
+        const nonVideo = /(?:^|[\s_-])(?:maps?|captcha|recaptcha|checkout|payments?|pay|login|signin|auth|social|widgets?)(?:$|[\s_-])|지도|결제|로그인/i;
+        if (nonVideo.test([el.name, el.title, el.getAttribute("aria-label")].join(" ")) ||
+            inRegion(el, "[inert],[role=dialog]", nonVideo) || isAuxiliary(el)) return false;
+      }
       return u.protocol === "https:" && !u.port && !u.username && !u.password && platform.matchFrame(u);
     } catch { return false; }
   }
   function excludedFrame(el) {
     const label = [el.name, el.title, el.getAttribute("aria-label")].join(" ");
     return chatName.test(label) || adName.test(label) || isPreview(el) || inChat(el) ||
-      inRegion(el, "[data-ad],[data-ad-id]", adName);
+      inAdRegion(el) || imaFrame(el);
   }
 
   function isCollapsed(el) {
@@ -305,9 +322,38 @@
   // the state class, retaining a separate .chat, container ID or role=log.
   const chatState = /(?:^|\s)(?:\S+[-_])?(?:(?:has|with|without|no|show|hide)[-_]chat(?:ting)?|chat(?:ting)?[-_](?:open|opened|closed|visible|hidden|shown|enabled|disabled|expanded|collapsed))(?=\s|$)/gi;
   const adName = /(?:^|[\s_-])(?:ads?|advert(?:ising|isement)?)(?:$|[\s_-])|광고/i;
+  const playerSelector = platform.players.join(",");
+  const adTokens = /^(?:ad-playing|ad-showing|ad-interrupting|ad-loading|has-ad|flag-ads|vjs-ad-playing|vjs-ad-loading|jw-flag-ads)$/i;
+  const adStateSelector = [platform.adState, ".ad-playing,.ad-showing,.ad-interrupting,.ad-loading,.has-ad,.flag-ads"]
+    .filter(Boolean).join(",");
+  const adLayers = [platform.adLayers, ".ad-video,.ad_container,.ad-container,.ad_area,.ad-layer,.ad-overlay," +
+    ".ad-player,.ad-slot,.ad-banner,.ima-ad-container,#adLayer,#adPlayer,[data-ad],[data-ad-id]"]
+    .filter(Boolean).join(",");
+  function adState(el) {
+    return el.localName !== "video" && el.matches(adStateSelector) && el.matches(playerSelector);
+  }
   function controlName(node) {
-    const classes = node.getAttribute("class") || "";
+    let classes = node.getAttribute("class") || "";
+    // Only a recognized player can own a state token. Never mask a separate
+    // ad slot on the same element, its ID, or any surrounding ad container.
+    if (/ad/i.test(classes) && adState(node)) classes = classes.split(/\s+/).filter(c => !adTokens.test(c)).join(" ");
     return node.id + " " + (/chat/i.test(classes) ? classes.replace(chatState, "") : classes);
+  }
+  function imaFrame(el) {
+    if (el.localName !== "iframe" || el.hasAttribute("srcdoc")) return false;
+    try { return new URL(el.src).origin === "https://imasdk.googleapis.com"; }
+    catch { return false; }
+  }
+  function adNode(node) {
+    return node.matches(adLayers) || adName.test(controlName(node)) ||
+      (adState(node) && (isAuxiliary(node) || inRegion(node, "dialog,[role=dialog],[inert]"))) ||
+      (node.localName === "video" && adName.test([node.title, node.getAttribute("aria-label")].join(" ")));
+  }
+  function inAdRegion(el) {
+    for (let node = el; node; node = composedParent(node)) {
+      if (node.nodeType === Node.ELEMENT_NODE && adNode(node)) return true;
+    }
+    return false;
   }
   function inRegion(el, selector, name) {
     for (let node = el; node; node = composedParent(node)) {
@@ -439,6 +485,32 @@
     return box.width > 0 && box.height > 0 && box.left <= bounds.right + gap && box.right >= bounds.left - gap &&
       box.top <= bounds.bottom + gap && box.bottom >= bounds.top - gap;
   }
+  // Only compare surfaces sharing a single custom player. Never discard a
+  // candidate merely because it is offscreen, transparent, muted or small.
+  function companionSurface(video, ranking = false) {
+    if (video.controls || explicitId(video) || video.matches("[aria-controls],[role=button],[tabindex]:not([tabindex='-1'])") ||
+        isAuxiliary(video) || inAdRegion(video)) return false;
+    const view = video.ownerDocument.defaultView;
+    const css = view.getComputedStyle(video);
+    const rect = video.getBoundingClientRect();
+    const dormant = video.paused && !video.autoplay && !video.srcObject && !video.currentTime && !video.played.length;
+    const hidden = !isVisible(video) || (!rect.width && !rect.height);
+    const passive = css.pointerEvents === "none";
+    const blurred = /blur\((?!0px\))/.test(css.filter);
+    const decoration = passive && (blurred || video.matches('[aria-hidden="true"],[role=presentation]')) &&
+      (Number(css.opacity) <= .5 || video.muted);
+    // A playing thumbnail can lose a ranking tie inside a known owner,
+    // but cannot justify inferring a generic player across two live streams.
+    const tiny = (ranking || dormant) && passive && video.muted &&
+      rect.width > 0 && rect.height > 0 && rect.width <= 120 && rect.height <= 90;
+    if (!(hidden ? dormant : decoration || tiny || (dormant && passive && css.opacity === "0"))) return false;
+    if (video.id && video.getRootNode().querySelector('[aria-controls~="' + CSS.escape(video.id) + '"]')) return false;
+    return true;
+  }
+  function mainSurface(media) {
+    const {width, height} = media.getBoundingClientRect();
+    return Math.min(width, height) >= 160 && width * height >= 57600 && isVisible(media);
+  }
   // Inspect only the sibling branches on this video's composed path. A budget
   // exhausted by a page shell is not evidence that it is safe to promote it.
   function controlScope(media, player, icons = false) {
@@ -449,6 +521,7 @@
     let truncated = false, blocked = false;
     let inferred = false;
     let actionCount = 0, hasIconOrSlider = false;
+    let companions = 0;
     const bounds = icons && media.getBoundingClientRect();
     let stage = player, outside = !player || player === media, depth = 0, budget = 240;
     for (let branch = media, container; (container = parent(branch)); branch = container) {
@@ -466,11 +539,18 @@
         // Never collect button evidence from those subtrees.
         if (el.matches(".ads") || (platform.controlDecorations && el.matches(platform.controlDecorations)) ||
             (el.localName === "iframe" && (!isVisible(el) || isCollapsed(el)))) return false;
+        if (!outside && (el.matches(adLayers) || imaFrame(el)) && trustedOwner(player)) return false;
         // A chat beside this video's controls is a separate branch. Keep
         // its actions out of discovery and remove its column while expanded.
         if (!ambiguousParent && (el.matches("[role=log]") ||
             (chatName.test(controlName(el)) && branch !== "ambiguous" && !el.matches(directControl)))) {
           excluded.add(el);
+          return false;
+        }
+        if (el.localName === "video" && outside && platform.id === "custom" && branch === "normal" &&
+            !ambiguousParent && companionSurface(el) && explicitPlayer(el) === explicitPlayer(media) &&
+            mainSurface(media) && !companionSurface(media)) {
+          companions++;
           return false;
         }
         if (el.localName === "video" || el.localName === "iframe" ||
@@ -603,21 +683,23 @@
     }
     // An outer toolbar is optional. Never take ownership of the site's
     // popover or disqualify an explicitly visible inner player with it.
-    const scope = {stage, layers, watched, parents, nearby, dedicated, excluded, truncated, blocked, inferred, icons};
+    const scope = {stage, layers, watched, parents, nearby, dedicated, excluded, truncated, blocked, inferred, icons, companions};
     if (player && stage !== player && !promoted.has(stage) &&
-        (stage.hasAttribute("popover") || !isVisible(stage))) {
+        (player.localName === platform.vime?.player || stage.hasAttribute("popover") || !isVisible(stage))) {
       useInnerStage(scope, player);
     }
     return scope;
   }
-  function playerForVideo(media) {
-    if (isPreview(media)) return null;
-    let player;
-    find: for (const selector of platform.players) {
+  function explicitPlayer(media) {
+    for (const selector of platform.players) {
       for (let node = media; node; node = parent(node)) {
-        if (node.matches(selector)) { player = node; break find; }
+        if (node.matches(selector)) return node;
       }
     }
+  }
+  function playerForVideo(media, component) {
+    if (isPreview(media) || inAdRegion(media)) return null;
+    let player = component || explicitPlayer(media);
     if (!player && media.controls) player = media;
     const scope = controlScope(media, player);
     if (!scope.stage) return null;
@@ -631,28 +713,167 @@
   }
 
   function primaryFrameTarget(candidate) {
-    return candidate.priority >= 0 && !isAuxiliary(candidate.media);
+    return candidate.priority >= 0 && !isAuxiliary(candidate.media || candidate.player);
+  }
+  function vimeOwner(el) {
+    if (!platform.vime) return;
+    for (let node = parent(el); node; node = parent(node)) {
+      if (node.localName === platform.vime.player) return node;
+    }
+  }
+  function hoverCandidate(media, enclosing) {
+    if (media.controls || media.muted && media.loop || isAuxiliary(media) || isPreview(media) ||
+        inAdRegion(media) || inRegion(media, "[inert],dialog,[role=dialog]", /(?:^|[\s_-])preview(?:$|[\s_-])/i) ||
+        audioOnly(media) || !isVisible(media) || !isOpaque(media) ||
+        enclosing.some(f => !isVisible(f) || isCollapsed(f))) return false;
+    const ready = media.readyState >= 1 || !media.paused && !media.ended;
+    if (!ready || !(media.currentSrc || media.srcObject || media.getAttribute("src")?.trim())) return false;
+    return mainSurface(media);
   }
 
-  function scan(known) {
+  // Entry ads are a presentation of a particular player, never standalone
+  // cycling candidates. A frame is only evidence on its parent's side.
+  function trustedOwner(player) {
+    return !player.matches("video,iframe") && player.matches(playerSelector) &&
+      !isPreview(player) && !isAuxiliary(player) && !inAdRegion(player) &&
+      !inRegion(player, "dialog,[role=dialog],[inert]");
+  }
+  function ownedBy(el, player) {
+    for (let node = el; node; node = parent(node)) {
+      if (node === player) return true;
+      if (node.matches("aside,nav,[role=complementary],dialog,[role=dialog],article[data-ad-id],.ad-slot,.advertisement") ||
+          (node.matches(".ad-banner") && (node !== el || node.matches("video,iframe") || node.querySelector("video,iframe"))) ||
+          (node !== el && node.matches(playerSelector) && explicitPlayer(node) !== player && !inAdRegion(node))) return false;
+    }
+    return false;
+  }
+  function surfaceSize(el) {
+    if (!isVisible(el)) return 0;
+    const {width, height} = el.getBoundingClientRect();
+    return width >= 160 && height >= 90 ? 2 : width && height ? 1 : 0;
+  }
+  function ownerKey(player) {
+    const domId = explicitId(player);
+    const route = platform.navigationId?.(new URL(player.ownerDocument.URL));
+    // Do not ask an adapter to derive the broadcast identity from an ad.
+    if (route && adState(player)) return route;
+    return platform.contentId?.(player, player, domId) || domId || route || null;
+  }
+  function entryView(player, enclosing, candidates, previous) {
+    if (!trustedOwner(player) || !isVisible(player) || enclosing.some(f => !isVisible(f) || isCollapsed(f))) return;
+    const state = adState(player);
+    const videos = [], ads = [], layers = [];
+    for (const node of player.querySelectorAll("video,iframe," + adLayers)) {
+      if (!ownedBy(node, player) || inFeed(node)) continue;
+      if (node.localName === "video") {
+        (inAdRegion(node) ? ads : videos).push(node);
+      } else if (node.localName === "iframe" ? imaFrame(node) : !node.matches(directControl)) {
+        layers.push(node);
+      }
+    }
+    const marked = platform.mainVideo && videos.filter(v => v.matches(platform.mainVideo));
+    const primary = marked?.length === 1 ? marked[0] : null;
+    // Some Prism builds put the second video directly next to the named
+    // content video without an ad wrapper.
+    if (platform.id === "chzzk" && primary && videos.length === 2) {
+      const other = videos.find(v => v !== primary);
+      if (!other.paused && !other.ended && !explicitId(other)) {
+        ads.push(other);
+        videos.splice(videos.indexOf(other), 1);
+      }
+    }
+    const playing = ads.some(v => !v.paused && !v.ended && surfaceSize(v) === 2);
+    // YouTube leaves an empty ad-module mounted during ordinary playback.
+    const surfaces = layers.filter(el => !el.querySelector("video,iframe") &&
+      (!el.matches(".ytp-ad-module") || el.childElementCount));
+    const overlay = surfaces.some(el => !el.matches(".ad-banner") && surfaceSize(el) === 2);
+    const label = surfaces.some(el => el.matches(platform.adLayers) && surfaceSize(el));
+    const own = candidates.filter(c => c.player === player && videos.includes(c.media));
+    const main = own.find(c => c.media === primary) || (own.length === 1 ? own[0] : null);
+    const visibleAd = playing || overlay || (own.length > 0 && (state || label));
+    if (previous?.initial && !visibleAd) {
+      const same = candidates.find(c => c.player === player && c.media === previous.initial);
+      if (same) return {content: same};
+    }
+    if (!previous && !visibleAd) return;
+    if (!previous && platform.id === "custom" && !videos.length && !state &&
+        !(explicitId(player) && (overlay || ads.some(v => v.closest(adLayers))))) return;
+    if (!previous && !main && surfaceSize(player) !== 2) return;
+    const key = ownerKey(player);
+    const original = primary || videos.find(v => v === selection?.best.media) ||
+      (videos.length === 1 && (ads.length || overlay) ? videos[0] : null);
+    const originalId = !state && explicitId(original);
+    const expected = previous?.expected || key ||
+      (originalId && (platform.contentId?.(player, original, originalId) || originalId)) || null;
+    if (expected && key && expected !== key) return;
+    const slot = previous?.slot;
+    const retained = slot?.media.deref();
+    const plausible = own.filter(c => !isAuxiliary(c.media) && c.priority >= 0 &&
+      (!original || original === c.media) && (!slot || retained === c.media ||
+        (!retained?.isConnected && (primary === c.media || slot.parent.deref() === parent(c.media)))));
+    const next = plausible.length === 1 ? plausible[0] : null;
+    const nextId = next && identity(next).contentId;
+    // A labelled, shared media element remains provisional until its ad
+    // state clears. A separate ad may remain mounted (even at opacity zero).
+    const compatible = next && (!expected || !nextId || expected === nextId ||
+      (platform.comparableIds && !platform.comparableIds(expected, nextId))) && (!selection || matchesSelection(next));
+    const content = compatible && !state &&
+      (!visibleAd || (ads.length && !next.media.paused && !next.media.ended));
+    if (previous && content) return {content: next};
+    const presentation = compatible && visibleAd && (!state || original === next.media) ? next : null;
+    const rect = player.getBoundingClientRect();
+    const ad = {player, enclosing, expected, state, videos, ads, layers, signals: new Map(),
+      route: navigationKey(new URL(player.ownerDocument.URL)), document: player.ownerDocument,
+      slot: slot || (original ? {media: new WeakRef(original), parent: new WeakRef(parent(original))} : null),
+      hidden: videos.filter(v => !isVisible(v)), collapsed: new Set(videos.filter(isCollapsed)), waiting: !visibleAd};
+    // A visible original keeps its normal surface layout. If it is hidden
+    // there is deliberately no media target, only the verified shell.
+    if (presentation?.scope) useInnerStage(presentation.scope, player);
+    return {ad, player, stage: player, media: presentation?.media || null, scope: presentation?.scope,
+      enclosing, activeReel: !!platform.isActiveReel?.(player), priority: 3,
+      opaque: isOpaque(player), area: rect.width * rect.height};
+  }
+  function scan(known, local, probe = false) {
     // checkVisibility and geometry must reflect only the site's own styles.
-    syncBackground(null);
-    if (active && !known) {
+    if (!local) syncBackground(null);
+    if (active && !known && !local) {
       openPortals.clear();
       dialogObserver.disconnect();
       sheetObserver.disconnect();
     }
-    const roots = known?.roots ?? new Set();
-    const frames = known?.frames ?? new Set();
+    const roots = local ? discovery.roots : known?.roots ?? new Set();
+    const frames = local ? discovery.frames : known?.frames ?? new Set();
+    const owners = new Map();
     const candidates = [];
     const customVideos = [];
+    const unmatched = [];
+    const components = new Map();
+    function componentOf(owner) {
+      if (!components.has(owner)) components.set(owner, {count: 0});
+      return components.get(owner);
+    }
     const hiddenPopovers = new Set();
     const hiddenSizes = new Set();
     const hiddenVisibility = new Set();
     const shadowHosts = [];
     function considerVideo(media, enclosing) {
+      // Collect both slots during the existing root walk. The UI can precede
+      // its provider or live below a different closed shadow host.
+      const owner = vimeOwner(media);
+      if (owner) {
+        const data = componentOf(owner);
+        data.count++;
+        data.media = media;
+        data.enclosing = enclosing;
+        // Still count this video against any enclosing anonymous toolbar,
+        // even if this component is incomplete or belongs to a chat preview.
+        customVideos.push({media, enclosing, recognized: true});
+        return;
+      }
       const match = playerForVideo(media);
-      if (platform.id === "custom") customVideos.push({media, enclosing, recognized: !!match});
+      const item = {media, enclosing, recognized: !!match || inAdRegion(media)};
+      if (probe && !item.recognized) unmatched.push(item);
+      if (platform.id === "custom") customVideos.push(item);
       if (match) add(media, match.player, enclosing, audioOnly(media) ? -1 : !media.paused ? 3 : 2, match.scope);
       else if (active && !known && platform.id === "custom") {
         for (let node = parent(media); node && node !== media.ownerDocument.body; node = parent(node)) waitForShadow(node);
@@ -664,6 +885,13 @@
       if (root.host) cleanShadowCopies(root);
       for (const el of root.querySelectorAll("*")) {
         if (el === panel) continue;
+        if (el.localName === platform.vime?.ui) {
+          const owner = vimeOwner(el);
+          if (owner && isVisible(el) && childrenOf(el).length && !isAuxiliary(el) && !inAdRegion(el)) {
+            componentOf(owner).ui = el;
+          }
+        }
+        if (el.matches(playerSelector) && explicitPlayer(el) === el) owners.set(el, enclosing);
         if (active) {
           registerPortal(el);
           if (isSheet(el)) observeSheet(el);
@@ -708,7 +936,11 @@
         watchHidden(media, visible, collapsed, hiddenFrames);
       }
     }
-    if (known) {
+    if (local) {
+      const {player, enclosing} = local;
+      owners.set(player, enclosing);
+      for (const media of player.querySelectorAll("video")) considerVideo(media, enclosing);
+    } else if (known) {
       // Only metadata changed since the last empty navigation scan. Recheck
       // its videos in document order, including explicit controls, without
       // walking unrelated DOM or rebuilding the root and portal observers.
@@ -718,6 +950,30 @@
       }
     } else if (platform && platform.route.test(location.pathname)) visit(document, []);
     roots.add(document);
+    for (const [owner, {media, enclosing, count, ui}] of components) {
+      if (!ui || count !== 1 || isAuxiliary(media) || audioOnly(media) || owner.hasAttribute("audio") ||
+          (media.readyState >= 2 && !media.videoWidth && !media.videoHeight) ||
+          inRegion(media, "[inert],[data-preview],#inline-preview-player", /(?:^|[\s_-])preview(?:$|[\s_-])/i)) continue;
+      let provider = parent(media);
+      while (provider && provider !== owner && provider.localName !== platform.vime.provider) provider = parent(provider);
+      if (!provider || provider === owner || withinPlayer(ui, provider)) continue;
+      const match = playerForVideo(media, owner);
+      if (match) add(media, owner, enclosing, media.paused ? 2 : 3, match.scope);
+    }
+    const bound = entry || openingOwner;
+    let successor;
+    for (const [player, enclosing] of owners) {
+      if (bound && player !== bound.player) continue;
+      if (bound && (enclosing.length !== bound.enclosing.length ||
+          enclosing.some((frame, i) => frame !== bound.enclosing[i]))) continue;
+      const view = entryView(player, enclosing, candidates, bound);
+      if (!view) continue;
+      if (view.content) { successor = view.content; break; }
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        if (candidates[i].player === player) candidates.splice(i, 1);
+      }
+      candidates.push(view);
+    }
     // A hidden icon player loses the visible controls or geometry needed to
     // qualify. Track its path until it can pass the full checks again.
     const previous = selection?.best;
@@ -738,11 +994,35 @@
           for (let node = parent(media); node; node = parent(node)) counts.set(node, (counts.get(node) || 0) + 1);
         }
       }
-      for (const {media, enclosing, recognized} of customVideos) {
+      for (const item of customVideos) {
+        const {media, enclosing, recognized} = item;
         if (recognized || !iconMedia(media)) continue;
         const scope = controlScope(media, null, true);
-        if (!scope.stage || counts.get(scope.stage) > 1) continue;
+        if (probe) item.missingControls = !scope.stage && !scope.blocked;
+        if (!scope.stage || counts.get(scope.stage) > 1 + scope.companions) continue;
         add(media, scope.stage, enclosing, media.paused ? 2 : 3, scope);
+      }
+    }
+    if (platform.channelLive?.(location.pathname)) {
+      const primary = candidates.filter(c => c.priority >= 0 && !isAuxiliary(c.media || c.player) &&
+        !inRegion(c.media || c.player, "ytd-video-preview,[data-preview]", /(?:^|[\s_-])preview(?:$|[\s_-])/i) &&
+        platform.allowsIdlessPlayer(c.player));
+      candidates.length = 0;
+      if (primary.length === 1) candidates.push(primary[0]);
+      if (successor !== candidates[0]) successor = null;
+    }
+    if (platform.id === "custom" && candidates.length > 1) {
+      const groups = new Map();
+      for (const c of candidates) {
+        if (c.ad || c.priority < 0 || !owners.has(c.player) || isAuxiliary(c.media)) continue;
+        if (!groups.has(c.player)) groups.set(c.player, []);
+        groups.get(c.player).push(c);
+      }
+      for (const group of groups.values()) {
+        if (group.length < 2) continue;
+        const main = group.filter(c => !companionSurface(c.media, true));
+        if (main.length !== 1 || !mainSurface(main[0].media)) continue;
+        for (const c of group) if (c !== main[0]) c.priority = 1;
       }
     }
     candidates.sort((a, b) => b.opaque - a.opaque || b.activeReel - a.activeReel ||
@@ -751,16 +1031,25 @@
     // explicit cycling but cannot open an independent window on its own.
     const best = candidates.find(c => !c.scope?.inferred || !inChat(c.media));
     if (active && !best) for (const host of shadowHosts) waitForShadow(host);
-    const waitingVideos = pendingNavigation && !candidates.length && !hiddenVisibility.size && !hiddenSizes.size &&
+    const waitingVideos = pendingNavigation && !components.size && !candidates.length && !hiddenVisibility.size && !hiddenSizes.size &&
       customVideos.length ? customVideos.map(({media, enclosing}) => ({ref: new WeakRef(media), enclosing})) : null;
-    return {roots, frames, candidates, best, hiddenPopovers, hiddenSizes, hiddenVisibility, waitingVideos};
+    // An ambiguous player or a visible toolbar rejected by the media-state
+    // guard will not become eligible just because the mouse moves.
+    const hover = !best && unmatched.some(({media, enclosing, missingControls}) => {
+      if (missingControls === false || !hoverCandidate(media, enclosing)) return false;
+      if (missingControls) return true;
+      const scope = controlScope(media, null, true);
+      return !scope.stage && !scope.blocked;
+    });
+    return {roots, frames, candidates, best, hiddenPopovers, hiddenSizes, hiddenVisibility, waitingVideos, successor, hover};
   }
 
   function explicitId(el) {
     return el?.getAttribute("data-video-id")?.trim() || el?.getAttribute("data-content-id")?.trim() ||
       (platform.id === "custom" ? el?.getAttribute("data-channel")?.trim() : null);
   }
-  function identity({player, media, stage}) {
+  function identity({player, media, stage, ad}) {
+    if (ad) return {contentId: ad.expected, fromRoute: true};
     const mediaId = explicitId(media);
     let domId = mediaId || explicitId(player);
     // A live stream's blob URL and tracks can both change on a quality
@@ -795,7 +1084,7 @@
       best, key, container, mediaPath: domPosition(best.media), auxiliary: platform.id === "custom" && isAuxiliary(best.media),
       slot: Array.prototype.indexOf.call(container.children, best.player),
       containerPath: domPosition(container), documentURL: best.player.ownerDocument.URL,
-      otherPlayers: new WeakSet(candidates.filter(c => c.player !== best.player).map(c => c.player))
+      otherPlayers: new WeakSet(candidates.filter(c => !c.ad && c.player !== best.player).map(c => c.player))
     };
   }
 
@@ -878,6 +1167,10 @@
 
   function onMetadata(event) {
     if (!active) return;
+    if (entry || (selection && adState(selection.best.player))) {
+      if (withinPlayer(event.target, (entry || selection.best).player)) checkEntry();
+      return;
+    }
     if (waitingForVideo(event.target)) return discoverSoon();
     if (!selection && !discovery?.best && platform.id === "custom" && event.target.localName === "video" &&
         event.target.isConnected && !isAuxiliary(event.target) &&
@@ -914,8 +1207,8 @@
     const {previous, expectedId, fromURL, frame, frameKey, expiresAt} = pendingNavigation;
     const returned = fromURL === (frameKey ?? url);
     const fromMain = !isAuxiliary(previous.best.media);
-    const candidates = result.candidates.filter(c => (!frame || c.media.ownerDocument === frame) &&
-      (!fromMain || !inFeed(c.media)));
+    const candidates = result.candidates.filter(c => (!frame || c.player.ownerDocument === frame) &&
+      (!fromMain || !inFeed(c.media || c.player)) && (!c.ad || !expectedId || c.ad.expected === expectedId));
     const old = previous.key;
     const sameNodes = c => c.media === previous.best.media && c.player === previous.best.player;
     const unchanged = (c, next) => sameNodes(c) && next.source === old.source && next.stream === old.stream;
@@ -941,7 +1234,7 @@
         if (fromMain && isAuxiliary(c.media)) return false;
         if (c.activeReel) return !sameNodes(c) && !identity(c).contentId;
         if (previous.otherPlayers.has(c.player)) return false;
-        if (!platform.allowsIdlessPlayer?.(c.player) && (expiresAt || c.media.localName !== "video")) return false;
+        if (!platform.allowsIdlessPlayer?.(c.player) && (expiresAt || c.media?.localName !== "video")) return false;
         const next = identity(c);
         return (!next.contentId || (platform.comparableIds && !platform.comparableIds(expectedId, next.contentId))) &&
           !unchanged(c, next);
@@ -956,7 +1249,7 @@
       // before the main player. Never let that preview end the transition.
       if (fromMain && isAuxiliary(c.media)) return false;
       return !previous.otherPlayers.has(c.player) ||
-        (location.pathname.startsWith("/shorts/") && c.media.paused === false);
+        (location.pathname.startsWith("/shorts/") && c.media?.paused === false);
     });
     if (!candidate) return null;
     const next = identity(candidate);
@@ -969,6 +1262,9 @@
 
   function chooseTarget(result) {
     if (pendingNavigation) return navigationTarget(result);
+    if (entryLost) return null;
+    const bound = entry || openingOwner;
+    if (bound) return result.successor || result.candidates.find(c => c.ad && c.player === bound.player) || null;
     if (!selection) {
       // On first open a playing sidebar preview can outrank a paused VOD.
       // Break ties within the top visibility/reel group, without reordering
@@ -986,13 +1282,15 @@
           c.priority >= 0 && !isAuxiliary(c.media));
         // A native controls attribute alone is no stronger than an inferred
         // button when the video has no source. Keep both for manual cycling.
-        return group.find(({media, player, scope}) => media.localName === "iframe" ||
+        return group.find(({media, player, scope, ad}) => ad || media.localName === "iframe" ||
           (media !== player && !scope?.inferred) || media.srcObject || media.currentSrc ||
           media.getAttribute("src")?.trim() || media.querySelector('source[src]:not([src=""])')) || group[0] || best;
       }
       return best;
     }
     const old = selection.best;
+    const midroll = result.candidates.find(c => c.ad && c.player === old.player);
+    if (midroll) return midroll;
     const exact = result.candidates.find(c => c.player === old.player && c.media === old.media);
     if (exact && sameVideo(exact)) return exact;
     // The original iframe URL must still match. A changed src is a new
@@ -1008,12 +1306,12 @@
   }
 
   function matchesSelection(candidate) {
-    return !selection.otherPlayers.has(candidate.player) && sameVideo(candidate) &&
+    return !candidate.ad && !selection.otherPlayers.has(candidate.player) && sameVideo(candidate) &&
       (candidate.player === selection.best.player || sameContainer(candidate));
   }
 
   function targetConnected(best) {
-    if (!best?.player.isConnected || !best.stage.isConnected || !best.media.isConnected) return false;
+    if (!best?.player.isConnected || !best.stage.isConnected || (best.media && !best.media.isConnected)) return false;
     let doc = document;
     for (const frame of best.enclosing) {
       if (!frame.isConnected || frame.ownerDocument !== doc) return false;
@@ -1021,7 +1319,7 @@
     }
     if (best.player.ownerDocument !== doc || best.stage.ownerDocument !== doc) return false;
     let found = false;
-    for (let el = best.media; el; el = parent(el)) {
+    for (let el = best.media || best.player; el; el = parent(el)) {
       if (el === best.player) found = true;
       if (el === best.stage) return found;
     }
@@ -1046,7 +1344,7 @@
     if (!best) return {roots: result.roots, frames: result.frames, best, hiddenPopovers: result.hiddenPopovers,
       hiddenSizes: result.hiddenSizes, hiddenVisibility: result.hiddenVisibility, waitingVideos: result.waitingVideos};
     const path = new Set();
-    for (let node = best.media; node; node = composedParent(node)) path.add(node);
+    for (let node = best.media || best.player; node; node = composedParent(node)) path.add(node);
     // Existing external shadows can receive stamped copies or portals.
     // Retain structural observation, but keep attribute checks on the path.
     return {path, roots: result.roots, frames: result.frames, best};
@@ -1165,7 +1463,7 @@
   }
   function mediaLayout(best, style) {
     const {media, stage: target, scope} = best;
-    if (media.localName !== "video") return;
+    if (media?.localName !== "video") return;
     for (const el of scope.excluded) if (withinPlayer(el, target)) style(el, {display: "none"});
     boxModel(target);
     const fills = new Map();
@@ -1558,7 +1856,7 @@
     const pathNode = bgParents.get(el.parentNode);
     if (!pathNode || !el.isConnected || el === pathNode || el === panel || !el.style ||
         portalOwners.has(el) || el.matches(protectedSiblings) ||
-        (discovery?.best?.media.controls && el.matches(".controls") && controlBranch(el) === "normal")) {
+        (discovery?.best?.media?.controls && el.matches(".controls") && controlBranch(el) === "normal")) {
       revealBackground(el);
     } else if (!bgStyles.has(el)) hideBackground(el);
   }
@@ -2045,7 +2343,7 @@
         return layout(best, intermediate);
       }
     }
-    if (best?.stage === best?.media && best?.media.localName === "video") style(best.media, video);
+    if (best?.stage === best?.media && best?.media?.localName === "video") style(best.media, video);
     // Keep only the visibility signal while the selected player is hidden,
     // so a second CSSOM edit can bring it back without a playback event.
     const tracked = best || (active && discovery?.hiddenVisibility?.size && selection?.best);
@@ -2548,6 +2846,7 @@
     const old = best.scope;
     if (!old || !targetConnected(best)) return false;
     const scope = controlScope(best.media, old.icons ? null : best.player, old.icons);
+    if (best.ad) useInnerStage(scope, best.player);
     if (old.icons && scope.stage !== best.player) return false;
     if (!isVisible(scope.stage)) return false;
     // A partial scan cannot disprove an established control relationship.
@@ -2582,7 +2881,11 @@
         transitionsDirty = false;
         for (const [el, watch] of visibilitySheets) syncVisibilityTransition(el, watch);
       }
-      if (visibilityDirty && best && !visiblePath(best.media, best.player, best.stage, best.enclosing)) {
+      if (visibilityDirty && entry && (entry.hidden.some(el => el.isConnected && isVisible(el) && !isCollapsed(el)) ||
+          entrySignalChanged())) {
+        entryDirty = update = true;
+      }
+      if (visibilityDirty && best && !visiblePath(best.media || best.player, best.player, best.stage, best.enclosing)) {
         needsDiscovery = true;
         update = true;
       }
@@ -2658,12 +2961,62 @@
       }
     }, Math.max(0, Math.ceil(transition.expiresAt - performance.now())));
   }
-  function selectMedia(manual, known) {
-    const result = scan(known);
+  const adEvents = ["playing", "ended", "emptied"];
+  const entryFilter = [...attributeFilter, ...(platform.discoveryAttributes || [])];
+  // Coalesce animations and UI classes on an ad path. Only a change of
+  // role, identity, visibility or usable size warrants rebuilding its layout.
+  const entryAttributes = new MutationObserver(changes => {
+    if (!entry) return;
+    if (changes.some(c => !visibilityAttributes.has(c.attributeName))) return checkEntry();
+    entry.checkSignals = true;
+    signalVisibility();
+  });
+  function entrySignal(el) {
+    return (adNode(el) ? 4 : 0) + (platform.mainVideo && el.matches(platform.mainVideo) ? 8 : 0) + surfaceSize(el);
+  }
+  function entrySignalChanged() {
+    if (!entry.checkSignals) return false;
+    entry.checkSignals = false;
+    for (const [el, value] of entry.signals) if (entrySignal(el) !== value) return true;
+    return false;
+  }
+  function checkEntry() {
+    if (!active || !discovery || pendingNavigation || entryLost) return;
+    entryDirty = true;
+    schedule();
+  }
+  function setEntry(next) {
+    entryAttributes.disconnect();
+    if (entry && entry.player !== next?.player) {
+      for (const type of adEvents) entry.player.removeEventListener(type, checkEntry, true);
+    }
+    if (!next?.waiting) {
+      clearTimeout(entryDeadline);
+      entryDeadline = 0;
+    } else if (!entryDeadline) {
+      // A single grace period for the gap between the two presentations.
+      // Expiry releases the shell, never another player's sidebar preview.
+      entryDeadline = setTimeout(() => {
+        if (!entry?.waiting || !active) return;
+        setEntry(null);
+        entryLost = true;
+        entryDirty = true;
+        schedule();
+        showNotice("광고 후 본영상을 찾지 못했습니다. 본영상을 다시 선택하세요.");
+      }, 30000);
+    }
+    if (next && entry?.player !== next.player) {
+      for (const type of adEvents) next.player.addEventListener(type, checkEntry, true);
+    }
+    entry = next;
+    entryDirty = false;
+  }
+  function selectMedia(manual, known, local) {
+    const result = scan(known, local);
     const {candidates} = result;
     let best = chooseTarget(result);
     if (manual && candidates.length > 1) {
-      const index = candidates.findIndex(c => c.media === manual.media);
+      const index = candidates.findIndex(c => c.media === manual.media && (c.media || c.player === manual.player));
       if (index >= 0) {
         // Prefer a playing main video on the first request. Subsequent
         // requests must also reach the third or fourth candidate.
@@ -2672,9 +3025,15 @@
         best = larger || candidates[(index + 1) % candidates.length];
       }
     }
-    if (best && !pendingNavigation) {
+    if (!best && entry) entryLost = true;
+    const others = local && (selection?.otherPlayers || entry?.otherPlayers);
+    if (best?.ad) best.ad.otherPlayers = others || new WeakSet(
+      candidates.filter(c => !c.ad && c.player !== best.player).map(c => c.player));
+    setEntry(best?.ad || null);
+    if (best && !best.ad && !pendingNavigation) {
       const cycling = !!manual || (selection?.cycling && selection.best.media === best.media);
       selection = remember(best, candidates);
+      if (others) selection.otherPlayers = others;
       selection.cycling = cycling;
     }
     discovery = watchScope(result, best);
@@ -2682,7 +3041,9 @@
     return candidates.length;
   }
   function reselect() {
-    const previous = {media: discovery?.best?.media, cycling: selection?.cycling};
+    const previous = {media: discovery?.best?.media, player: discovery?.best?.player, cycling: selection?.cycling};
+    setEntry(null);
+    entryLost = false;
     selection = pendingNavigation = null;
     clearTimeout(navigationTimer);
     // Measure original sizes, not the outgoing player's full-window rectangle.
@@ -2715,6 +3076,8 @@
       needsDiscovery = true;
     }
     if (url !== pageURL) {
+      setEntry(null);
+      entryLost = false;
       const previous = !expired && (selection || pendingNavigation?.previous);
       if (previous) {
         pendingNavigation = {previous, fromURL: pendingNavigation?.frame ? url : pendingNavigation?.fromURL ?? url,
@@ -2741,14 +3104,25 @@
         } else if (pendingNavigation) pendingNavigation.frame = frame;
       }
     }
-    if (needsDiscovery || !discovery || (discovery.best && !targetConnected(discovery.best))) {
+    if (entry && (pendingNavigation || entry.player.ownerDocument !== entry.document ||
+        entry.route !== navigationKey(new URL(entry.document.URL)))) {
+      setEntry(null);
+      entryLost = !pendingNavigation;
+      needsDiscovery = true;
+    }
+    const local = entry || (entryDirty && discovery?.best);
+    if (local && !pendingNavigation && targetConnected({player: local.player, stage: local.player, enclosing: local.enclosing}) &&
+        (entryDirty || needsDiscovery || !targetConnected(discovery.best))) {
+      selectMedia(null, null, local);
+    } else if (needsDiscovery || !discovery || (discovery.best && !targetConnected(discovery.best))) {
       selectMedia();
     } else if (pendingNavigation && discovery.metadataReady) {
       selectMedia(null, discovery);
     }
     if (transition !== pendingNavigation) watchNavigation();
     const result = discovery;
-    if (requirePlayer && !result.best) throw new Error("영상 창을 여는 동안 플레이어가 사라졌습니다. 다시 시도하세요.");
+    if (requirePlayer && !result.best) throw new Error(openingOwner ? entryChanged :
+      "영상 창을 여는 동안 플레이어가 사라졌습니다. 다시 시도하세요.");
     // Only external removals should retry a failed promotion. Layout itself can
     // add and remove the attribute synchronously when native showPopover throws.
     waitingPopovers.disconnect();
@@ -2944,6 +3318,10 @@
         onSheetChange();
       }
       if (el === best?.media) discover = true;
+      if (best && !entryDirty && (entry || best.player !== best.media) &&
+          (attributes || el.localName === "video") && withinPlayer(el, best.player) &&
+          (entry && el.localName === "video" || imaFrame(el) || el.matches(adLayers)) &&
+          (entry || trustedOwner(best.player))) checkEntry();
       if (scope && !controlsDirty) {
         if (checkHints && (attributes || el.localName === "button" || el.localName.startsWith("media-")) &&
             el.matches(controlHints)) checkControls();
@@ -2976,6 +3354,7 @@
     return discover;
   }
   function isLateControl(el) {
+    if (el.localName === platform.vime?.ui && vimeOwner(el)) return true;
     if (!el.matches(controlHints) && !(platform.id === "custom" && el.matches(iconActions))) return false;
     for (let node = parent(el); node && node !== el.ownerDocument.body; node = parent(node)) {
       if (node.querySelector("video") || shadowOf(node)?.querySelector("video")) return true;
@@ -2994,7 +3373,7 @@
     const video = el.localName === "video", frame = el.localName === "iframe";
     if (!video && !frame && !el.matches(platform.players.join(",")) &&
         !(platform.identityContainer && el.matches(platform.identityContainer))) return false;
-    if (isPreview(el)) return false;
+    if (isPreview(el) || inAdRegion(el)) return false;
     if (isAuxiliary(el)) {
       // A dedicated player may itself be mounted in an aside. Only its
       // exact destination ID can justify a scan, whether the change came
@@ -3005,7 +3384,7 @@
       return !!match && match.player.matches(platform.players.join(",")) &&
         identity({...match, media}).contentId === pendingNavigation.expectedId;
     }
-    if (video) return !!playerForVideo(el);
+    if (video) return !!vimeOwner(el) || !!playerForVideo(el);
     return !frame || matchesPlatformFrame(el);
   }
   function onChanges(changes) {
@@ -3060,12 +3439,19 @@
     else if (removed) pruneMenus();
     if ((added || removed) && (openPortals.size || portalOwners.size)) refreshPortals();
     if (siblings) for (const node of siblings) updateSibling(node);
+    if (entry && removed && [...entry.videos, ...entry.ads, ...entry.layers].some(el =>
+        !el.isConnected || !withinPlayer(el, entry.player))) checkEntry();
     if (discover) return discoverSoon();
     for (const change of changes) {
       // A removed badge has lost its auxiliary ancestors by delivery time.
       // The childList pass above already handled removal of the selected path.
       if (change.type === "attributes" && !change.target.isConnected && !attributeTargets.has(change.target)) continue;
       if (change.type === "attributes" && attributeTargets.has(change.target)) {
+        if (best && ["class","id","data-ad","data-ad-id"].includes(change.attributeName)) {
+          if (change.target === best.player && adState(best.player) !== !!entry?.state &&
+              (entry || trustedOwner(best.player))) checkEntry();
+          else if (adNode(change.target)) discover = true;
+        }
         if (visibilityAttributes.has(change.attributeName) || change.attributeName === "id") transitionsDirty = true;
         if (panel && !panel.inert && (change.target === document.body || change.target === document.documentElement) &&
             (change.attributeName === "style" || change.attributeName === "class")) syncPanelZoom();
@@ -3108,6 +3494,7 @@
         return discoverSoon();
       }
     }
+    if (discover) discoverSoon();
   }
 
   function onSlotChange(event) {
@@ -3118,7 +3505,7 @@
     // video. Only a changed composed ancestry invalidates the selection.
     if (attributeTargets.has(slot) || slot.assignedNodes?.().some(node => attributeTargets.has(node))) {
       let size = 0;
-      for (let node = best.media; node; node = composedParent(node)) {
+      for (let node = best.media || best.player; node; node = composedParent(node)) {
         if (!discovery.path.has(node)) return discoverSoon();
         size++;
       }
@@ -3155,7 +3542,7 @@
   }
   function syncObservers(result) {
     const media = result.best?.media;
-    watchFrameNavigation(media?.ownerDocument ?? pendingNavigation?.frame ?? selection?.best.media.ownerDocument,
+    watchFrameNavigation(result.best?.player.ownerDocument ?? pendingNavigation?.frame ?? selection?.best.media.ownerDocument,
       media?.contentDocument);
     watchControls(result.best?.scope);
     if (result.best?.stage && !result.best.layoutFailed && menuStage !== result.best.stage) {
@@ -3179,7 +3566,18 @@
       }
       if (pendingShadowHosts.size) startShadowChecks();
       else cancelShadowChecks();
-      waitingSizes.observe(result.best.media);
+      waitingSizes.observe(media || result.best.player);
+      if (entry) {
+        for (const el of entry.collapsed) waitingSizes.observe(el);
+        for (const child of [...entry.videos, ...entry.ads, ...entry.layers]) {
+          for (let node = child; node && node !== entry.player; node = parent(node)) {
+            if (node !== media && !applied.has(node) && !entry.signals.has(node)) {
+              entry.signals.set(node, entrySignal(node));
+              entryAttributes.observe(node, {attributes: true, attributeFilter: entryFilter});
+            }
+          }
+        }
+      }
       for (const frame of result.best.enclosing) waitingSizes.observe(frame);
     } else {
       waitForShadow(selection?.container);
@@ -3207,7 +3605,7 @@
       for (const [root, observer] of observers) observer.observe(root, rootOptions);
     }
     const targets = new Set();
-    for (let node = result.best?.media; node; node = composedParent(node)) {
+    for (let node = media || result.best?.player; node; node = composedParent(node)) {
       if (node.nodeType === Node.ELEMENT_NODE) targets.add(node);
     }
     if (!result.best) {
@@ -3265,6 +3663,9 @@
   }
   function stop(event) {
     sessionId++;
+    setEntry(null);
+    openRequest = openingOwner = null;
+    entryLost = false;
     if (resizeFrame) cancelAnimationFrame(resizeFrame);
     resizeFrame = 0;
     resizeBefore.clear();
@@ -3436,11 +3837,14 @@
   function ownsFullscreen(path) {
     const target = discovery?.best?.stage;
     if (!target) return false;
+    const vimeControl = target.localName === platform.vime?.player && path.find(el =>
+      el.localName === platform.vime.fullscreen && vimeOwner(el) === target);
+    if (vimeControl && vimeControl.matches("[disabled],[aria-disabled=true]")) return false;
     // Prefer the actual action over a nested decorative icon. Plain
     // div/span controls need a recognized label or an adapter selector.
     const button = path.find(el => el.matches?.('button,[role=button],input[type=button],a[href]')) ||
       path.find(el => el.matches?.(platform.fullscreenButton) ||
-        (el.matches?.("div,span") && discovery.best.scope?.watched.has(el) && controlKind(el) === "screen"));
+        (el.matches?.("div,span") && discovery.best.scope?.watched.has(el) && controlKind(el) === "screen")) || vimeControl;
     if (!button || !withinPlayer(button, target) || inChat(button) || button.matches(':disabled,[aria-disabled=true]') ||
         path.some(el => el !== target && !isPlayerDialog(el) &&
           el.matches?.('dialog,[role=dialog],[role=menu],[role=listbox],[role=slider],[role=menuitem]'))) return false;
@@ -3450,6 +3854,7 @@
     // A web component may put the action on its host and use an unlabelled
     // shadow button. Never infer it from a child icon or override a label.
     if (kind || button.getAttribute("aria-label") || button.title) return false;
+    if (vimeControl) return true;
     const host = path.find(el => el.matches?.(platform.fullscreenButton) && shadowOf(el) && withinPlayer(button, el));
     return host && withinPlayer(host, target) && !host.matches("[disabled],[aria-disabled=true]") && controlKind(host) === "screen";
   }
@@ -3464,7 +3869,7 @@
     event.stopImmediatePropagation();
   }
   function measureWindow() {
-    const media = discovery?.best?.media;
+    const media = entry ? null : discovery?.best?.media;
     let ratio = null;
     if (media?.localName === "video") {
       const {videoWidth, videoHeight} = media;
@@ -3490,7 +3895,7 @@
         return respond(method === "reselect" ? reselect() : toggleBgBypass());
       }
       const result = {ok: true, customOrigin: siteOrigin};
-      if (msg.method === "probe") globalThis.broadcastPlayer.probe();
+      if (msg.method === "probe") result.requestId = globalThis.broadcastPlayer.probe();
       else if (msg.method === "open" || msg.method === "start" || msg.method === "config") {
         if ("hideHint" in msg) configureHint(msg.hideHint === true);
         const suspend = msg.suspend ?? msg.suspendBg;
@@ -3499,7 +3904,7 @@
           if (active) syncBackground(discovery?.best);
         }
         if (msg.method !== "config") {
-          if (!active) globalThis.broadcastPlayer.start(msg.method === "open");
+          if (!active) globalThis.broadcastPlayer.start(msg.method === "open", msg.requestId);
           if (msg.method === "open" && discovery?.best?.layoutFailed) throw new Error(noLayoutSpace);
           result.metrics = measureWindow();
         }
@@ -3517,7 +3922,11 @@
         mark(msg.token);
       } else if (msg.method === "unmark") unmark();
       else if (msg.method === "stop") stop();
-      else if (msg.method === "ready") result.instance = stamp;
+      else if (msg.method === "ready") {
+        result.instance = stamp;
+        if (entry) result.entry = entry.waiting ? "waiting" : "playing";
+        else if (entryLost) result.entry = "lost";
+      }
       else throw new Error("알 수 없는 플레이어 작업입니다.");
       respond({...result, active, bgBypass});
     } catch (error) { respond({ok: false, message: error.message}); }
@@ -3541,15 +3950,44 @@
   }
   chrome.runtime.onMessage.addListener(onPlayerMessage);
   chrome.runtime.onMessage.addListener(onRemove);
+  const entryChanged = "광고 전환 중 원래 플레이어가 사라졌습니다. 본영상이 표시되면 다시 시도하세요.";
+  let requestNumber = 0;
   globalThis.broadcastPlayer = {
     probe() {
+      openRequest = null;
       try {
-        if (!scan().best) throw new Error("조작 가능한 플레이어를 찾지 못했습니다. 영상 페이지에서 플레이어가 표시된 뒤 다시 시도하세요.");
+        const result = scan(null, null, true);
+        const best = active ? result.best : chooseTarget(result);
+        if (!best && result.hover) throw new Error("영상 위에 마우스를 올려 재생 조작부가 표시된 뒤 다시 시도하세요.");
+        if (!best) throw new Error("조작 가능한 플레이어를 찾지 못했습니다. 본영상이나 플레이어가 표시된 뒤 다시 시도하세요.");
+        if (active || !trustedOwner(best.player)) return;
+        // No observers or timers in a normal tab. A stale request holds
+        // only weak DOM references and cannot authorize a different page.
+        const doc = best.player.ownerDocument;
+        openRequest = {id: stamp + "-" + ++requestNumber, expires: performance.now() + 10000,
+          document: new WeakRef(doc), route: navigationKey(new URL(doc.URL)),
+          url: navigationKey(new URL(location.href)), player: new WeakRef(best.player),
+          enclosing: best.enclosing.map(el => new WeakRef(el)), expected: identity(best).contentId || ownerKey(best.player),
+          slot: best.ad?.slot, initial: best.ad ? null : new WeakRef(best.media)};
+        return openRequest.id;
       } finally {
         if (active) syncBackground(discovery?.best);
       }
     },
-    start(requirePlayer) {
+    start(requirePlayer, requestId) {
+      const request = openRequest;
+      openRequest = null;
+      if (requestId !== undefined) {
+        const player = request?.player.deref();
+        if (!request || request.id !== requestId || performance.now() > request.expires ||
+            request.url !== navigationKey(new URL(location.href)) || !player?.isConnected ||
+            player.ownerDocument !== request.document.deref() ||
+            request.route !== navigationKey(new URL(player.ownerDocument.URL))) {
+          throw new Error(entryChanged);
+        }
+        openingOwner = {player, enclosing: request.enclosing.map(ref => ref.deref()),
+          expected: request.expected, slot: request.slot, initial: request.initial?.deref()};
+      }
       // An idle pagehide listener delays Chrome's normal window teardown. Do
       // not let a restore move a tab into an already closing source window.
       window.addEventListener("pagehide", stop);
@@ -3559,6 +3997,7 @@
       window.navigation?.addEventListener("currententrychange", schedule);
       try { refresh(requirePlayer); }
       catch (error) { stop(); throw error; }
+      finally { openingOwner = null; }
     },
     stop
   };

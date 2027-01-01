@@ -67,6 +67,7 @@ async function exerciseSessionEdges() {
   try {
     context.setDefaultTimeout(5000);
     const {worker, id: extensionId} = await loadPlatforms(context, ["custom.example", "www.youtube.com",
+      "play.sooplive.co.kr", "vod.sooplive.co.kr",
       "chzzk.naver.com", "play.sooplive.com", "vod.sooplive.com", "www.twitch.tv", "player.twitch.tv", "clips.twitch.tv"]);
     await exercisePlayerTools(context, worker, extensionId);
     for (const scenario of [backgroundRoundTrip, shadowBackground, backgroundNavigation, measureBackground,
@@ -3834,6 +3835,589 @@ async function exercisePlayerZoom(fixture) {
   console.log("PASS PL-07 promoted frames use the outer hover band at 75% and 150% CSS zoom");
 }
 
+async function exerciseEntryAds(fixture) {
+  const css = '<style>article{position:relative;width:640px;height:360px}' +
+    'video,iframe,.ad-overlay{width:480px;height:270px} .ad-overlay,iframe{position:absolute;inset:0;z-index:5}' +
+    '#skip{position:absolute;left:80px;top:130px;z-index:9}</style>';
+  const skip = '<button id="skip" onclick="window.skips=(window.skips||0)+1">Skip</button>';
+  const ima = '<iframe src="https://imasdk.googleapis.com/js/core/bridge.html"></iframe>';
+  const main = '<video id="main" class="webplayer-internal-video"></video>';
+  const stream = async el => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 320;
+    canvas.height = 180;
+    el.muted = true;
+    el.srcObject = canvas.captureStream(5);
+    canvas.getContext("2d").fillRect(0, 0, 320, 180);
+    await el.play();
+  };
+  const enlarged = page => page.waitForFunction(() => {
+    const video = document.querySelector("article:popover-open video:not(.ad-video)");
+    return video && video.style.getPropertyPriority("width") === "important" && video.offsetWidth > 640;
+  });
+  for (const [route, attrs, state, overlay] of [
+    ["www.youtube.com/watch?v=main", 'id="movie_player"', "ad-showing", '<div class="ytp-ad-module"></div>'],
+    ["www.youtube.com/watch?v=interrupt", 'id="movie_player"', "ad-interrupting", ""],
+    ["www.twitch.tv/main", 'data-a-target="video-player"', "", '<div class="ad-banner" data-a-target="video-ad-label">Ad</div>'],
+    ["custom.example/vjs", 'class="video-js"', "vjs-ad-playing", ""],
+    ["custom.example/loading", 'class="video-js"', "vjs-ad-loading", ""],
+    ["custom.example/jw", 'class="jwplayer"', "jw-flag-ads", ""],
+    ["custom.example/bitmovin", 'class="bitmovinplayer-container"', "ad-showing", ""],
+    ["custom.example/oven", 'class="ovenplayer"', "ad-playing", ""],
+    ["custom.example/fluid", 'class="fluid_video_wrapper"', "has-ad", ""]
+  ]) {
+    await fixture(route, css + '<article ' + attrs + '><video id="spot" muted></video>' + overlay + skip +
+      '</article><video controls width=700></video>', async ({page, player, toggle}) => {
+      if (state) await page.locator("article").evaluate((el, state) => el.classList.add(state), state);
+      await page.locator("#spot").evaluate(stream);
+      assert.equal((await player("probe")).ok, true);
+      assert.equal((await toggle()).active, true);
+      await page.locator("article:popover-open #skip").click();
+      assert.equal(await page.evaluate(() => window.skips), 1);
+      await page.locator("article").evaluate((el, {state, main}) => {
+        if (state) el.classList.remove(state);
+        el.querySelector("video").srcObject.getTracks().forEach(t => t.stop());
+        el.innerHTML = main;
+      }, {state, main});
+      await page.locator("#main").evaluate(stream);
+      await enlarged(page);
+      assert.equal((await player("ready")).entry, undefined);
+      assert.equal((await toggle()).active, false);
+      console.log("PASS entry ad keeps the real popup, skip click and replacement broadcast on " + route);
+    });
+  }
+
+  await fixture("www.youtube.com/watch?v=main", css + '<article id="movie_player" class="ad-showing">' +
+    '<video id="spot" data-video-id="main"></video><video id="main" data-video-id="main"></video>' +
+    '<div class="ytp-ad-module"><div class="ytp-ad-player-overlay">' + skip + '</div></div></article>',
+    async ({page, player, evaluate}) => {
+      await trackPlayerResources(evaluate);
+      await page.locator("#spot").evaluate(stream);
+      assert.equal((await player("open")).ok, true);
+      assert.deepEqual(await player("reselect"), {ok:true, selected:true, count:1});
+      assert.equal((await player("ready")).entry, "playing");
+      assert.equal(await page.locator("#spot").evaluate(el => el.style.width), "");
+      await page.locator("article:popover-open #skip").click();
+      await evaluate("cost.scans=0");
+      await page.locator("article").evaluate(el => {
+        el.classList.remove("ad-showing");
+        el.querySelector(".ytp-ad-module").replaceChildren();
+        el.querySelector("#spot").remove();
+      });
+      await page.locator("#main").evaluate(stream);
+      await enlarged(page);
+      assert.equal((await player("ready")).entry, undefined);
+      assert.equal(await evaluate("cost.scans"), 0);
+      assert.deepEqual(await evaluate("broadcastPlayer.stop(); [...resources(), styleEntries()]"), [0, 0, 0, 0]);
+      console.log("PASS two YouTube videos sharing a watch ID form one provisional candidate and an empty module releases it");
+    });
+
+  for (const [route, shell, layer, original, style] of [
+    ["chzzk.naver.com/live/entry", 'class="pzp pzp-pc"', "pzp-pc__ad", main, "display:none"],
+    ["play.sooplive.com/main/123", 'id="player"', "ad_area", '<div id="videoLayer"><video id="livePlayer"></video></div>', "visibility:hidden"],
+    ["vod.sooplive.com/player/123", 'id="player"', "", '<div id="videoLayer"><video id="livePlayer"></video></div>', "width:0;height:0"]
+  ]) {
+    await fixture(route, css + '<article ' + shell + '>' + original +
+      '<div id="adLayer" class="' + layer + '"><video class="ad-video" id="adPlayer"></video>' + skip + '</div></article>',
+      async ({page, player, evaluate}) => {
+        await trackPlayerResources(evaluate);
+        const content = page.locator("article video").first();
+        await content.evaluate((el, style) => el.style.cssText = style, style);
+        await page.locator("#adPlayer").evaluate(stream);
+        const open = await player("open");
+        assert.ok(open.ok, open.message);
+        assert.equal(open.metrics.ratio, null);
+        assert.equal(await content.evaluate(el => el.style.getPropertyPriority("width")), "");
+        await page.locator("article:popover-open #skip").click();
+        assert.equal(await page.evaluate(() => window.skips), 1);
+        await evaluate("cost.scans=0");
+        await page.locator("#adLayer").evaluate(el => el.remove());
+        await page.waitForTimeout(320);
+        assert.equal((await player("ready")).entry, "waiting");
+        await content.evaluate(el => el.removeAttribute("style"));
+        await enlarged(page);
+        assert.equal(await evaluate("cost.scans"), 0);
+        assert.deepEqual(await evaluate("broadcastPlayer.stop(); [...resources(), styleEntries()]"), [0, 0, 0, 0]);
+        console.log("PASS entry ad shell and delayed " + style + " broadcast recover locally on " + route);
+      });
+  }
+
+  for (const [surface, description] of [[ima, "cross-origin IMA"], ['<div class="ad-overlay"></div>', "HTML"]]) {
+    await fixture("chzzk.naver.com/live/overlay", css + '<article class="pzp">' + surface + skip + '</article>',
+      async ({page, player}) => {
+        const opened = await player("open");
+        assert.ok(opened.ok, opened.message);
+        assert.equal(opened.metrics.ratio, null);
+        await page.locator("article:popover-open #skip").click();
+        assert.equal(await page.evaluate(() => window.skips), 1);
+        await page.locator("article").evaluate((el, main) => el.innerHTML = main, main);
+        await enlarged(page);
+        console.log("PASS trusted " + description + " entry surface hands off without an attached initial video");
+      });
+  }
+
+  await fixture("chzzk.naver.com/live/ended", css + '<article class="pzp">' +
+    '<video hidden id="main" class="webplayer-internal-video"></video><div class="pzp-pc__ad">' +
+    '<video class="ad-video" muted></video></div></article>', async ({page, player, evaluate}) => {
+    await page.evaluate(createClipURLs);
+    await trackPlayerResources(evaluate);
+    await page.evaluate(async () => {
+      const spot = document.querySelector(".ad-video");
+      const main = document.querySelector("#main");
+      spot.onended = () => {
+        spot.parentElement.style.opacity = "0";
+        main.hidden = false;
+        main.muted = true;
+        main.src = otherURL;
+        main.play();
+      };
+      spot.playbackRate = .5;
+      spot.src = clipURL;
+      await spot.play();
+    });
+    const opened = await player("open");
+    assert.ok(opened.ok, opened.message);
+    assert.equal(opened.metrics.ratio, null);
+    await evaluate("cost.scans=0");
+    await page.waitForFunction(() => document.querySelector(".ad-video").ended);
+    await enlarged(page);
+    assert.equal((await player("ready")).entry, undefined);
+    assert.equal(await evaluate("cost.scans"), 0);
+    assert.deepEqual(await evaluate("broadcastPlayer.stop(); [...resources(), styleEntries()]"), [0, 0, 0, 0]);
+    console.log("PASS natural VP8 ad ending with a retained transparent layer enlarges the new blob without scanning");
+  });
+
+  await fixture("chzzk.naver.com/live/identity", css + '<article class="pzp" data-content-id="A">' + ima +
+    '</article><aside><video controls></video></aside>', async ({page, player, evaluate}) => {
+    await trackPlayerResources(evaluate);
+    assert.equal((await player("open")).ok, true);
+    await evaluate("cost.scans=0");
+    const article = page.locator("article");
+    for (const html of [main.replace("<video", '<video data-video-id="B"'), main + main]) {
+      await article.evaluate((el, html) => el.innerHTML = html, html);
+      await page.waitForTimeout(320);
+      assert.equal((await player("ready")).entry, "waiting");
+      assert.equal(await article.locator("video").evaluateAll(nodes =>
+        nodes.some(v => v.style.getPropertyPriority("width"))), false);
+      assert.equal(await page.locator("aside :popover-open").count(), 0);
+    }
+    await article.locator("video").last().evaluate(el => el.remove());
+    await enlarged(page);
+    assert.equal((await player("ready")).entry, undefined);
+    assert.equal(await evaluate("cost.scans"), 0);
+    await article.evaluate(el => el.innerHTML = '<video data-video-id="B"></video>');
+    await page.waitForFunction(() => !document.querySelector("article:popover-open"));
+    assert.equal(await page.locator("aside :popover-open").count(), 0);
+    console.log("PASS conflicting and duplicate entry candidates wait, a unique broadcast inherits only once");
+  });
+
+  await fixture("custom.example/ima", css + '<article class="video-js" data-content-id="M">' + ima + skip +
+    '</article>', async ({page, player}) => {
+    const request = await player("probe");
+    assert.ok(request.requestId);
+    const opened = await player("open", {requestId: request.requestId});
+    assert.equal(opened.ok, true);
+    assert.equal(opened.metrics.ratio, null);
+    await page.locator("article:popover-open #skip").click();
+    await page.locator("article").evaluate((el, main) => el.innerHTML = main, main);
+    await enlarged(page);
+    assert.equal((await player("ready")).entry, undefined);
+    console.log("PASS an identified Custom shell owns IMA without an attached original");
+  });
+
+  await fixture("chzzk.naver.com/live/visible", css + '<article class="pzp">' + main + ima + skip +
+    '</article>', async ({page, player, evaluate}) => {
+    await trackPlayerResources(evaluate);
+    assert.equal((await player("open")).ok, true);
+    await enlarged(page);
+    assert.equal((await player("ready")).entry, "playing");
+    assert.equal(await page.locator("#main").evaluate(el => el.paused && !el.currentSrc), true);
+    await page.locator("#skip").click();
+    assert.equal(await page.evaluate(() => window.skips), 1);
+    await page.locator("article").evaluate(el => el.replaceChildren());
+    await page.waitForTimeout(320);
+    assert.equal((await player("ready")).entry, "waiting");
+    assert.deepEqual(await evaluate("broadcastPlayer.stop(); [...resources(), styleEntries()]"), [0, 0, 0, 0]);
+    console.log("PASS an unloaded original stays enlarged under IMA and stopping in the gap releases all resources");
+  });
+
+  await fixture("chzzk.naver.com/live/retained", css + '<style>#main{visibility:hidden}</style>' +
+    '<article class="pzp">' + main + '<video class="ad-video"></video></article>', async ({page, player, evaluate}) => {
+    await trackPlayerResources(evaluate);
+    await page.locator(".ad-video").evaluate(stream);
+    assert.equal((await player("open")).ok, true);
+    await evaluate("cost.scans=0");
+    await page.locator("#main").evaluate(stream);
+    await page.waitForTimeout(350);
+    assert.equal(await page.locator("#main").evaluate(el => el.style.width), "");
+    await page.evaluate(() => {
+      document.querySelector(".ad-video").style.opacity = "0";
+      document.styleSheets[1].deleteRule(0);
+    });
+    await enlarged(page);
+    assert.equal((await player("ready")).entry, undefined);
+    assert.equal(await evaluate("cost.scans"), 0);
+    assert.deepEqual(await evaluate("broadcastPlayer.stop(); [...resources(), styleEntries()]"), [0, 0, 0, 0]);
+    console.log("PASS a still playing ad cannot pin the broadcast after CSS visibility recovery");
+  });
+
+  await fixture("custom.example/standalone", css + '<main></main>', async ({page, player}) => {
+    const tests = [
+      '<aside class="ad-slot"><video controls></video></aside>',
+      '<article data-ad-id="A"><div class="video-js"><video></video></div></article>',
+      '<div class="ad-banner"><video controls></video></div>',
+      '<div class="video-js ad-slot vjs-ad-playing"><video controls></video></div>',
+      '<div class="sidebar"><div class="video-js vjs-ad-playing"><video controls></video></div></div>',
+      '<div class="video-js"><div class="ad-banner"><video controls></video></div></div>',
+      '<div class="ad-slot"><iframe srcdoc="&lt;video controls&gt;&lt;/video&gt;"></iframe></div>',
+      '<iframe class="ad-banner" src="https://www.youtube.com/embed/main"></iframe>',
+      '<div class="video-js"><article data-ad-id="A"><video controls></video></article></div>',
+      '<div class="video-js">' + ima + '</div>',
+      '<dialog open class="advertisement"><div class="jwplayer"><video></video></div></dialog>',
+      '<div data-ad><video></video><button title="Fullscreen"></button></div>',
+      '<section id="adPlayer"><video controls></video></section>', ima
+    ];
+    for (const html of tests) {
+      await page.locator("main").evaluate((el, html) => el.innerHTML = html, html);
+      assert.equal((await player("probe")).ok, false, html);
+      assert.equal((await player("open")).ok, false, html);
+    }
+    await page.locator("main").evaluate((el, html) => el.innerHTML = html,
+      '<article class="video-js">' + main + '</article>' + tests.join(""));
+    assert.equal((await player("open")).ok, true);
+    assert.deepEqual(await player("reselect"), {ok:true, selected:true, count:1});
+    await enlarged(page);
+    console.log("PASS standalone sidebar, article, banner, dialog, native and IMA ads cannot open or enter cycling");
+  });
+
+  await fixture("custom.example/midroll", css + '<article class="video-js">' + main + '</article><aside></aside>',
+    async ({page, player, evaluate}) => {
+      await trackPlayerResources(evaluate);
+      await page.evaluate(createClipURLs);
+      await page.locator("#main").evaluate(el => { el.src = clipURL; });
+      assert.equal((await player("open")).ok, true);
+      await page.locator("article").evaluate(el => {
+        el.classList.add("vjs-ad-playing");
+        el.querySelector("video").hidden = true;
+        el.insertAdjacentHTML("beforeend", '<div class="ad-overlay"></div>');
+      });
+      await page.waitForTimeout(300);
+      assert.equal((await player("ready")).entry, "playing");
+      await evaluate('cost.scans=cost.width=cost.polls=0;' +
+        'const read=CSSStyleDeclaration.prototype.getPropertyValue;' +
+        'CSSStyleDeclaration.prototype.getPropertyValue=function(k){if(k==="width")cost.width++;return read.call(this,k)};' +
+        'const interval=setInterval; window.setInterval=(...args)=>{cost.polls++;return interval(...args)};0');
+      await page.evaluate(async () => {
+        for (let i=0;i<5;i++) {
+          document.querySelector("aside").append(document.createElement("span"));
+          const badge = document.createElement("span");
+          badge.className = "badge";
+          document.querySelector(".ad-overlay").append(badge);
+          document.querySelector("article").classList.toggle("controls-visible");
+          document.querySelector(".ad-overlay").classList.toggle("controls-visible");
+          document.querySelector("#main").classList.toggle("controls-visible");
+          await new Promise(ok => setTimeout(ok, 155));
+        }
+      });
+      assert.deepEqual(await evaluate("[cost.scans,cost.width,cost.polls]"), [0,0,0]);
+      await page.locator("article").evaluate(async el => {
+        for (let i=0;i<40;i++) {
+          el.style.setProperty("--playback-tick", String(i));
+          await new Promise(ok => setTimeout(ok, 10));
+        }
+      });
+      await page.waitForTimeout(200);
+      const reads = await evaluate("cost.width");
+      assert.ok(reads > 0 && reads < 20, "entry style reads " + reads);
+      await page.locator("article").evaluate(el => {
+        el.classList.remove("vjs-ad-playing");
+        el.querySelector(".ad-overlay").remove();
+        el.querySelector("video").hidden = false;
+      });
+      await enlarged(page);
+      assert.equal((await player("ready")).entry, undefined);
+      assert.equal(await evaluate("cost.scans"), 0);
+      assert.deepEqual(await evaluate("broadcastPlayer.stop(); [...resources(), styleEntries()]"), [0, 0, 0, 0]);
+      console.log("PASS midroll preserves original selection, zero scans, UI reads, polling or retained resources, playback width reads " + reads);
+    });
+}
+
+async function exerciseSpecialPlayers(fixture) {
+  const css = '<style>article,vm-player{display:block;position:relative;width:640px;height:360px}' +
+    'video{display:block;width:100%;height:100%}video[hidden]{display:none} #aux{position:absolute;inset:0;pointer-events:none}' +
+    '.row{position:absolute;bottom:0;left:0;display:flex;z-index:2}button{width:46px;height:36px}</style>';
+  const video = '<video id=main></video>';
+  const icon = '<svg width=20 height=20><circle cx=10 cy=10 r=8></circle></svg>';
+  const icons = '<div class=row><button>' + icon + '</button><button id=mute ' +
+    'onclick="if(event.isTrusted)window.hits++">' + icon + '</button></div>';
+  const named = icons.replace("<button>", "<button aria-label=Play>").replace("id=mute", "id=mute aria-label=Mute");
+  const stream = async (el, portrait) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = portrait ? 180 : 320;
+    canvas.height = portrait ? 320 : 180;
+    el.muted = true;
+    el.srcObject = canvas.captureStream(5);
+    canvas.getContext("2d").fillRect(0, 0, canvas.width, canvas.height);
+    await el.play();
+  };
+  await fixture("custom.example/companions", css + '<article>' + video + '<section></section></article>',
+    async ({page, player, evaluate}) => {
+      await trackPlayerResources(evaluate);
+      await page.locator("#main").evaluate(stream, false);
+      const mount = async html => page.locator("article").evaluate((el, html) => {
+        window.hits = 0;
+        el.replaceChildren(el.querySelector("#main"));
+        el.insertAdjacentHTML("beforeend", html);
+      }, html);
+      for (const row of [named, icons]) {
+        for (const style of ["display:none", "visibility:hidden", "width:0;height:0", "opacity:0",
+          "opacity:.3;filter:blur(8px)", "width:48px;height:27px"]) {
+          await mount('<video muted id=aux style="' + style + '"></video>' + row);
+          assert.ok((await player("probe")).ok, style);
+          const opened = await player("open");
+          assert.ok(opened.ok, opened.message);
+          assert.equal(opened.metrics.ratio, 16 / 9);
+          assert.equal(await page.locator("article:popover-open #main").evaluate(v =>
+            v.style.getPropertyPriority("width")), "important");
+          await page.locator("#mute").click();
+          assert.equal(await page.evaluate(() => hits), 1);
+          await player("stop");
+        }
+      }
+      console.log("PASS 12 dormant, ambient and tiny companion layouts preserve the main video and clickable named or icon controls");
+      for (const other of ['<video hidden controls></video>', '<video hidden data-video-id=other></video>',
+        '<video id=aux hidden></video><button aria-controls=aux></button>',
+        '<div class=video-js><video hidden></video></div>', '<div role=log><video hidden></video></div>',
+        '<video muted style="opacity:0"></video>', '<video muted></video>']) {
+        await mount(other + icons);
+        assert.equal((await player("probe")).ok, false, other);
+      }
+      await mount('<video id=aux style="visibility:hidden"></video>' + icons);
+      await page.locator("#aux").evaluate(stream, true);
+      assert.equal((await player("probe")).ok, false);
+      await page.locator("#aux").evaluate(v => v.style.visibility = "visible");
+      assert.equal((await player("probe")).ok, false);
+      await page.locator("#aux").evaluate(v => v.style.cssText = "width:48px;height:27px");
+      assert.equal((await player("probe")).ok, false);
+      assert.deepEqual(await evaluate("[...resources(), styleEntries()]"), [0,0,0,0]);
+      console.log("PASS independent players, linked, native, playing, chat and opaque or transparent second videos remain ambiguous");
+    });
+  await fixture("custom.example/ambient", css + '<article class=video-js><video id=aux></video>' + video + named + '</article>',
+    async ({page, player}) => {
+      await page.locator("#main").evaluate(stream, false);
+      await page.locator("#aux").evaluate(stream, true);
+      for (const style of ["filter:blur(12px);opacity:.25", "width:48px;height:27px"]) {
+        await page.locator("#aux").evaluate((v, style) => v.style.cssText = style, style);
+        if (style.startsWith("width")) await page.locator("#main").evaluate(v => v.pause());
+        const probe = await player("probe");
+        const opened = await player("open", {requestId: probe.requestId});
+        assert.ok(opened.ok, opened.message);
+        assert.equal(opened.metrics.ratio, 16 / 9);
+        assert.deepEqual(await page.locator("video").evaluateAll(videos =>
+          videos.map(v => v.style.getPropertyPriority("width"))), ["", "important"]);
+        await player("stop");
+      }
+      await page.locator("article").evaluate(el => el.insertAdjacentHTML("beforeend",
+        '<video muted style="position:absolute;pointer-events:none;opacity:.3;filter:blur(10px)"></video>'));
+      assert.equal((await player("open")).metrics.ratio, 16 / 9);
+      await player("stop");
+      await page.locator("article video:last-child").evaluate(v => v.remove());
+      await page.locator("#aux").evaluate(v => v.style.pointerEvents = "auto");
+      assert.equal((await player("open")).metrics.ratio, 9 / 16);
+      console.log("PASS known player prefers main over muted passive blur or thumbnail but retains independent playback priority");
+    });
+  await fixture("custom.example/idle", css + '<article>' + video + icons + '</article>', async ({page, player, evaluate}) => {
+    await trackPlayerResources(evaluate);
+    const hint = "영상 위에 마우스를 올려 재생 조작부가 표시된 뒤 다시 시도하세요.";
+    const absent = "조작 가능한 플레이어를 찾지 못했습니다. 본영상이나 플레이어가 표시된 뒤 다시 시도하세요.";
+    assert.equal((await player("probe")).message, absent);
+    await page.locator("#main").evaluate(stream, false);
+    await page.locator("#main").evaluate(v => v.pause());
+    assert.equal((await player("probe")).message, absent);
+    await page.locator("#main").evaluate(v => v.play());
+    for (const style of ["opacity:0", "pointer-events:none", "visibility:hidden", "display:none"]) {
+      await page.locator(".row").evaluate((bar, style) => bar.style.cssText = style, style);
+      assert.deepEqual(await player("probe"), {ok:false, message:hint});
+    }
+    await page.locator(".row").evaluate(bar => bar.remove());
+    assert.equal((await player("probe")).message, hint);
+    for (const attr of ["class=ad-slot", "class=chat", "class=preview", "role=feed", "data-ad=true",
+      "style=visibility:hidden", "style=opacity:0", "style=width:90px"]) {
+      await page.locator("article").evaluate((el, attr) => {
+        const [key,value] = attr.split("=");
+        el.setAttribute(key,value);
+      }, attr);
+      assert.equal((await player("probe")).message, absent, attr);
+      await page.locator("article").evaluate((el, key) => el.removeAttribute(key), attr.split("=")[0]);
+    }
+    await page.locator("article").evaluate((el, row) => el.insertAdjacentHTML("beforeend", row), named);
+    await page.locator(".row").evaluate(bar => bar.style.visibility = "hidden");
+    assert.ok((await player("probe")).ok);
+    assert.deepEqual(await evaluate("[...resources(),styleEntries()]"), [0,0,0,0]);
+    console.log("PASS hover guidance only for ready main video without controls, no ad, auxiliary, hidden, empty or idle-page resources");
+  });
+  await exerciseComponentPlayers(fixture, css, video);
+  await exerciseSpecialRoutes(fixture, css, video);
+}
+
+async function exerciseComponentPlayers(fixture, css, video) {
+  for (const mode of ["open", "closed"]) {
+    await fixture("custom.example/vime-" + mode, css + '<vm-player></vm-player>', async ({page, player, evaluate, toggle}) => {
+      await trackPlayerResources(evaluate);
+      await page.locator("vm-player").evaluate((el, mode) => {
+        const shell = el.attachShadow({mode});
+        shell.innerHTML = '<vm-video style="display:block;width:100%;height:100%"></vm-video><x-ui></x-ui>';
+        const provider = shell.querySelector("vm-video").attachShadow({mode});
+        provider.innerHTML = '<video style="width:100%;height:100%"></video>';
+        window.clip = provider.querySelector("video");
+        const ui = shell.querySelector("x-ui").attachShadow({mode});
+        ui.innerHTML = '<vm-default-ui style="display:block;position:absolute;bottom:0;left:0">' +
+          '<div>'.repeat(13) + '<button aria-label=Mute>Mute</button>' +
+          '<vm-fullscreen-control><button><svg width=20 height=20></svg></button></vm-fullscreen-control>' +
+          '</div>'.repeat(13) + '</vm-default-ui>';
+        window.actions = Array.from(ui.querySelectorAll("button"));
+        window.hits = [];
+        actions.forEach((button, i) => button.onclick = event => {
+          if (event.isTrusted) hits.push(i);
+        });
+      }, mode);
+      async function click(i) {
+        const xy = await page.evaluate(i => {
+          const box = actions[i].getBoundingClientRect();
+          return [box.left + box.width / 2, box.top + box.height / 2];
+        }, i);
+        await page.mouse.click(...xy);
+      }
+      await click(1);
+      assert.deepEqual(await page.evaluate(() => hits.splice(0)), [1]);
+      assert.ok((await player("probe")).ok);
+      for (const exit of ["fullscreen", "escape"]) {
+        assert.ok((await toggle()).active);
+        await page.locator("vm-player:popover-open").waitFor();
+        assert.ok(await page.evaluate(() => clip.style.getPropertyPriority("width") === "important" &&
+          clip.getBoundingClientRect().width === innerWidth));
+        await click(0);
+        if (exit === "escape") await page.keyboard.press("Escape");
+        else await click(1);
+        await page.locator("body>div[popover]").waitFor({state:"detached"});
+        assert.deepEqual(await page.evaluate(() => hits.splice(0)), [0]);
+        assert.equal(await page.evaluate(() => clip.style.width), "100%");
+        assert.deepEqual(await evaluate("[...resources(),styleEntries()]"), [0,0,0,0]);
+      }
+      console.log("PASS Vime " + mode + " shadow provider and deep UI keep trusted clicks, fullscreen, Escape and cleanup");
+    });
+  }
+  await fixture("custom.example/vime-guards", css + "<main></main>", async ({page, player, evaluate}) => {
+    const source = '<vm-video>' + video + '</vm-video>';
+    const ui = '<vm-default-ui><button aria-label=Play></button><button aria-label=Mute></button></vm-default-ui>';
+    const shell = content => '<vm-player>' + content + '</vm-player>';
+    for (const bad of [shell(""), shell(source), shell(source + '<vm-default-ui></vm-default-ui>'),
+      shell(video + ui), shell(source + shell(ui)), shell(source + video + ui), shell(source + '<video hidden></video>' + ui),
+      '<vm-player audio>' + source + ui + '</vm-player>',
+      '<div role=feed>' + shell(source + ui) + '</div>', '<section class=preview>' + shell(source + ui) + '</section>',
+      shell(source + ui).replace("<vm-player>", '<vm-player style="visibility:hidden">'),
+      shell(source + ui).replace("<video", '<video style="visibility:hidden"')]) {
+      await page.locator("main").evaluate((el, html) => el.innerHTML = html, bad);
+      assert.equal((await player("probe")).ok, false, bad);
+    }
+    await page.locator("main").evaluate((el, html) => el.innerHTML = html, shell(source + ui));
+    assert.ok((await player("probe")).ok);
+    await evaluate('Object.defineProperties(document.querySelector("video"), {readyState:{value:2},' +
+      'srcObject:{value:{getAudioTracks:()=>[{}],getVideoTracks:()=>[]}}});0');
+    assert.equal((await player("probe")).ok, false);
+    console.log("PASS Vime requires a single owned video, initialized UI and non-preview visible non-audio player");
+  });
+}
+
+async function exerciseSpecialRoutes(fixture, css, video) {
+  await fixture("www.youtube.com/@caster/live", css + '<main></main>', async ({page, player, evaluate}) => {
+    const shell = '<article id=movie_player>' + video + '</article>';
+    const preview = '<aside><video controls></video></aside><div id=inline-preview-player>' + shell + '</div>';
+    const route = (path, body) => page.evaluate(([url, html]) => {
+      history.replaceState(null, "", url);
+      document.querySelector("main").innerHTML = html;
+    }, [path, body]);
+    for (const url of ["/@caster/live", "/@채널/live/", "/channel/UCabc_123/live", "/user/test/live", "/c/demo/live?time=30"]) {
+      await route(url, preview + shell);
+      assert.ok((await player("probe")).ok, url);
+      assert.ok(await evaluate('broadcastPlatforms.youtube.navigationId(new URL(location.href)) == null && ' +
+        'broadcastPlatforms.youtube.allowsIdlessPlayer(document.querySelector("main > article"))'));
+      assert.equal(await evaluate("broadcastPlatforms.youtube.navigationKey(new URL(location.href))"),
+        new URL(url, "https://www.youtube.com").pathname.replace(/\/$/, ""));
+      assert.ok((await player("open")).ok);
+      assert.equal(await page.locator("main > article:popover-open").count(), 1);
+      await player("stop");
+    }
+    for (const path of ["/@caster", "/channel/UCabc", "/playlist?list=X", "/channel/notUC/live",
+      "/@a/live/chat", "/user//live", "/user%2Fdemo/live", "/@a%2Fb/live", "/@%ef/live"]) {
+      await route(path, shell);
+      assert.equal((await player("probe")).ok, false, path);
+    }
+    for (const body of [preview, shell + shell, '<div role=feed>' + shell + '</div>',
+      '<div class=preview>' + shell + '</div>', '<ytd-video-preview>' + shell + '</ytd-video-preview>']) {
+      await route("/@caster/live", body);
+      assert.equal((await player("probe")).ok, false, body);
+    }
+    await route("/@first/live", shell);
+    assert.ok((await player("open")).ok);
+    await route("/channel/UCsecond/live", shell.replace("id=movie_player", "id=movie_player data-video-id=other"));
+    await page.locator('article[data-video-id=other]:popover-open').waitFor();
+    await player("stop");
+    console.log("PASS exact YouTube channel-live paths select one main player only, without inventing a broadcast ID");
+  });
+  for (const route of ["play.sooplive.co.kr/demo/123", "vod.sooplive.co.kr/player/123", "custom.example/soop"]) {
+    await fixture(route, css + '<article id=player>' + video + '</article>', async ({page, player, toggle}) => {
+      assert.equal((await player("probe")).ok, false);
+      await page.locator("article").evaluate(el => el.insertAdjacentHTML("beforeend",
+        '<div id=playerControl class=row><button class=btn_fullScreen_mode>⛶</button></div>'));
+      const expected = route.includes(".co.kr");
+      assert.equal((await player("probe")).ok, expected);
+      if (expected) {
+        await toggle();
+        await page.locator("article:popover-open button").click();
+        await page.locator("body>div[popover]").waitFor({state:"detached"});
+        await page.locator("article").evaluate(el => el.id = "other");
+        assert.equal((await player("probe")).ok, false);
+      }
+    });
+  }
+  console.log("PASS only the two Korean SOOP hosts recognize the combined player, controls and popup fullscreen action");
+  await fixture("custom.example/provider-embeds", "", async ({page, player}) => {
+    const providers = ["fast.wistia.net/embed/iframe/26sk4lmiix", "fast.wistia.com/embed/iframe/26sk4lmiix",
+      "play.vidyard.com/39iBuu1GAK3yVXVecgso1d.html", "www.loom.com/embed/0123456789abcdef0123456789abcdef",
+      "play.gumlet.io/embed/64be6a1705ab8a164db198a5"];
+    const mount = async (url, title = "") => page.evaluate(([url, title]) => {
+      const frame = document.createElement("iframe");
+      frame.width = 640; frame.height = 360;
+      frame.allowFullscreen = true;
+      frame.title = title;
+      frame.src = url;
+      document.body.replaceChildren(frame);
+    }, [url, title]);
+    for (const src of providers) {
+      const url = "https://" + src;
+      await mount(url + "?autoplay=1&muted=1");
+      assert.ok((await player("open")).ok, src);
+      assert.equal(await page.locator("iframe:popover-open").count(), 1);
+      await player("stop");
+      for (const bad of ["http://" + src, "https://" + src.replace("/", ":8443/"),
+        "https://" + src.replace("/", ".example/"), "https://user@" + src, url + "/more", url.slice(0,-1),
+        url.replace(/\/([^/])([^/]+)$/, "/!$2"), url + "?id=A&id=A", url + "?videoId=other",
+        url + "?asset_id=", url + "?uuid=X&mediaId=Y", url + "?wvideo=X"]) {
+        await mount(bad);
+        assert.equal((await player("probe")).ok, false, bad);
+      }
+    }
+    for (const label of ["ad", "chat", "map", "payment", "CAPTCHA", "login"]) {
+      await mount("https://" + providers[0], label);
+      assert.equal((await player("probe")).ok, false, label);
+    }
+    await mount("https://player.example.com/embed/123");
+    assert.equal((await player("probe")).ok, false);
+    console.log("PASS Wistia, Vidyard, Loom and Gumlet enforce HTTPS, exact host, path, single target and non-widget context");
+  });
+}
+
 async function exercisePlayerTools(context, worker, extensionId) {
   const base = '<main><article class="video-js"><video width="420" height="240"></video>' +
     '<button id="play">Play</button></article></main><aside>chat</aside>';
@@ -3848,7 +4432,8 @@ async function exercisePlayerTools(context, worker, extensionId) {
       await cdp.send("Runtime.enable");
       const url = "https://" + route;
       await page.route("**/*", r => r.fulfill({contentType: "text/html",
-        body: '<!doctype html><meta charset="utf-8"><body>' + html}));
+        body: new URL(r.request().url()).hostname === "imasdk.googleapis.com" ?
+          "<button>Skip</button>" : '<!doctype html><meta charset="utf-8"><body>' + html}));
       await page.goto(url);
       const tabId = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url).id, url);
       const send = message => worker.evaluate(({tabId, message}) =>
@@ -3868,6 +4453,8 @@ async function exercisePlayerTools(context, worker, extensionId) {
       await page.close();
     }
   }
+  await exerciseSpecialPlayers(fixture);
+  await exerciseEntryAds(fixture);
   await exercisePlatformNavigation(fixture);
   await exercisePlayerSelection(fixture);
   await exerciseFeedNavigation(fixture);

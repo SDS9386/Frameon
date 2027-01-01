@@ -9,6 +9,8 @@
     route: location.hostname === "vod.sooplive.com" ? vodPath : livePath,
     fullscreenButton: "button.btn_fullScreen_mode",
     players: ["#player"],
+    adLayers: "#adLayer, #adPlayer, .ad_area",
+    mainVideo: "video#livePlayer, video#video",
     controlBars: "#playerControl, #controlLayer, .player_ctrl, .player_control, .ctrl_bar",
     navigationKey(url) { return url.pathname; },
     navigationId(url) {

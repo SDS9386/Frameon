@@ -1722,6 +1722,69 @@ async function exerciseSites() {
   }
 }
 
+async function exerciseEntryWindows(context, worker) {
+  for (const change of ["replace", "gap", "sidebar", "removed"]) {
+    const page = await context.newPage();
+    try {
+      const url = "https://www.youtube.com/watch?v=race-" + change;
+      await page.route("**/*", r => r.fulfill({contentType:"text/html", body:
+        '<article id="movie_player" class="ad-showing" style="width:480px;height:270px">' +
+        '<video width="480" height="270"></video><button>Skip</button></article><aside></aside>'}));
+      await page.goto(url);
+      const tab = await worker.evaluate(async url => (await chrome.tabs.query({})).find(t => t.url === url), url);
+      const result = await worker.evaluate(async ({tabId, change}) => {
+        const send = chrome.tabs.sendMessage;
+        const tokens = [];
+        chrome.tabs.sendMessage = async (id, msg, ...args) => {
+          if (id === tabId && msg.method === "open") tokens.push(msg.requestId);
+          const reply = await send(id, msg, ...args);
+          if (id === tabId && msg.method === "probe" && reply.ok) {
+            tokens.push(reply.requestId);
+            // The page commits a DOM change after probe and before windows.create.
+            await chrome.scripting.executeScript({target:{tabId}, args:[change], func: mode => {
+              const owner = document.querySelector("article");
+              owner.classList.remove("ad-showing");
+              owner.innerHTML = mode === "replace" ? "<video id=main></video>" : "";
+              if (mode === "removed") owner.remove();
+              document.querySelector("aside").innerHTML =
+                '<div class="ad-slot"><video controls></video></div>' +
+                (mode === "sidebar" || mode === "removed" ? '<video width="800" controls></video>' : "");
+            }});
+          }
+          return reply;
+        };
+        try {
+          await onCommand("toggle", await chrome.tabs.get(tabId));
+          const state = await enqueue(() => perform("status", tabId));
+          return {tokens, active: state.active, entry: state.entry, message: state.message,
+            win: (await chrome.tabs.get(tabId)).windowId};
+        } finally { chrome.tabs.sendMessage = send; }
+      }, {tabId:tab.id, change});
+      assert.equal(result.tokens.length, 2);
+      assert.ok(result.tokens[0] && result.tokens[0] === result.tokens[1]);
+      assert.equal(await page.locator("aside :popover-open").count(), 0);
+      if (change === "removed") {
+        assert.equal(result.active, false);
+        assert.equal(result.win, tab.windowId);
+        assert.match(result.message, /광고 전환/);
+      } else {
+        assert.equal(result.active, true);
+        assert.notEqual(result.win, tab.windowId);
+        if (change !== "replace") {
+          assert.equal(result.entry, "waiting");
+          await page.locator("article:popover-open").evaluate(el => el.innerHTML = '<video id="main"></video>');
+        }
+        await page.waitForFunction(() => document.querySelector("article:popover-open #main")?.style
+          .getPropertyPriority("width") === "important");
+        assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).windowId, tab.id), result.win);
+        await worker.evaluate(id => enqueue(() => perform("restore", id)), tab.id);
+      }
+    } finally { await page.close(); }
+  }
+  console.log("PASS probe and open bind one entry player across replacement, delayed content and competing sidebars");
+  console.log("PASS a missing entry owner restores the source tab and reports the transition error on the shortcut");
+}
+
 async function exerciseControlWindows(context, worker) {
   // Observe the real open/restore path in addition to the cold-worker fixture.
   await worker.evaluate(() => {
@@ -2119,6 +2182,7 @@ async function exerciseDisplay() {
     await act("restore");
     console.log("PASS failed auto-fit never rolls back a successfully opened video");
     await exerciseControlWindows(context, worker);
+    await exerciseEntryWindows(context, worker);
   } finally {
     await context.close();
   }

@@ -481,7 +481,10 @@ function showToggle(result) {
   if (typeof result.bgBypass === "boolean")
     $("#bg-bypass").textContent = result.bgBypass ? "이 창 절전 복원" : "이 창 절전 해제";
   showWindowActions(result.active, result.fullscreen, result.openCount, result.borderless);
-  status.textContent = result.message || (result.count != null ? (result.selected ? "본영상을 다시 선택했습니다. 후보 " + result.count + "개" : "재생할 영상을 찾지 못했습니다.") : "");
+  const entryMessage = result.entry === "waiting" ? "광고가 끝나 본영상을 기다리고 있습니다." :
+    result.entry === "lost" ? "광고 후 본영상을 찾지 못했습니다. 본영상을 다시 선택하세요." : "";
+  status.textContent = result.message || entryMessage || (result.count != null ?
+    (result.selected ? "본영상을 다시 선택했습니다. 후보 " + result.count + "개" : "재생할 영상을 찾지 못했습니다.") : "");
 }
 function closeSwapPicker() {
   swapPicker.hidden = true;

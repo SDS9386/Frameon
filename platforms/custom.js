@@ -32,18 +32,39 @@
   const numeric = /^\d+$/;
   const brightcoveId = /^(?:\d+|ref:[\w.-]+)$/;
   const reservedRoute = /^\/(?:login|logout|signup|auth|settings|search|help|chat|ads?|comments?|embed|player)(?:\/|$)/i;
+  const koreanSoop = ["play.sooplive.co.kr", "vod.sooplive.co.kr"].includes(location.hostname);
+  const soopBars = "#playerControl, #controlLayer, .player_ctrl, .player_control, .ctrl_bar";
+  const soopShell = "#player:has(video)";
+  if (koreanSoop) controls.push(soopShell + " button.btn_fullScreen_mode");
+  // These providers take exactly one ID in the path. Never accept a second
+  // target through a query parameter, even if it repeats the path ID.
+  const embeds = new Map([
+    ["fast.wistia.net", /^\/embed\/iframe\/[a-z0-9]{10}\/?$/],
+    ["fast.wistia.com", /^\/embed\/iframe\/[a-z0-9]{10}\/?$/],
+    ["play.vidyard.com", /^\/[a-zA-Z0-9]{22}\.html$/],
+    ["www.loom.com", /^\/embed\/[a-fA-F0-9]{32}\/?$/],
+    ["play.gumlet.io", /^\/embed\/[a-fA-F0-9]{24}\/?$/]
+  ]);
+  const targetParam = /^(?:id|uuid|v|channel|list|(?:w?video|media|hashed|asset|playlist|player|embed|wistia|clip)(?:[_-]?(?:hashed[_-]?)?(?:id|uuid))?)$/i;
   platforms.custom = {
     id: "custom",
     hosts: [location.hostname],
     route: /^\//,
+    adState: ".video-js:is(.vjs-ad-playing,.vjs-ad-loading), .jwplayer.jw-flag-ads",
+    adLayers: ".vjs-ima3-ad-container, .ima-ad-container, .jw-ads, .jw-ad-container",
+    mainVideo: "video.vjs-tech, video.jw-video",
+    vime: {player: "vm-player", provider: "vm-video", ui: "vm-default-ui", fullscreen: "vm-fullscreen-control"},
+    embeds,
     players: [".video-js", ".plyr", ".jwplayer", ".shaka-video-container", ".mejs__container", ".dplayer",
       "video-skin", ".art-video-player", ".flowplayer", ".xgplayer", ".ovenplayer", ".fluid_video_wrapper",
-      ".bitmovinplayer-container", ".bpx-player-container"],
+      ".bitmovinplayer-container", ".bpx-player-container",
+      ...(koreanSoop ? [soopShell + ":has(" + soopBars + ", button.btn_fullScreen_mode)"] : [])],
     fullscreenButton: controls.join(","),
     controlBars: ".vjs-control-bar, .plyr__controls, .jw-controlbar, .shaka-controls-button-panel, .mejs__controls, " +
       '.dplayer-controller, media-controls, .media-controls, [part~="media-controls"], .art-controls, .fp-controls, ' +
       ".xgplayer-controls, .op-controls-container, .op-controls, .fluid_controls_container, " +
-      ".bmpui-ui-controlbar, .bpx-player-control-wrap",
+      ".bmpui-ui-controlbar, .bpx-player-control-wrap" +
+      (koreanSoop ? ", " + soopShell + " :is(" + soopBars + ")" : ""),
     controlDecorations: ".playlist-holder:not(:has(*)), .fluid_controls_container .fluid_controls_ad_markers_holder",
     identityAttributes: ["data-channel"],
     discoveryAttributes: ["data-plyr", "data-action"],
@@ -56,6 +77,8 @@
     },
     matchFrame({protocol, hostname, port, username, password, pathname, searchParams}) {
       if (protocol !== "https:" || port || username || password) return false;
+      const pattern = embeds.get(hostname);
+      if (pattern) return pattern.test(pathname) && ![...searchParams.keys()].some(k => targetParam.test(k));
       switch (hostname) {
         case "www.youtube.com": case "youtube.com": case "m.youtube.com":
         case "www.youtube-nocookie.com": case "youtube-nocookie.com": {

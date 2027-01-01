@@ -1,16 +1,31 @@
 (() => {
   if (globalThis.broadcastPlayer) return;
   const platforms = globalThis.broadcastPlatforms ??= {};
+  const videoRoute = /^\/(watch(?:\/|$)|live\/|embed(?:\/|$)|shorts\/|clip\/)/;
+  function channelLive(path) {
+    if (!path.endsWith("/live") && !path.endsWith("/live/")) return false;
+    // Decode international names only after checking the raw path separators.
+    if (!/^\/(?:@|channel\/UC|user\/|c\/)[^/]+\/live\/?$/.test(path)) return false;
+    try {
+      return /^\/(?:channel\/UC[\w-]+|(?:@|user\/|c\/)[\p{L}\p{N}][\p{L}\p{N}\p{M}_.-]*)\/live\/?$/u
+        .test(decodeURIComponent(path));
+    } catch { return false; }
+  }
   platforms.youtube = {
     id: "youtube",
     hosts: ["www.youtube.com", "youtube.com", "m.youtube.com", "www.youtube-nocookie.com"],
-    route: /^\/(watch(?:\/|$)|live\/|embed(?:\/|$)|shorts\/|clip\/)/,
+    route: {test: path => videoRoute.test(path) || channelLive(path)},
+    channelLive,
     fullscreenButton: ".ytp-fullscreen-button, .fullscreen-icon",
     players: ["#movie_player", ".html5-video-player"],
+    adState: ".ad-showing, .ad-interrupting",
+    adLayers: ".ytp-ad-module, .ytp-ad-player-overlay, .ytp-ad-skip-button-container",
+    mainVideo: "video.html5-main-video",
     preview: "#inline-preview-player",
     controlBars: ".ytp-chrome-bottom, .ytp-chrome-top, .ytp-chrome-controls, .ytp-progress-bar-container, .player-controls-content",
     identityContainer: "ytd-watch-flexy, ytd-watch-grid, ytd-reel-video-renderer, ytm-reel-video-renderer",
     navigationKey(url) {
+      if (channelLive(url.pathname)) return url.pathname.replace(/\/$/, "");
       if (/^\/watch\/?$/.test(url.pathname)) return url.pathname + "?v=" + (url.searchParams.get("v") || "");
       if (/^\/embed(?:\/videoseries)?\/?$/.test(url.pathname)) {
         return url.pathname + "?" + ["v", "list", "playlist"].map(name =>
@@ -19,6 +34,8 @@
       return url.pathname;
     },
     navigationId(url) {
+      // A channel can go live repeatedly. Its handle is not a broadcast ID.
+      if (channelLive(url.pathname)) return null;
       return /^\/(?:watch|embed(?:\/videoseries)?)\/?$/.test(url.pathname) ? url.searchParams.get("v")
         : url.pathname.match(/^\/(?:live|shorts|embed)\/([^/]+)/)?.[1];
     },
@@ -44,8 +61,10 @@
     },
     // A rebuilt desktop player can appear before the new watch ID does.
     allowsIdlessPlayer(player) {
-      return /^\/(?:live\/|embed(?:\/|$)|watch\/?$)/.test(player.ownerDocument.location.pathname) &&
-        player.matches("#movie_player, .html5-video-player") && !player.closest("aside, ytd-reel-video-renderer, ytm-reel-video-renderer");
+      const path = player.ownerDocument.location.pathname;
+      return (channelLive(path) || /^\/(?:live\/|embed(?:\/|$)|watch\/?$)/.test(path)) &&
+        player.matches("#movie_player, .html5-video-player") &&
+        !player.closest("aside, #inline-preview-player, ytd-video-preview, ytd-reel-video-renderer, ytm-reel-video-renderer");
     },
     contentId(player, media, domId) {
       if (domId) return domId;
