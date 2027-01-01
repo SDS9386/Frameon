@@ -303,6 +303,7 @@
   const controlsSelector = 'button,[role=button],[role=slider],input[type=range],[data-plyr],[data-control],[aria-controls],' +
     'media-play-button,media-mute-button,media-volume-slider,media-time-slider';
   const labelSelector = ':is(div,span):is([aria-label],[title])';
+  const stopName = /^(?:일시\s*)?정지(?:\s*(?:\([^()（）]+\)|（[^()（）]+）))?$/;
   const fullscreenName = /^(?:풀\s*스크린|화면\s*확대|全画面|フルスクリーン|全屏|전체\s*화면(?:\s*(?:모드|(?:으로\s*)?(?:보기|전환)|종료|해제))?|(?:(?:enter|exit|toggle|watch\s+in)\s+)?full\s*screen(?:\s+mode)?)(?:\s*[(（](?:f|f11|esc|escape|alt\s*\+\s*enter)[)）]|\s+(?:keyboard\s+shortcut|단축키)\s+f)?$/i;
   const conflictingScreen = /극장|영화관|미니|채팅|공유|다운로드|화면\s*속\s*화면|웹\s*전체|网页全屏|画中画|theat(?:er|re)|mini|chat|picture[\s-]*in[\s-]*picture|\b(?:pip|share|download|web[\s-]*full[\s-]*screen)\b/i;
   const controlBars = '.control-bar,.control_bar,.controlbar,.controls,.player-controls,.video-controls,' +
@@ -440,7 +441,8 @@
     if (/\b(?:mute|unmute|volume|sound)\b|소리|음소거|음량|볼륨/i.test(name)) return "volume";
     if (/\b(?:seek|scrub|timeline|progress|time slider)\b|탐색|진행|재생\s*위치/i.test(name)) return "seek";
     if (/\b(?:settings|speed|quality|captions?|subtitles?|pip)\b|설정|화질|배속|재생\s*속도|자막/i.test(name)) return "options";
-    if (/\b(?:play|pause|playback-toggle)\b|재생|일시\s*정지/i.test(name)) return "play";
+    // A standalone stop action can carry a shortcut, unlike e.g. "계정 정지".
+    if (/\b(?:play|pause|playback-toggle)\b|재생/i.test(name) || stopName.test(label || caption)) return "play";
     if (el.matches(platform.fullscreenButton)) return "screen";
   }
   function useInnerStage(scope, player) {
@@ -493,8 +495,11 @@
     const view = video.ownerDocument.defaultView;
     const css = view.getComputedStyle(video);
     const rect = video.getBoundingClientRect();
-    const dormant = video.paused && !video.autoplay && !video.srcObject && !video.currentTime && !video.played.length;
     const hidden = !isVisible(video) || (!rect.width && !rect.height);
+    // A hidden standby can be armed for autoplay before it has any source.
+    const dormant = video.paused && !video.srcObject && !video.currentTime && !video.played.length &&
+      (!video.autoplay || (hidden && video.readyState === 0 &&
+        !video.currentSrc && !video.src && !video.querySelector("source[src]")));
     const passive = css.pointerEvents === "none";
     const blurred = /blur\((?!0px\))/.test(css.filter);
     const decoration = passive && (blurred || video.matches('[aria-hidden="true"],[role=presentation]')) &&
@@ -521,7 +526,15 @@
     let truncated = false, blocked = false;
     let inferred = false;
     let actionCount = 0, hasIconOrSlider = false;
-    let companions = 0;
+    let companions;
+    function singleVideo(container) {
+      // The composed walk can visit a slotted companion outside this DOM
+      // subtree. Discount only the exact nodes it already classified.
+      for (const video of container.querySelectorAll("video")) {
+        if (video !== media && !companions?.has(video)) return false;
+      }
+      return true;
+    }
     const bounds = icons && media.getBoundingClientRect();
     let stage = player, outside = !player || player === media, depth = 0, budget = 240;
     for (let branch = media, container; (container = parent(branch)); branch = container) {
@@ -550,7 +563,7 @@
         if (el.localName === "video" && outside && platform.id === "custom" && branch === "normal" &&
             !ambiguousParent && companionSurface(el) && explicitPlayer(el) === explicitPlayer(media) &&
             mainSurface(media) && !companionSurface(media)) {
-          companions++;
+          (companions ??= new Set()).add(el);
           return false;
         }
         if (el.localName === "video" || el.localName === "iframe" ||
@@ -662,7 +675,7 @@
       const generic = outerBranch === "normal" && (!layers.size || (media.controls && local)) &&
         (pair || kinds.has("screen") || local || clickLayer);
       if (bars.length && (!outside || specificBar || linked ||
-          (generic && (!truncated || container.querySelectorAll("video").length <= 1)))) {
+          (generic && (!truncated || singleVideo(container))))) {
         // Only a slot in a shadow tree projects into a host. A light DOM
         // slot can instead contain the video and toolbar directly.
         if (outside) {
@@ -683,7 +696,8 @@
     }
     // An outer toolbar is optional. Never take ownership of the site's
     // popover or disqualify an explicitly visible inner player with it.
-    const scope = {stage, layers, watched, parents, nearby, dedicated, excluded, truncated, blocked, inferred, icons, companions};
+    const scope = {stage, layers, watched, parents, nearby, dedicated, excluded, truncated, blocked, inferred, icons,
+      companions: companions?.size || 0};
     if (player && stage !== player && !promoted.has(stage) &&
         (player.localName === platform.vime?.player || stage.hasAttribute("popover") || !isVisible(stage))) {
       useInnerStage(scope, player);

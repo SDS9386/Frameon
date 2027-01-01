@@ -4142,6 +4142,105 @@ async function exerciseEntryAds(fixture) {
     });
 }
 
+async function exerciseDualVideoLive(fixture, stream) {
+  const html = '<style>body{margin:0}.relative{position:relative;width:1398px;height:786px}' +
+    '.hidden{display:none}.opacity-0{position:absolute;bottom:0;opacity:0;display:flex;pointer-events:none}' +
+    '.relative:hover .opacity-0{opacity:1;pointer-events:auto}button{height:40px}svg{width:12px;height:12px}</style>' +
+    '<div class="relative bg-black"><div><div><video id="amazon-ivs-videojs" width="1398" height="786" muted playsinline></video></div></div>' +
+    '<div class="hidden"><video autoplay muted playsinline></video></div>' +
+    '<div class="opacity-0"><button aria-label="정지"><svg></svg><span>일시정지 (k)</span></button>' +
+    '<button aria-label="음소거 해제"><svg></svg><span>음소거 해제 (m)</span></button>' +
+    '<div aria-label="볼륨"><input id="player-volume-range-input" type="range"></div>' +
+    '<button aria-label="설정"><span>자동/1080p화질설정</span></button><button><span>스크린모드 (s)</span></button>' +
+    '<span></span>'.repeat(33) + '</div></div>';
+  await fixture("custom.example/dual-live", html, async ({page, player, evaluate}) => {
+    await trackPlayerResources(evaluate);
+    await page.setViewportSize({width:1600, height:900});
+    await page.mouse.move(1550, 850);
+    const main = page.locator("#amazon-ivs-videojs"), standby = page.locator(".hidden video");
+    const row = page.locator(".opacity-0");
+    await main.evaluate(stream, false);
+    assert.deepEqual(await main.evaluate(v => [v.offsetWidth, v.offsetHeight, v.paused, v.muted,
+      v.readyState, v.duration, !!v.srcObject, v.controls]), [1398,786,false,true,4,Infinity,true,false]);
+    assert.deepEqual(await standby.evaluate(v => [v.offsetWidth, v.offsetHeight, v.paused, v.autoplay,
+      v.readyState, Number.isNaN(v.duration), !!v.srcObject || !!v.src || !!v.currentSrc]), [0,0,true,true,0,true,false]);
+    assert.equal(await row.evaluate(bar => getComputedStyle(bar).opacity), "0");
+    await row.evaluate(bar => {
+      const video = document.querySelector("#amazon-ivs-videojs");
+      bar.children[0].onclick = e => { if (e.isTrusted) video.pause(); };
+      bar.children[1].onclick = e => { if (e.isTrusted) video.muted = false; };
+    });
+    const probe = await player("probe");
+    assert.ok(probe.ok, probe.message);
+    const opened = await player("open", {requestId: probe.requestId});
+    assert.ok(opened.ok, opened.message);
+    assert.equal(await page.locator(".relative:popover-open").count(), 1);
+    assert.deepEqual(await main.evaluate(v => [v.style.getPropertyPriority("width"), v.offsetWidth > 1398]), ["important",true]);
+    assert.equal(await standby.evaluate(v => v.offsetWidth), 0);
+    await page.mouse.move(400, 350);
+    await row.locator('[aria-label="음소거 해제"]').click();
+    await row.locator('[aria-label="정지"]').click();
+    assert.deepEqual(await main.evaluate(v => [v.muted,v.paused]), [false,true]);
+    assert.ok((await player("stop")).ok);
+    assert.deepEqual(await main.evaluate(v => [v.offsetWidth,v.offsetHeight,v.style.width]), [1398,786,""]);
+    assert.deepEqual(await evaluate("[...resources(),styleEntries()]"), [0,0,0,0]);
+    console.log("PASS PandaTV dual-video live player opens with a sourceless hidden autoplay standby and clickable Korean controls");
+
+    await page.mouse.move(1550, 850);
+    await main.evaluate(v => { v.muted = true; return v.play(); });
+    const first = row.locator("button").first();
+    for (const [label, expected] of [["정지", true], ["정지 (k)", true], ["일시 정지（K）", true],
+      ["계정 정지", false], ["이용 정지", false], ["결제 정지", false], ["구독 정지", false]]) {
+      for (const field of ["aria-label", "title", "caption"]) {
+        await first.evaluate((button, [field, label]) => {
+          button.removeAttribute("aria-label");
+          button.removeAttribute("title");
+          button.innerHTML = field === "caption" ? "<span>" + label + "</span>" : "<svg></svg>";
+          if (field !== "caption") button.setAttribute(field, label);
+        }, [field, label]);
+        assert.equal((await player("probe")).ok, expected, field + " " + label);
+      }
+    }
+    console.log("PASS Korean stop labels and captions accept shortcuts but reject account, usage, payment and subscription actions");
+
+    await first.evaluate(button => {
+      button.replaceChildren();
+      button.setAttribute("aria-label", "Play");
+    });
+    for (const source of ["src", "source", "srcObject"]) {
+      await standby.evaluate((v, source) => {
+        if (source === "srcObject") v.srcObject = new MediaStream();
+        else if (source === "source") v.innerHTML = '<source src="data:,standby" type="video/unsupported">';
+        else v.src = "data:,standby";
+        v.pause();
+      }, source);
+      assert.equal((await player("probe")).ok, false, source);
+      await standby.evaluate(v => {
+        const empty = v.cloneNode(false);
+        empty.removeAttribute("src");
+        v.replaceWith(empty);
+      });
+    }
+    // One sibling exhausts its allowance before the final video can be inspected.
+    await page.locator(".relative").evaluate(root => {
+      const badges = document.createElement("div");
+      badges.innerHTML = "<span></span>".repeat(90);
+      root.append(badges);
+    });
+    assert.ok((await player("probe")).ok);
+    assert.ok((await player("open")).ok);
+    assert.ok((await player("stop")).ok);
+    await page.locator(".relative > div:last-child").evaluate(el => el.append(document.createElement("video")));
+    assert.equal((await player("probe")).ok, false);
+    // The composed walk still sees the standby, but querySelectorAll now
+    // counts only the main video and the uninspected competing video.
+    await standby.evaluate(v => v.parentElement.attachShadow({mode:"open"}).append(v));
+    assert.equal((await player("probe")).ok, false);
+    assert.deepEqual(await evaluate("[...resources(),styleEntries()]"), [0,0,0,0]);
+    console.log("PASS Hidden autoplay with a source stays ambiguous and truncated controls ignore only inspected companions");
+  });
+}
+
 async function exerciseSpecialPlayers(fixture) {
   const css = '<style>article,vm-player{display:block;position:relative;width:640px;height:360px}' +
     'video{display:block;width:100%;height:100%}video[hidden]{display:none} #aux{position:absolute;inset:0;pointer-events:none}' +
@@ -4160,6 +4259,7 @@ async function exerciseSpecialPlayers(fixture) {
     canvas.getContext("2d").fillRect(0, 0, canvas.width, canvas.height);
     await el.play();
   };
+  await exerciseDualVideoLive(fixture, stream);
   await fixture("custom.example/companions", css + '<article>' + video + '<section></section></article>',
     async ({page, player, evaluate}) => {
       await trackPlayerResources(evaluate);
